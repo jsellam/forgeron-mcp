@@ -121,6 +121,9 @@ pub struct Object {
     /// Last time the owner touched the object (for expiry).
     #[serde(skip)]
     pub owner_seen: Option<std::time::Instant>,
+    /// Baked texture for the current version (texture mode), computed lazily.
+    #[serde(skip)]
+    pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::Texture>)>>>,
 }
 
 impl Object {
@@ -144,6 +147,7 @@ impl Object {
             history: History::new(crate::history::DEFAULT_UNDO_LIMIT),
             owner: None,
             owner_seen: None,
+            bake_cache: Default::default(),
         })
     }
 

@@ -11,6 +11,7 @@ mf-core.workspace = true
 mf-scene.workspace = true
 mf-render.workspace = true
 mf-uv.workspace = true
+mf-paint.workspace = true
 mf-export.workspace = true
 serde.workspace = true
 serde_json.workspace = true

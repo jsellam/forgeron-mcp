@@ -29,6 +29,8 @@ pub struct ExportMesh<'a> {
     pub uv: Option<&'a UvFn<'a>>,
     /// Vertex colors (COLOR_0); `None` exports none.
     pub color: Option<&'a ColorFn<'a>>,
+    /// Index into [`ExportScene::materials`].
+    pub material: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub struct ExportMaterial {
     /// Embedded PNG base color texture.
     pub base_color_png: Option<Vec<u8>>,
     pub filter: TextureFilter,
+    /// Allow mipmapped minification (linear filter only). Off for palette textures,
+    /// whose 4 px cells would bleed into each other at lower mip levels.
+    pub mipmaps: bool,
 }
 
 pub struct ExportScene<'a> {
@@ -50,7 +55,7 @@ pub struct ExportScene<'a> {
     pub nodes: Vec<ExportNode>,
     pub roots: Vec<usize>,
     pub meshes: Vec<ExportMesh<'a>>,
-    pub material: ExportMaterial,
+    pub materials: Vec<ExportMaterial>,
     /// Compute MikkTSpace tangents for meshes with UVs.
     pub tangents: bool,
 }
@@ -134,42 +139,114 @@ pub struct Geometry {
     pub indices: Vec<u32>,
 }
 
-/// Build export geometry: one vertex per unique (position, normal, uv, color).
-pub fn build_geometry(em: &ExportMesh) -> Geometry {
+/// One triangle corner before welding.
+#[derive(Clone, Copy)]
+struct Corner {
+    vert: u32,
+    pos: Vec3,
+    normal: Vec3,
+    uv: Vec2,
+    color: [u8; 4],
+    tangent: Vec4,
+}
+
+/// MikkTSpace over unwelded triangles.
+struct MikkTris<'a>(&'a mut [Corner]);
+
+impl bevy_mikktspace::Geometry for MikkTris<'_> {
+    fn num_faces(&self) -> usize {
+        self.0.len() / 3
+    }
+    fn num_vertices_of_face(&self, _face: usize) -> usize {
+        3
+    }
+    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.0[face * 3 + vert].pos.to_array()
+    }
+    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.0[face * 3 + vert].normal.to_array()
+    }
+    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+        self.0[face * 3 + vert].uv.to_array()
+    }
+    fn set_tangent(&mut self, ts: Option<bevy_mikktspace::TangentSpace>, face: usize, vert: usize) {
+        if let Some(ts) = ts {
+            self.0[face * 3 + vert].tangent = Vec4::from_array(ts.tangent_encoded());
+        }
+    }
+}
+
+/// A tangent orthogonal to `n` (used where MikkTSpace has no answer, e.g. degenerate UVs).
+fn fallback_tangent(n: Vec3) -> Vec4 {
+    let t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    (t - n * n.dot(t)).normalize_or_zero().extend(1.0)
+}
+
+/// Build export geometry: triangulated, one vertex per unique (position, normal, uv,
+/// color, tangent). With `tangents`, MikkTSpace tangents are computed on the corners
+/// before welding, as the algorithm expects.
+pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
     let mesh = em.mesh;
     let normals = mf_core::normals::corner_normals(mesh);
-    let mut g = Geometry::default();
-    let mut map: HashMap<(u32, [u32; 3], [u32; 2], [u8; 4]), u32> = HashMap::new();
     let has_uv = em.uv.is_some();
+    let mut corners: Vec<Corner> = Vec::new();
     for (fid, f) in mesh.faces() {
         let pts = mesh.face_points(f);
         let color = em.color.map(|c| c(fid)).unwrap_or([255; 4]);
-        let mut idx = Vec::with_capacity(f.len());
-        for (c, &v) in f.verts.iter().enumerate() {
-            let n = normals[&fid][c];
-            let uv = if has_uv {
-                (em.uv.unwrap())(fid, c, f.uvs.as_ref().map(|u| u[c])).unwrap_or(Vec2::ZERO)
-            } else {
-                Vec2::ZERO
-            };
-            let key = (
-                v,
-                n.to_array().map(f32::to_bits),
-                uv.to_array().map(f32::to_bits),
-                color,
-            );
-            let id = *map.entry(key).or_insert_with(|| {
-                g.positions.push(pts[c]);
-                g.normals.push(n);
-                g.uvs.push(uv);
-                g.colors.push(color);
-                (g.positions.len() - 1) as u32
-            });
-            idx.push(id);
-        }
+        let per: Vec<Corner> = f
+            .verts
+            .iter()
+            .enumerate()
+            .map(|(c, &v)| {
+                let n = normals[&fid][c];
+                let uv = if has_uv {
+                    (em.uv.unwrap())(fid, c, f.uvs.as_ref().map(|u| u[c])).unwrap_or(Vec2::ZERO)
+                } else {
+                    Vec2::ZERO
+                };
+                Corner {
+                    vert: v,
+                    pos: pts[c],
+                    normal: n,
+                    uv,
+                    color,
+                    tangent: fallback_tangent(n),
+                }
+            })
+            .collect();
         for t in mf_core::triangulate::triangulate(&pts) {
-            g.indices.extend([idx[t[0]], idx[t[1]], idx[t[2]]]);
+            corners.extend([per[t[0]], per[t[1]], per[t[2]]]);
         }
+    }
+    let with_tangents = tangents && has_uv;
+    if with_tangents {
+        let _ = bevy_mikktspace::generate_tangents(&mut MikkTris(&mut corners));
+    }
+    let mut g = Geometry::default();
+    let mut map: HashMap<(u32, [u32; 3], [u32; 2], [u8; 4], [u32; 4]), u32> = HashMap::new();
+    for c in &corners {
+        let key = (
+            c.vert,
+            c.normal.to_array().map(f32::to_bits),
+            c.uv.to_array().map(f32::to_bits),
+            c.color,
+            if with_tangents {
+                c.tangent.to_array().map(f32::to_bits)
+            } else {
+                [0; 4]
+            },
+        );
+        let id = *map.entry(key).or_insert_with(|| {
+            g.positions.push(c.pos);
+            g.normals.push(c.normal);
+            g.uvs.push(c.uv);
+            g.colors.push(c.color);
+            if with_tangents {
+                g.tangents.push(c.tangent);
+            }
+            (g.positions.len() - 1) as u32
+        });
+        g.indices.push(id);
     }
     g
 }
@@ -188,10 +265,7 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
     };
     let mut meshes = Vec::new();
     for em in &scene.meshes {
-        let mut g = build_geometry(em);
-        if scene.tangents && em.uv.is_some() {
-            g.tangents = tangents(&g);
-        }
+        let g = build_geometry(em, scene.tangents);
         stats.vertices += g.positions.len();
         stats.triangles += g.indices.len() / 3;
         let n = g.positions.len();
@@ -230,31 +304,49 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
             let v = bin.view(&b, Some(34963));
             bin.accessor(v, 5125, g.indices.len(), "SCALAR", json!({}))
         };
-        meshes.push(json!({ "name": em.name, "primitives": [{ "attributes": attrs, "indices": indices, "material": 0, "mode": 4 }] }));
+        meshes.push(json!({ "name": em.name, "primitives": [{ "attributes": attrs, "indices": indices, "material": em.material, "mode": 4 }] }));
     }
-    let mut material = json!({
-        "name": scene.material.name,
-        "pbrMetallicRoughness": { "baseColorFactor": scene.material.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
-    });
     let mut root = json!({
         "asset": { "version": "2.0", "generator": scene.generator },
         "scene": 0,
         "scenes": [{ "nodes": scene.roots }],
     });
-    if let Some(png) = &scene.material.base_color_png {
-        let view = bin.view(png, None);
-        let filter = match scene.material.filter {
-            TextureFilter::Linear => {
-                json!({ "magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071 })
-            }
-            TextureFilter::Nearest => {
-                json!({ "magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071 })
-            }
-        };
-        root["images"] = json!([{ "bufferView": view, "mimeType": "image/png" }]);
-        root["samplers"] = json!([filter]);
-        root["textures"] = json!([{ "source": 0, "sampler": 0 }]);
-        material["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": 0 });
+    let mut materials = Vec::new();
+    let (mut images, mut samplers, mut textures) = (Vec::new(), Vec::new(), Vec::new());
+    for m in &scene.materials {
+        let mut material = json!({
+            "name": m.name,
+            "pbrMetallicRoughness": { "baseColorFactor": m.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
+        });
+        if let Some(png) = &m.base_color_png {
+            let view = bin.view(png, None);
+            let sampler = match m.filter {
+                TextureFilter::Linear => {
+                    let min = if m.mipmaps { 9987 } else { 9729 };
+                    json!({ "magFilter": 9729, "minFilter": min, "wrapS": 33071, "wrapT": 33071 })
+                }
+                TextureFilter::Nearest => {
+                    json!({ "magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071 })
+                }
+            };
+            let si = samplers
+                .iter()
+                .position(|s| *s == sampler)
+                .unwrap_or_else(|| {
+                    samplers.push(sampler);
+                    samplers.len() - 1
+                });
+            images.push(json!({ "bufferView": view, "mimeType": "image/png", "name": m.name }));
+            textures.push(json!({ "source": images.len() - 1, "sampler": si }));
+            material["pbrMetallicRoughness"]["baseColorTexture"] =
+                json!({ "index": textures.len() - 1, "texCoord": 0 });
+        }
+        materials.push(material);
+    }
+    if !images.is_empty() {
+        root["images"] = json!(images);
+        root["samplers"] = json!(samplers);
+        root["textures"] = json!(textures);
     }
     let nodes: Vec<Value> = scene
         .nodes
@@ -282,7 +374,7 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
     root["nodes"] = json!(nodes);
     if !meshes.is_empty() {
         root["meshes"] = json!(meshes);
-        root["materials"] = json!([material]);
+        root["materials"] = json!(materials);
     }
     bin.align();
     if !bin.data.is_empty() {
@@ -319,10 +411,6 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
 }
 
 /// Per-vertex tangents (filled in M5 with MikkTSpace).
-fn tangents(g: &Geometry) -> Vec<Vec4> {
-    vec![Vec4::new(1.0, 0.0, 0.0, 1.0); g.positions.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,20 +453,23 @@ mod tests {
                     mesh: &body,
                     uv: None,
                     color: Some(&color),
+                    material: 0,
                 },
                 ExportMesh {
                     name: "wheel".into(),
                     mesh: &wheel,
                     uv: None,
                     color: Some(&color),
+                    material: 0,
                 },
             ],
-            material: ExportMaterial {
+            materials: vec![ExportMaterial {
                 name: "m".into(),
                 base_color_factor: [1.0; 4],
                 base_color_png: None,
                 filter: TextureFilter::Linear,
-            },
+                mipmaps: true,
+            }],
             tangents: false,
         };
         let (bytes, stats) = write_glb(&scene);

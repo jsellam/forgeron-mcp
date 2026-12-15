@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
 
-> Status: milestone M4 (modeling, rendering, GLB export, MCP server, history, persistence, pivots, picking, UVs).
+> Status: milestone M5 (modeling, rendering, GLB export, MCP server, history, persistence, pivots, picking, UVs, painting).
 
 ## Build
 
@@ -70,6 +70,27 @@ render_uvs {"object":"house","face_ids":true}
 
 Every UV tool returns statistics: islands, area/angle distortion (1 = none), packing efficiency, overlapping islands, out-of-bounds corners.
 
+## Painting
+
+Objects start in **palette mode**: each face has one flat color from a palette of up to 256, and no UVs are needed.
+
+```text
+paint_faces    {"object":"house","selector":{"all":true},"color":"#D8C8A8"}
+paint_group    {"object":"house","group":"roof","color":"#8B3A3A"}
+```
+
+**Texture mode** paints through the UVs and adds gradients and noise. Unwrap first:
+
+```text
+unwrap         {"object":"house","method":"box"}
+set_paint_mode {"object":"house","mode":"texture","resolution":512}
+paint_gradient {"object":"house","selector":{"normal":{"direction":[1,0,0]}},"from":"#6E5A44","to":"#E8DCC4","axis":"y"}
+paint_noise    {"object":"house","selector":{"group":"roof"},"base":"#8B3A3A","variation":0.3,"scale":0.3}
+render_texture {"object":"house"}
+```
+
+Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the texture automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG.
+
 ## Conventions
 
 - Meters, right-handed, **+Y up**, assets face **+Z** (glTF conventions). `left` is −X, `right` is +X.
@@ -90,6 +111,7 @@ Every UV tool returns statistics: islands, area/angle distortion (1 = none), pac
 | History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
 | Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
 | UV | `mark_seams`, `clear_seams`, `auto_seams`, `unwrap` (auto, seams, box, planar, cylinder), `pack_uvs`, `uv_stats`, `render_uvs` |
+| Paint | `set_paint_mode` (palette, texture), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `clear_paint`, `bake_texture`, `render_texture` |
 | Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point) |
 | Export | `export_glb`, `export_scene_glb` |
 

@@ -22,6 +22,8 @@ pub struct SceneSnapshot {
     pub items: Vec<(String, Arc<Mesh>, Mat4)>,
     pub pivots: Vec<(String, Mat4)>,
     pub paint: PaintData,
+    /// Baked texture (texture paint mode).
+    pub texture: Option<Arc<mf_scene::paint::Texture>>,
     pub bounds: Option<(Vec3, Vec3)>,
 }
 
@@ -59,6 +61,8 @@ pub fn snapshot(
         items,
         pivots,
         paint: o.state.paint.clone(),
+        texture: (o.state.paint.mode == mf_scene::paint::PaintMode::Texture)
+            .then(|| mf_paint::baked(o)),
         bounds,
     }
 }
@@ -68,6 +72,21 @@ pub fn checker_shade(uv: Option<Vec2>) -> [u8; 4] {
     match uv {
         Some(uv) => mf_render::uvmap::checker(uv),
         None => [230, 0, 200, 255],
+    }
+}
+
+/// Face color as exported: the baked texture at the UV in texture mode (unpainted
+/// without UVs), the palette color of the face otherwise.
+pub fn paint_shade<'a>(
+    snap: &'a SceneSnapshot,
+    mesh: &'a Mesh,
+) -> Box<dyn Fn(FaceId, Option<Vec2>) -> [u8; 4] + Sync + 'a> {
+    match &snap.texture {
+        Some(t) => Box::new(move |_f, uv| match uv {
+            Some(uv) => t.sample_bilinear(uv),
+            None => mf_scene::paint::Rgba::UNPAINTED.0,
+        }),
+        None => Box::new(palette_shade(&snap.paint, mesh)),
     }
 }
 
@@ -277,7 +296,7 @@ pub fn render_snapshot(
             if checker {
                 Box::new(|_f, uv| checker_shade(uv))
             } else {
-                Box::new(palette_shade(&snap.paint, m))
+                paint_shade(snap, m)
             }
         })
         .collect();

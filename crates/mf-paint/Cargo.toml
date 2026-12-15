@@ -1,0 +1,16 @@
+[package]
+name = "mf-paint"
+description = "MeshForge painting: palette and texture modes, paint operations, baking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mf-core.workspace = true
+mf-scene.workspace = true
+glam.workspace = true
+png = "0.18"
+
+[lints]
+workspace = true

@@ -3,15 +3,17 @@
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use mf_core::{FaceId, ToolError, ToolResult};
 use mf_export::{ExportMaterial, ExportMesh, ExportNode, ExportScene, TextureFilter, write_glb};
-use mf_scene::{MeshId, NodeId, Object};
+use mf_scene::paint::PaintMode;
+use mf_scene::{MeshId, NodeId, Object, PaintData};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -231,18 +233,50 @@ fn do_export(
         }
         roots.push(r);
     }
-    let colors: Vec<_> = meshes
+    let filter = if filter == FilterParam::Nearest {
+        TextureFilter::Nearest
+    } else {
+        TextureFilter::Linear
+    };
+    // One material per object, with its palette or baked texture (§12).
+    let mut materials = Vec::new();
+    let mut texel0 = Vec::new();
+    for o in objs {
+        let (tex, palette) = match o.state.paint.mode {
+            PaintMode::Palette => (Arc::new(o.state.paint.palette_texture()), true),
+            PaintMode::Texture => (mf_paint::baked(o), false),
+        };
+        texel0.push(Vec2::new(0.5 / tex.width as f32, 0.5 / tex.height as f32));
+        materials.push(ExportMaterial {
+            name: o.name.clone(),
+            base_color_factor: [1.0; 4],
+            base_color_png: Some(mf_paint::encode_png(&tex)),
+            filter,
+            mipmaps: !palette,
+        });
+    }
+    let obj_index = |o: &Object| objs.iter().position(|x| std::ptr::eq(*x, o)).unwrap_or(0);
+    // Palette mode: every corner of a face samples its swatch center. Texture mode: the
+    // face UVs; faces without UVs sample texel (0,0), kept unpainted by the baker.
+    let uvs: Vec<_> = meshes
         .iter()
         .map(|(m, o)| {
             let mesh = o.mesh(*m);
-            let paint = &o.state.paint;
-            move |f: FaceId| paint.face_color(mesh.face(f).and_then(|x| x.paint)).0
+            let palette = o.state.paint.mode == PaintMode::Palette;
+            let t0 = texel0[obj_index(o)];
+            move |f: FaceId, _c: usize, uv: Option<Vec2>| -> Option<Vec2> {
+                if palette {
+                    Some(PaintData::palette_uv(mesh.face(f).and_then(|x| x.paint)))
+                } else {
+                    Some(uv.unwrap_or(t0))
+                }
+            }
         })
         .collect();
     let export_meshes: Vec<ExportMesh> = meshes
         .iter()
-        .zip(&colors)
-        .map(|((m, o), c)| {
+        .zip(&uvs)
+        .map(|((m, o), uv)| {
             let users = o.mesh_users(*m);
             let name = users
                 .first()
@@ -251,8 +285,9 @@ fn do_export(
             ExportMesh {
                 name,
                 mesh: o.mesh(*m),
-                uv: None,
-                color: Some(c as &dyn Fn(FaceId) -> [u8; 4]),
+                uv: Some(uv as &mf_export::UvFn),
+                color: None,
+                material: obj_index(o),
             }
         })
         .collect();
@@ -261,17 +296,8 @@ fn do_export(
         nodes,
         roots,
         meshes: export_meshes,
-        material: ExportMaterial {
-            name: objs.first().map(|o| o.name.clone()).unwrap_or_default(),
-            base_color_factor: [1.0; 4],
-            base_color_png: None,
-            filter: if filter == FilterParam::Nearest {
-                TextureFilter::Nearest
-            } else {
-                TextureFilter::Linear
-            },
-        },
-        tangents: false,
+        materials,
+        tangents: true,
     };
     Ok(write_glb(&scene))
 }
