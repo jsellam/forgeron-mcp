@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/mf-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+repository = "https://github.com/meshforge/meshforge"
+
+[workspace.dependencies]
+mf-core = { path = "crates/mf-core" }
+mf-scene = { path = "crates/mf-scene" }
+mf-render = { path = "crates/mf-render" }
+mf-uv = { path = "crates/mf-uv" }
+mf-paint = { path = "crates/mf-paint" }
+mf-export = { path = "crates/mf-export" }
+mf-tools = { path = "crates/mf-tools" }
+mf-server = { path = "crates/mf-server" }
+
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+schemars = "1.2"
+thiserror = "2"
+glam = { version = "0.34", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util", "net", "signal", "process"] }
+rayon = "1.12"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2

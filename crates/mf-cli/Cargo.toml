@@ -1,0 +1,16 @@
+[package]
+name = "meshforge"
+description = "MeshForge: an agent-first, CPU-only 3D modeling server for game assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "meshforge"
+path = "src/main.rs"
+
+[dependencies]
+mf-tools.workspace = true
+serde_json.workspace = true
+clap.workspace = true
