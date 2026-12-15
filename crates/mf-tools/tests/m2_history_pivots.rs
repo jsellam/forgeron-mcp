@@ -247,10 +247,13 @@ fn door_hinge_pivot_and_preview() {
     env.call("create_box", json!({"object": "car", "node": "door_l", "parent": "car", "size": [0.1, 0.8, 1.2], "center": [-1.05, 0.5, 0.2]}));
     let before = world_points(&env, "car", "door_l");
     // hinge along the door's front vertical edge (+Z side, outer -X face)
-    let r = env.call("set_pivot", json!({"object": "car", "node": "door_l", "pivot": {"point": [-1.1, 0.5, 0.8]}, "align_to": "world"}));
+    let r = env.call("set_pivot", json!({"object": "car", "node": "door_l", "position": {"point": [-1.1, 0.5, 0.8]}, "align_to": "world"}));
     assert_eq!(r.json["translation"], json!([-1.1, 0.5, 0.8]));
     assert_eq!(world_points(&env, "car", "door_l"), before);
-    let p = env.call("preview_pose", json!({"object": "car", "poses": [{"node": "door_l", "rotation_deg": [0, 70, 0]}], "views": ["top"]}));
+    let p = env.call(
+        "preview_pose",
+        json!({"object": "car", "poses": {"door_l": {"rotation": [0, 70, 0]}}, "views": ["top"]}),
+    );
     assert_eq!(p.images.len(), 1);
     let b = &p.json["posed_bounds"];
     assert!(b["min"][0].as_f64().unwrap() < -2.0, "door swings out: {b}");
@@ -265,7 +268,7 @@ fn door_hinge_pivot_and_preview() {
     let wb_before = world_points(&env, "car", "wheel_b");
     let r = env.call(
         "set_pivot",
-        json!({"object": "car", "node": "wheel", "pivot": "center"}),
+        json!({"object": "car", "node": "wheel", "position": "center"}),
     );
     assert_eq!(r.json["affected_instances"], json!(["wheel_b"]));
     assert_eq!(r.json["translation"], json!([1.0, 0.3, 1.5]));
@@ -281,7 +284,48 @@ fn door_hinge_pivot_and_preview() {
     assert!(d.json.to_string().contains("wheel"));
     let e = env.err(
         "set_pivot",
-        json!({"object": "car", "node": "door_l", "pivot": {"face": 999}}),
+        json!({"object": "car", "node": "door_l", "position": {"face": 999}}),
     );
     assert_eq!(e.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn align_to_edge_aims_y_along_the_hinge() {
+    let dir = temp_dir("hinge");
+    let env = Env::open(&dir, false);
+    env.call("create_object", json!({"object": "car"}));
+    env.call("create_box", json!({"object": "car", "node": "door", "parent": "car", "size": [0.1, 0.8, 1.2], "center": [-1.05, 0.5, 0.2]}));
+    // the hinge: outer (-X) front (+Z) vertical edge, bottom vertex first
+    let g = env.call(
+        "get_geometry",
+        json!({"object": "car", "node": "door", "space": "world"}),
+    );
+    let mut hinge: Vec<(f64, u32)> = g.json["positions"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, p)| {
+            (p[0].as_f64().unwrap() + 1.1).abs() < 1e-4
+                && (p[2].as_f64().unwrap() - 0.8).abs() < 1e-4
+        })
+        .map(|(k, p)| (p[1].as_f64().unwrap(), k.parse().unwrap()))
+        .collect();
+    hinge.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let edge = [hinge[0].1, hinge[1].1];
+    let r = env.call("set_pivot", json!({"object": "car", "node": "door", "position": {"edge": edge}, "align_to": {"edge": edge}}));
+    assert_eq!(r.json["translation"], json!([-1.1, 0.5, 0.8]));
+    assert_eq!(r.json["rotation_deg"], json!([0.0, 0.0, 0.0])); // already vertical: smallest rotation is none
+    // reversed edge flips Y: the rotation is 180 degrees about some horizontal axis
+    let r = env.call("set_pivot", json!({"object": "car", "node": "door", "position": {"edge": edge}, "align_to": {"edge": [edge[1], edge[0]]}}));
+    let rot = r.json["rotation_deg"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap().abs())
+        .fold(0.0, f64::max);
+    assert!((rot - 180.0).abs() < 1e-3, "{}", r.json);
+    // axle-style: Y along a face normal, and a world direction
+    env.call("set_pivot", json!({"object": "car", "node": "door", "position": "center", "align_to": {"face_normal": 0}}));
+    let r = env.call("set_pivot", json!({"object": "car", "node": "door", "position": "base", "align_to": {"axis": [0, 1, 0]}}));
+    assert_eq!(r.json["translation"][1], json!(0.1));
 }

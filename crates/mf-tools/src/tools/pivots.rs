@@ -1,7 +1,9 @@
 //! Pivot tools: set_pivot and preview_pose (§9, §14.7).
 
 use super::common::*;
-use super::render::{OverlaysParam, cell_size, overlays_of, render_snapshot, snapshot};
+use super::render::{
+    OverlaysParam, RegionParam, cell_size, overlays_of, region_window, render_snapshot, snapshot,
+};
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -16,23 +18,28 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Where to put the pivot, from the node's bounding box (in the node's own axes).
+/// Where to put the pivot, from the bounding box of the node's geometry in its own axes.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PivotPreset {
     /// Center of the bounding box.
     Center,
-    /// Center of the bottom (−Y) side: typical for things standing on the ground.
-    Bottom,
-    /// Center of the top (+Y) side.
+    /// Bottom center (min Y): typical for things standing on the ground.
+    #[serde(alias = "bottom")]
+    Base,
+    /// Minimum corner of the bounding box.
+    BoundsMin,
+    /// Maximum corner of the bounding box.
+    BoundsMax,
+    /// Top center (max Y).
     Top,
-    /// Center of the −X side.
+    /// Center of the -X side.
     Left,
     /// Center of the +X side.
     Right,
     /// Center of the +Z side.
     Front,
-    /// Center of the −Z side.
+    /// Center of the -Z side.
     Back,
     /// The world origin.
     WorldOrigin,
@@ -96,27 +103,38 @@ pub enum AlignFrame {
     Parent,
 }
 
-/// How to re-orient the node's axes (geometry does not move).
+/// How to re-orient the node's axes (geometry does not move). By default the node's
+/// local Y axis is aimed; the other axes follow by the smallest rotation from the
+/// node's current orientation, so they stay as close as possible to where they were.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum AlignTo {
     Frame(AlignFrame),
-    Face {
-        /// Point `axis` along this face's normal.
-        face: u32,
+    Edge {
+        /// Aim the axis along this edge, from its first to its second vertex (a door hinge).
+        edge: EdgeRef,
+        /// Node axis to aim (default "y").
         #[serde(default)]
         axis: NodeAxis,
     },
-    Edge {
-        /// Point `axis` along this edge, from its first to its second vertex (the hinge axis of a door).
-        edge: EdgeRef,
-        #[serde(default = "x_axis")]
+    FaceNormal {
+        /// Aim the axis along this face's normal (a wheel axle).
+        #[serde(alias = "face")]
+        face_normal: u32,
+        #[serde(default)]
         axis: NodeAxis,
     },
-}
-
-fn x_axis() -> NodeAxis {
-    NodeAxis::X
+    Direction {
+        /// Aim the axis along this direction.
+        #[serde(rename = "axis")]
+        direction: [f32; 3],
+        /// Space of the direction (default world).
+        #[serde(default = "world_space")]
+        space: ParamSpace,
+        /// Node axis to aim (default "y").
+        #[serde(default)]
+        node_axis: NodeAxis,
+    },
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -124,23 +142,26 @@ fn x_axis() -> NodeAxis {
 pub struct SetPivotParams {
     pub object: String,
     pub node: String,
-    pub pivot: PivotTarget,
+    /// New pivot position: a preset ("center", "base", "bounds_min", "bounds_max", "top", "left", "right", "front", "back",
+    /// "world_origin"), {"face": id}, {"edge": [a, b]}, {"vertex": id} or {"point": [x, y, z], "space": "world"|"local"}.
+    #[serde(alias = "pivot")]
+    pub position: PivotTarget,
     /// Optional re-orientation of the node's axes.
     #[serde(default)]
     pub align_to: Option<AlignTo>,
 }
 
+/// A temporary change applied on top of a node's current transform.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PoseParam {
-    pub node: String,
     /// Extra rotation (Euler XYZ degrees) about the node's pivot, in the node's own axes.
-    #[serde(default)]
-    pub rotation_deg: Option<[f32; 3]>,
-    /// Extra translation in the parent's axes.
-    #[serde(default)]
-    pub offset: Option<[f32; 3]>,
-    /// Extra uniform or per-axis scale factor.
+    #[serde(default, alias = "rotation_deg")]
+    pub rotation: Option<[f32; 3]>,
+    /// Extra translation, in the parent's axes.
+    #[serde(default, alias = "offset")]
+    pub position: Option<[f32; 3]>,
+    /// Extra scale factor per axis.
     #[serde(default)]
     pub scale: Option<[f32; 3]>,
 }
@@ -149,8 +170,11 @@ pub struct PoseParam {
 #[serde(deny_unknown_fields)]
 pub struct PreviewPoseParams {
     pub object: String,
-    /// Temporary changes on top of the current transforms. Nothing is modified.
-    pub poses: Vec<PoseParam>,
+    /// Node name -> temporary change, e.g. {"door_l": {"rotation": [0, 70, 0]}}. Nothing is modified.
+    pub poses: BTreeMap<String, PoseParam>,
+    /// Render only this node's subtree (default: whole object).
+    #[serde(default)]
+    pub node: Option<String>,
     /// Views (default all six).
     #[serde(default)]
     pub views: Option<Vec<View>>,
@@ -159,6 +183,9 @@ pub struct PreviewPoseParams {
     /// Overlays (default: edges and pivots).
     #[serde(default)]
     pub overlays: Option<OverlaysParam>,
+    /// Zoom into part of one view.
+    #[serde(default)]
+    pub region: Option<RegionParam>,
 }
 
 pub fn tools() -> Vec<ToolSpec> {
@@ -170,12 +197,14 @@ pub fn tools() -> Vec<ToolSpec> {
             "pivots",
             Mutate,
             Object,
-            "Move a node's pivot (origin) without moving its geometry: the mesh and children are compensated, so only future rotations \
-and scales change. pivot: a preset (center, bottom, top, left = -X, right = +X, front = +Z, back = -Z, world_origin; from the node's bounds \
-in its own axes), {\"face\":ID}, {\"edge\":[a,b]}, {\"vertex\":ID} or {\"point\":[x,y,z],\"space\":\"world\"|\"local\"}. \
-align_to re-orients the node's axes: \"world\", \"parent\", {\"face\":ID,\"axis\":\"y\"} or {\"edge\":[a,b],\"axis\":\"x\"} (hinge). \
-Other nodes sharing the mesh (instances) get the same pivot in their own frame; they are listed in affected_instances. \
-Example (door hinge): set_pivot {\"object\":\"car\",\"node\":\"door_l\",\"pivot\":{\"edge\":[4,7]},\"align_to\":{\"edge\":[4,7],\"axis\":\"y\"}}",
+            "Move a node's pivot (its origin) without moving its geometry: the mesh and the children are compensated, so only future \
+rotations and scales change. position: a preset (center, base = bottom center, bounds_min, bounds_max, top, left = -X, right = +X, \
+front = +Z, back = -Z, world_origin; from the node's bounds in its own axes), {\"face\":ID}, {\"edge\":[a,b]}, {\"vertex\":ID} or \
+{\"point\":[x,y,z],\"space\":\"world\"|\"local\"}. align_to aims the node's Y axis: {\"edge\":[a,b]} (hinge), {\"face_normal\":ID} \
+(axle), {\"axis\":[x,y,z],\"space\":\"world\"}, or resets the axes with \"world\" / \"parent\"; the other axes follow by the smallest \
+rotation from the current orientation. Other nodes sharing the mesh get the same pivot relative to their geometry and are listed in \
+affected_instances (call make_unique first to change only one). \
+Example (door hinge): set_pivot {\"object\":\"car\",\"node\":\"door_l\",\"position\":{\"edge\":[4,7]},\"align_to\":{\"edge\":[4,7]}}",
             set_pivot,
         ),
         ToolSpec::new(
@@ -183,9 +212,10 @@ Example (door hinge): set_pivot {\"object\":\"car\",\"node\":\"door_l\",\"pivot\
             "pivots",
             Read,
             Object,
-            "Render the object with temporary transforms (e.g. a door opened 70°, a wheel turned) to check pivots. Nothing is modified. \
-Rotations are about each node's pivot, in its own axes. \
-Example: preview_pose {\"object\":\"car\",\"poses\":[{\"node\":\"door_l\",\"rotation_deg\":[0,70,0]}],\"views\":[\"top\",\"left\"]}",
+            "Render the object with temporary transforms on top of the current ones (a door opened 70 degrees, a wheel turned) to check \
+pivots. Nothing is modified: no version change, no history. rotation (Euler XYZ degrees) and scale apply about each node's pivot in its own \
+axes; position is an offset in the parent's axes. \
+Example: preview_pose {\"object\":\"car\",\"poses\":{\"door_l\":{\"rotation\":[0,70,0]}},\"views\":[\"top\",\"left\"]}",
             preview_pose,
         ),
     ]
@@ -211,7 +241,9 @@ fn target_point(o: &Object, node: NodeId, t: &PivotTarget) -> ToolResult<Vec3> {
             let c = (lo + hi) * 0.5;
             let p = match pr {
                 PivotPreset::Center => c,
-                PivotPreset::Bottom => Vec3::new(c.x, lo.y, c.z),
+                PivotPreset::Base => Vec3::new(c.x, lo.y, c.z),
+                PivotPreset::BoundsMin => lo,
+                PivotPreset::BoundsMax => hi,
                 PivotPreset::Top => Vec3::new(c.x, hi.y, c.z),
                 PivotPreset::Left => Vec3::new(lo.x, c.y, c.z),
                 PivotPreset::Right => Vec3::new(hi.x, c.y, c.z),
@@ -275,12 +307,24 @@ fn target_rotation(o: &Object, node: NodeId, a: &AlignTo) -> ToolResult<Quat> {
                 .unwrap_or(Mat4::IDENTITY);
             Ok(pw.to_scale_rotation_translation().1)
         }
-        AlignTo::Face { face, axis } => {
+        AlignTo::FaceNormal { face_normal, axis } => {
             let m = o.require_mesh(node)?;
             let f = m
-                .get_face(*face)
+                .get_face(*face_normal)
                 .map_err(|e| with_node_context(e, o, node))?;
             aim(*axis, m.face_normal(f))
+        }
+        AlignTo::Direction {
+            direction,
+            space,
+            node_axis,
+        } => {
+            let d = vec3(*direction, "axis")?;
+            let local = match space {
+                ParamSpace::Local => d,
+                ParamSpace::World => w.inverse().transform_vector3(d),
+            };
+            aim(*node_axis, local)
         }
         AlignTo::Edge { edge, axis } => {
             let m = o.require_mesh(node)?;
@@ -300,7 +344,7 @@ fn target_rotation(o: &Object, node: NodeId, a: &AlignTo) -> ToolResult<Quat> {
 fn set_pivot(ctx: &ToolContext, p: SetPivotParams) -> ToolResult<ToolOutput> {
     let ((others, t, r), v) = ctx.engine.mutate(ctx, &p.object, |o| {
         let node = o.resolve_node(Some(&p.node))?;
-        let point = target_point(o, node, &p.pivot)?;
+        let point = target_point(o, node, &p.position)?;
         let rot = p
             .align_to
             .as_ref()
@@ -335,27 +379,24 @@ fn preview_pose(ctx: &ToolContext, p: PreviewPoseParams) -> ToolResult<ToolOutpu
         style: Style::Shaded,
         overlays,
         min_label_area: 150,
-        window: None,
+        window: p.region.as_ref().map(region_window).transpose()?,
     };
     let snap = ctx.engine.read(&p.object, |o| {
         let mut over: BTreeMap<NodeId, Mat4> = BTreeMap::new();
-        for pose in &p.poses {
-            let id = o.resolve_node(Some(&pose.node))?;
+        for (name, pose) in &p.poses {
+            let id = o.resolve_node(Some(name))?;
             let base = over
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| o.node(id).local_matrix());
-            let r = pose
-                .rotation_deg
-                .map(euler_xyz_deg)
-                .unwrap_or(Quat::IDENTITY);
+            let r = pose.rotation.map(euler_xyz_deg).unwrap_or(Quat::IDENTITY);
             let s = pose
                 .scale
                 .map(|s| vec3(s, "scale"))
                 .transpose()?
                 .unwrap_or(Vec3::ONE);
             let off = pose
-                .offset
+                .position
                 .map(|o| vec3(o, "offset"))
                 .transpose()?
                 .unwrap_or(Vec3::ZERO);
@@ -366,7 +407,8 @@ fn preview_pose(ctx: &ToolContext, p: PreviewPoseParams) -> ToolResult<ToolOutpu
                     * Mat4::from_scale_rotation_translation(s, r, Vec3::ZERO),
             );
         }
-        Ok(snapshot(o, o.root(), false, &over))
+        let root = o.resolve_node(p.node.as_deref())?;
+        Ok(snapshot(o, root, false, &over))
     })?;
     let out = render_snapshot(&snap, &opts)?;
     let mut m = resp(&p.object, None, snap.version);
@@ -376,7 +418,7 @@ fn preview_pose(ctx: &ToolContext, p: PreviewPoseParams) -> ToolResult<ToolOutpu
     );
     m.insert(
         "posed_nodes".into(),
-        json!(p.poses.iter().map(|q| q.node.as_str()).collect::<Vec<_>>()),
+        json!(p.poses.keys().collect::<Vec<_>>()),
     );
     if let Some((lo, hi)) = snap.bounds {
         m.insert(

@@ -32,8 +32,8 @@ pub struct RenderIdsParams {
     #[serde(default)]
     pub region: Option<RegionParam>,
     /// Faces covering fewer pixels than this get no label (default 150).
-    #[serde(default)]
-    pub min_label_area: Option<u32>,
+    #[serde(default, alias = "min_label_area")]
+    pub min_label_area_px: Option<u32>,
     /// Also draw a labeled N×N grid (for pick_faces cells).
     #[serde(default)]
     pub grid: Option<u32>,
@@ -47,15 +47,18 @@ pub struct PickFacesParams {
     #[serde(default)]
     pub node: Option<String>,
     pub view: View,
-    /// Grid cells like "B2:D4" or "C3" (same grid as the render's `grid` overlay).
+    /// One grid cell like "C3" (same grid as the render's `grid` overlay).
+    #[serde(default)]
+    pub cell: Option<String>,
+    /// A block of grid cells like "B2:D4".
     #[serde(default)]
     pub cells: Option<String>,
     /// Or a normalized rectangle [x0, y0, x1, y1] of the view (0-1, y down).
-    #[serde(default)]
-    pub rect: Option<[f32; 4]>,
-    /// Or a single normalized point [x, y] of the view: returns the face under it.
-    #[serde(default)]
-    pub point: Option<[f32; 2]>,
+    #[serde(default, alias = "rect")]
+    pub region: Option<[f32; 4]>,
+    /// Or a single normalized point [x, y] of the view (0-1, y down): the face under it.
+    #[serde(default, alias = "point")]
+    pub point_norm: Option<[f32; 2]>,
     /// Grid size used by `cells` (default 8).
     #[serde(default)]
     pub grid_size: Option<u32>,
@@ -84,7 +87,7 @@ Example: render_ids {\"object\":\"house\",\"views\":[\"front\",\"top\"]}",
             "render",
             Read,
             Object,
-            "Return the faces visible in a region of a view: grid cells (as drawn by the grid overlay), a normalized rect, or a point. \
+            "Return the faces visible in part of a view: a grid `cell` (\"C3\") or `cells` (\"B2:D4\", as drawn by the grid overlay), a normalized `region` [x0,y0,x1,y1], or a `point_norm` [x,y]. \
 Only faces actually visible in that view are returned (occluded faces are not). The result has a ready-to-use selector per node. \
 Example: pick_faces {\"object\":\"house\",\"view\":\"front\",\"cells\":\"C5:F8\"}",
             pick_faces,
@@ -93,7 +96,7 @@ Example: pick_faces {\"object\":\"house\",\"view\":\"front\",\"cells\":\"C5:F8\"
 }
 
 fn render_ids(ctx: &ToolContext, p: RenderIdsParams) -> ToolResult<ToolOutput> {
-    let min_label_area = p.min_label_area.unwrap_or(150);
+    let min_label_area = p.min_label_area_px.unwrap_or(150);
     let opts = RenderOptions {
         views: p.views.clone().unwrap_or_else(|| View::ALL.to_vec()),
         cell: cell_size(Some(p.cell_size.unwrap_or(384)))?,
@@ -172,22 +175,29 @@ fn id_buffer(snap: &SceneSnapshot, view: View) -> ToolResult<(Vec<u64>, u32, u32
 }
 
 fn pick_faces(ctx: &ToolContext, p: PickFacesParams) -> ToolResult<ToolOutput> {
-    let given = [p.cells.is_some(), p.rect.is_some(), p.point.is_some()]
+    let cells = match (&p.cell, &p.cells) {
+        (Some(_), Some(_)) => {
+            return Err(ToolError::invalid("pass `cell` or `cells`, not both"));
+        }
+        (Some(c), None) | (None, Some(c)) => Some(c.clone()),
+        (None, None) => None,
+    };
+    let given = [cells.is_some(), p.region.is_some(), p.point_norm.is_some()]
         .iter()
         .filter(|x| **x)
         .count();
     if given != 1 {
         return Err(ToolError::invalid(
-            "pass exactly one of `cells`, `rect` or `point`",
+            "pass exactly one of `cell`, `cells`, `region` or `point_norm`",
         ));
     }
     let min_inside = p.min_inside.unwrap_or(0.0);
     if !(0.0..=1.0).contains(&min_inside) {
         return Err(ToolError::invalid("min_inside must be between 0 and 1"));
     }
-    let win = if let Some(c) = &p.cells {
+    let win = if let Some(c) = &cells {
         cells_window(c, p.grid_size.unwrap_or(8).clamp(1, 26))?
-    } else if let Some(r) = p.rect {
+    } else if let Some(r) = p.region {
         region_window(&RegionParam {
             view: p.view,
             cells: None,
@@ -196,10 +206,10 @@ fn pick_faces(ctx: &ToolContext, p: PickFacesParams) -> ToolResult<ToolOutput> {
         })?
         .1
     } else {
-        let [x, y] = p.point.unwrap();
+        let [x, y] = p.point_norm.unwrap();
         if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
             return Err(ToolError::invalid(
-                "point must be [x, y] with 0 <= x, y <= 1",
+                "point_norm must be [x, y] with 0 <= x, y <= 1",
             ));
         }
         Window {
@@ -217,7 +227,7 @@ fn pick_faces(ctx: &ToolContext, p: PickFacesParams) -> ToolResult<ToolOutput> {
     // total visible pixels per face, and pixels inside the region
     let mut total: BTreeMap<u64, u32> = BTreeMap::new();
     let mut inside: BTreeMap<u64, u32> = BTreeMap::new();
-    let (px0, py0, px1, py1) = if p.point.is_some() {
+    let (px0, py0, px1, py1) = if p.point_norm.is_some() {
         let x = ((win.x0 * w as f32) as u32).min(w - 1);
         let y = ((win.y0 * h as f32) as u32).min(h - 1);
         (x, y, x + 1, y + 1)

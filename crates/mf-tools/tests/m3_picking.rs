@@ -78,7 +78,7 @@ fn pick_faces_by_cells_rect_and_point() {
     // whole view: exactly the visible front faces, never back faces
     let p = env.call(
         "pick_faces",
-        json!({"object": "house", "view": "front", "rect": [0, 0, 1, 1]}),
+        json!({"object": "house", "view": "front", "region": [0, 0, 1, 1]}),
     );
     assert_eq!(p.json["faces"]["house"], all_front.as_str());
     assert_eq!(
@@ -88,7 +88,7 @@ fn pick_faces_by_cells_rect_and_point() {
     // left half of the view (+X right in the front view): the two -X faces
     let left = env.call(
         "pick_faces",
-        json!({"object": "house", "view": "front", "rect": [0, 0, 0.5, 1], "min_inside": 0.9}),
+        json!({"object": "house", "view": "front", "region": [0, 0, 0.5, 1], "min_inside": 0.9}),
     );
     assert_eq!(left.json["count"], 2);
     let sel = left.json["selectors"]["house"]["selector"].clone();
@@ -102,7 +102,7 @@ fn pick_faces_by_cells_rect_and_point() {
     // point at the center of the top-right quadrant
     let pt = env.call(
         "pick_faces",
-        json!({"object": "house", "view": "front", "point": [0.6, 0.4]}),
+        json!({"object": "house", "view": "front", "point_norm": [0.6, 0.4]}),
     );
     assert_eq!(pt.json["count"], 1);
     // cells on an 8x8 grid
@@ -114,7 +114,7 @@ fn pick_faces_by_cells_rect_and_point() {
     // empty corner
     let e = env.call(
         "pick_faces",
-        json!({"object": "house", "view": "front", "point": [0.01, 0.01]}),
+        json!({"object": "house", "view": "front", "point_norm": [0.01, 0.01]}),
     );
     assert_eq!(e.json["count"], 0);
     assert!(e.json["hint"].is_string());
@@ -146,7 +146,7 @@ fn picks_respect_occlusion_and_nodes() {
     env.call("create_box", json!({"object": "o", "node": "knob", "parent": "o", "size": [0.4, 0.4, 0.4], "center": [0, 1, 0.5]}));
     let p = env.call(
         "pick_faces",
-        json!({"object": "o", "view": "front", "point": [0.5, 0.5]}),
+        json!({"object": "o", "view": "front", "point_norm": [0.5, 0.5]}),
     );
     assert_eq!(
         p.json["faces"]
@@ -162,7 +162,7 @@ fn picks_respect_occlusion_and_nodes() {
     // restricted to the wall node's subtree, the knob still occludes nothing outside it
     let w = env.call(
         "pick_faces",
-        json!({"object": "o", "node": "knob", "view": "front", "rect": [0, 0, 1, 1]}),
+        json!({"object": "o", "node": "knob", "view": "front", "region": [0, 0, 1, 1]}),
     );
     assert_eq!(w.json["faces"].as_object().unwrap().len(), 1);
 }
