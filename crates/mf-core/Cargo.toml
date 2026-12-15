@@ -12,3 +12,9 @@ serde_json.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 glam.workspace = true
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints]
+workspace = true

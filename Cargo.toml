@@ -6,7 +6,7 @@ default-members = ["crates/mf-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 rust-version = "1.88"
 repository = "https://github.com/meshforge/meshforge"
 
@@ -21,7 +21,7 @@ mf-tools = { path = "crates/mf-tools" }
 mf-server = { path = "crates/mf-server" }
 
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 schemars = "1.2"
 thiserror = "2"
 glam = { version = "0.34", features = ["serde"] }
@@ -38,3 +38,9 @@ panic = "abort"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[workspace.lints.clippy]
+# ToolError carries a message, a hint and details for agents; errors are not on hot paths.
+result_large_err = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

@@ -1,0 +1,323 @@
+//! Export tools (§12, §14.10).
+
+use crate::context::ToolContext;
+use crate::output::ToolOutput;
+use crate::registry::{Scope, ToolKind, ToolSpec};
+use glam::Vec3;
+use mf_core::{FaceId, ToolError, ToolResult};
+use mf_export::{ExportMaterial, ExportMesh, ExportNode, ExportScene, TextureFilter, write_glb};
+use mf_scene::{MeshId, NodeId, Object};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterParam {
+    #[default]
+    Linear,
+    Nearest,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportParams {
+    pub object: String,
+    /// Output path (.glb). Relative paths are resolved against the project directory.
+    pub path: String,
+    /// Texture sampling: "linear" (default) or "nearest" (crisp pixel art / palettes).
+    #[serde(default)]
+    pub texture_filter: FilterParam,
+    /// Include hidden nodes (default false).
+    #[serde(default)]
+    pub include_hidden: bool,
+    /// Allow writing outside the project directory (default false).
+    #[serde(default)]
+    pub allow_outside_project: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportSceneParams {
+    pub path: String,
+    /// Objects to export (default: all), placed side by side along +X.
+    #[serde(default)]
+    pub objects: Option<Vec<String>>,
+    #[serde(default)]
+    pub texture_filter: FilterParam,
+    #[serde(default)]
+    pub allow_outside_project: bool,
+}
+
+pub fn tools() -> Vec<ToolSpec> {
+    use Scope::*;
+    use ToolKind::*;
+    vec![
+        ToolSpec::new(
+            "export_glb",
+            "export",
+            Read,
+            Object,
+            "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors. \
+Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+            export_glb,
+        ),
+        ToolSpec::new(
+            "export_scene_glb",
+            "export",
+            Read,
+            Server,
+            "Export several objects into one .glb, side by side along +X as top-level nodes. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
+            export_scene_glb,
+        ),
+    ]
+}
+
+/// Resolve an output path inside the project (unless allowed outside).
+pub fn resolve_output(
+    ctx: &ToolContext,
+    path: &str,
+    ext: &str,
+    allow_outside: bool,
+) -> ToolResult<PathBuf> {
+    if path.trim().is_empty() {
+        return Err(ToolError::invalid("path is empty"));
+    }
+    let p = Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        ctx.engine.project_dir().join(p)
+    };
+    if abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        != Some(ext.into())
+    {
+        return Err(ToolError::invalid(format!("path must end with .{ext}")));
+    }
+    let norm = normalize(&abs);
+    let root = normalize(
+        &ctx.engine
+            .project_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| ctx.engine.project_dir().to_path_buf()),
+    );
+    let norm_c = canonical_parent(&norm);
+    if !allow_outside && !norm_c.starts_with(&root) {
+        return Err(ToolError::invalid(format!(
+            "refusing to write outside the project directory: {}",
+            norm.display()
+        ))
+        .hint("use a relative path, or pass allow_outside_project=true"));
+    }
+    Ok(norm)
+}
+
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Canonicalize the deepest existing ancestor (resolves symlinks like /tmp on macOS).
+fn canonical_parent(p: &Path) -> PathBuf {
+    let mut existing = p.to_path_buf();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(n) => rest.push(n.to_os_string()),
+            None => break,
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = existing.canonicalize().unwrap_or(existing);
+    for r in rest.into_iter().rev() {
+        base.push(r);
+    }
+    base
+}
+
+/// Atomic file write: temp file in the same directory, then rename.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> ToolResult<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| ToolError::io(format!("cannot create {}: {e}", dir.display())))?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| ToolError::io(format!("cannot write {}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        ToolError::io(format!("cannot write {}: {e}", path.display()))
+    })
+}
+
+/// Collect export nodes of one object (appended to `nodes`). Returns the root index.
+fn collect<'a>(
+    o: &'a Object,
+    include_hidden: bool,
+    nodes: &mut Vec<ExportNode>,
+    meshes: &mut Vec<(MeshId, &'a Object)>,
+    mesh_index: &mut BTreeMap<(String, MeshId), usize>,
+) -> usize {
+    fn walk<'a>(
+        o: &'a Object,
+        id: NodeId,
+        include_hidden: bool,
+        nodes: &mut Vec<ExportNode>,
+        meshes: &mut Vec<(MeshId, &'a Object)>,
+        mesh_index: &mut BTreeMap<(String, MeshId), usize>,
+    ) -> Option<usize> {
+        let n = o.node(id);
+        if !include_hidden && !n.visible {
+            return None;
+        }
+        let mesh = n.mesh.filter(|&m| o.mesh(m).face_count() > 0).map(|m| {
+            *mesh_index.entry((o.name.clone(), m)).or_insert_with(|| {
+                meshes.push((m, o));
+                meshes.len() - 1
+            })
+        });
+        let idx = nodes.len();
+        nodes.push(ExportNode {
+            name: n.name.clone(),
+            translation: n.translation,
+            rotation: n.rotation,
+            scale: n.scale,
+            mesh,
+            children: vec![],
+        });
+        let children: Vec<usize> = n
+            .children
+            .iter()
+            .filter_map(|&c| walk(o, c, include_hidden, nodes, meshes, mesh_index))
+            .collect();
+        nodes[idx].children = children;
+        Some(idx)
+    }
+    walk(o, o.root(), include_hidden, nodes, meshes, mesh_index).unwrap_or(0)
+}
+
+fn do_export(
+    objs: &[&Object],
+    include_hidden: bool,
+    filter: FilterParam,
+    side_by_side: bool,
+) -> ToolResult<(Vec<u8>, mf_export::ExportStats)> {
+    let mut nodes = Vec::new();
+    let mut meshes: Vec<(MeshId, &Object)> = Vec::new();
+    let mut mesh_index = BTreeMap::new();
+    let mut roots = Vec::new();
+    let mut x = 0.0f32;
+    for o in objs {
+        let r = collect(o, include_hidden, &mut nodes, &mut meshes, &mut mesh_index);
+        if side_by_side && let Some((lo, hi)) = o.world_bounds(o.root(), include_hidden) {
+            nodes[r].translation += Vec3::new(x - lo.x, 0.0, 0.0);
+            x += (hi.x - lo.x) + 1.0;
+        }
+        roots.push(r);
+    }
+    let colors: Vec<_> = meshes
+        .iter()
+        .map(|(m, o)| {
+            let mesh = o.mesh(*m);
+            let paint = &o.state.paint;
+            move |f: FaceId| paint.face_color(mesh.face(f).and_then(|x| x.paint)).0
+        })
+        .collect();
+    let export_meshes: Vec<ExportMesh> = meshes
+        .iter()
+        .zip(&colors)
+        .map(|((m, o), c)| {
+            let users = o.mesh_users(*m);
+            let name = users
+                .first()
+                .map(|&u| o.node_name(u).to_string())
+                .unwrap_or_else(|| format!("mesh{m}"));
+            ExportMesh {
+                name,
+                mesh: o.mesh(*m),
+                uv: None,
+                color: Some(c as &dyn Fn(FaceId) -> [u8; 4]),
+            }
+        })
+        .collect();
+    let scene = ExportScene {
+        generator: format!("meshforge {}", env!("CARGO_PKG_VERSION")),
+        nodes,
+        roots,
+        meshes: export_meshes,
+        material: ExportMaterial {
+            name: objs.first().map(|o| o.name.clone()).unwrap_or_default(),
+            base_color_factor: [1.0; 4],
+            base_color_png: None,
+            filter: if filter == FilterParam::Nearest {
+                TextureFilter::Nearest
+            } else {
+                TextureFilter::Linear
+            },
+        },
+        tangents: false,
+    };
+    Ok(write_glb(&scene))
+}
+
+fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
+    let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
+    let (bytes, stats, version) = ctx.engine.read(&p.object, |o| {
+        if o.face_count() == 0 {
+            return Err(ToolError::invalid(format!(
+                "object '{}' has no geometry to export",
+                o.name
+            )));
+        }
+        let (b, s) = do_export(&[o], p.include_hidden, p.texture_filter, false)?;
+        Ok((b, s, o.version))
+    })?;
+    write_atomic(&path, &bytes)?;
+    Ok(ToolOutput::json(json!({
+        "object": p.object, "version": version, "path": path.display().to_string(),
+        "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "vertices": stats.vertices, "triangles": stats.triangles,
+    })))
+}
+
+fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolOutput> {
+    let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
+    let names = p
+        .objects
+        .clone()
+        .unwrap_or_else(|| ctx.engine.object_names());
+    if names.is_empty() {
+        return Err(ToolError::invalid("there are no objects to export"));
+    }
+    let arcs = names
+        .iter()
+        .map(|n| ctx.engine.object(n))
+        .collect::<ToolResult<Vec<_>>>()?;
+    let guards: Vec<_> = arcs
+        .iter()
+        .map(|a| a.read().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let objs: Vec<&Object> = guards.iter().map(|g| &**g).collect();
+    let (bytes, stats) = do_export(&objs, false, p.texture_filter, true)?;
+    drop(guards);
+    write_atomic(&path, &bytes)?;
+    Ok(ToolOutput::json(json!({
+        "objects": names, "path": path.display().to_string(),
+        "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "triangles": stats.triangles,
+    })))
+}

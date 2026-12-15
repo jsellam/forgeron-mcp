@@ -1,25 +1,295 @@
-//! The engine: all state shared by tool handlers.
+//! The engine: the scene store shared by every transport (§3.1, §6).
 
+use crate::context::ToolContext;
+use mf_core::{ErrorCode, ToolError, ToolResult};
+use mf_scene::Object;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub project_dir: PathBuf,
+    /// Undo stack depth per object.
+    pub undo_limit: usize,
+    /// Ownership expires after this idle time.
+    pub owner_timeout: Duration,
 }
 
-/// Holds the scene and configuration. Shared by all transports.
-#[derive(Debug)]
+impl EngineConfig {
+    pub fn new(project_dir: impl Into<PathBuf>) -> Self {
+        EngineConfig {
+            project_dir: project_dir.into(),
+            undo_limit: 64,
+            owner_timeout: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+pub type ObjectRef = Arc<RwLock<Object>>;
+
+/// Hooks called after changes (persistence plugs in here).
+pub trait ChangeListener: Send + Sync {
+    fn object_changed(&self, _name: &str) {}
+    fn object_removed(&self, _name: &str) {}
+}
+
+/// Holds the scene and configuration.
 pub struct Engine {
     config: EngineConfig,
+    objects: RwLock<BTreeMap<String, ObjectRef>>,
+    listener: RwLock<Option<Arc<dyn ChangeListener>>>,
+    counter: AtomicU64,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("project_dir", &self.config.project_dir)
+            .finish()
+    }
+}
+
+fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
-        Engine { config }
+        Engine {
+            config,
+            objects: RwLock::new(BTreeMap::new()),
+            listener: RwLock::new(None),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
     }
 
     pub fn project_dir(&self) -> &Path {
         &self.config.project_dir
     }
+
+    pub fn set_listener(&self, l: Arc<dyn ChangeListener>) {
+        *write(&self.listener) = Some(l);
+    }
+
+    fn notify_changed(&self, name: &str) {
+        if let Some(l) = read(&self.listener).as_ref() {
+            l.object_changed(name);
+        }
+    }
+
+    fn notify_removed(&self, name: &str) {
+        if let Some(l) = read(&self.listener).as_ref() {
+            l.object_removed(name);
+        }
+    }
+
+    /// A process-wide increasing counter (render file names, etc.).
+    pub fn next_counter(&self) -> u64 {
+        self.counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    // ------------------------------------------------------------ objects
+
+    pub fn object_names(&self) -> Vec<String> {
+        read(&self.objects).keys().cloned().collect()
+    }
+
+    pub fn object(&self, name: &str) -> ToolResult<ObjectRef> {
+        read(&self.objects).get(name).cloned().ok_or_else(|| {
+            ToolError::not_found(format!("object '{name}' does not exist"))
+                .hint("call list_objects to see existing objects, or create_object to make one")
+        })
+    }
+
+    /// Insert a loaded or new object.
+    pub fn insert_object(&self, obj: Object) -> ToolResult<()> {
+        let mut map = write(&self.objects);
+        if map.contains_key(&obj.name) {
+            return Err(ToolError::new(
+                ErrorCode::AlreadyExists,
+                format!("object '{}' already exists", obj.name),
+            )
+            .hint("pick another name, or call delete_object first"));
+        }
+        let name = obj.name.clone();
+        map.insert(name.clone(), Arc::new(RwLock::new(obj)));
+        drop(map);
+        self.notify_changed(&name);
+        Ok(())
+    }
+
+    pub fn create_object(&self, name: &str) -> ToolResult<()> {
+        let mut obj = Object::new(name)?;
+        obj.history.limit = self.config.undo_limit;
+        self.insert_object(obj)
+    }
+
+    pub fn delete_object(&self, ctx: &ToolContext, name: &str) -> ToolResult<()> {
+        let arc = self.object(name)?;
+        {
+            let mut obj = write(&arc);
+            self.check_owner(ctx, &mut obj)?;
+        }
+        write(&self.objects).remove(name);
+        self.notify_removed(name);
+        Ok(())
+    }
+
+    pub fn rename_object(&self, ctx: &ToolContext, name: &str, new_name: &str) -> ToolResult<u64> {
+        mf_scene::validate_name("object", new_name)?;
+        let mut map = write(&self.objects);
+        if map.contains_key(new_name) {
+            return Err(ToolError::new(
+                ErrorCode::AlreadyExists,
+                format!("object '{new_name}' already exists"),
+            ));
+        }
+        let arc = map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ToolError::not_found(format!("object '{name}' does not exist")))?;
+        let version = {
+            let mut obj = write(&arc);
+            self.check_owner(ctx, &mut obj)?;
+            check_version(ctx, &obj)?;
+            obj.name = new_name.to_string();
+            let root = obj.root();
+            if obj.node_name(root) == name {
+                let _ = obj.rename_node(root, new_name);
+            }
+            obj.version += 1;
+            obj.version
+        };
+        map.remove(name);
+        map.insert(new_name.to_string(), arc);
+        drop(map);
+        self.notify_removed(name);
+        self.notify_changed(new_name);
+        Ok(version)
+    }
+
+    // ------------------------------------------------------------ access
+
+    /// Run a read-only closure on an object.
+    pub fn read<R>(&self, name: &str, f: impl FnOnce(&Object) -> ToolResult<R>) -> ToolResult<R> {
+        let arc = self.object(name)?;
+        let obj = read(&arc);
+        f(&obj)
+    }
+
+    fn check_owner(&self, ctx: &ToolContext, obj: &mut Object) -> ToolResult<()> {
+        if let (Some(owner), Some(seen)) = (&obj.owner, obj.owner_seen) {
+            if seen.elapsed() > self.config.owner_timeout {
+                obj.owner = None;
+                obj.owner_seen = None;
+            } else if ctx.agent_id() != Some(owner.as_str()) {
+                return Err(ToolError::new(
+                    ErrorCode::NotOwner,
+                    format!("object '{}' is claimed by agent '{owner}'", obj.name),
+                )
+                .hint(
+                    "pass the owner's agent_id, wait for release_object, or work on another object",
+                )
+                .details(serde_json::json!({ "owner": owner })));
+            } else {
+                obj.owner_seen = Some(Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a mutation atomically: owner and version checks, snapshot for undo,
+    /// restore on error, version bump on success.
+    pub fn mutate<R>(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        f: impl FnOnce(&mut Object) -> ToolResult<R>,
+    ) -> ToolResult<(R, u64)> {
+        self.mutate_with(ctx, name, true, f)
+    }
+
+    /// Like [`Engine::mutate`]; `record = false` skips the undo stack (used by undo/redo/rollback).
+    pub fn mutate_with<R>(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        record: bool,
+        f: impl FnOnce(&mut Object) -> ToolResult<R>,
+    ) -> ToolResult<(R, u64)> {
+        let arc = self.object(name)?;
+        let mut obj = write(&arc);
+        self.check_owner(ctx, &mut obj)?;
+        check_version(ctx, &obj)?;
+        let before = obj.state.clone();
+        match f(&mut obj) {
+            Ok(r) => {
+                #[cfg(debug_assertions)]
+                for (id, m) in &obj.state.meshes {
+                    if let Err(e) = m.check_invariants() {
+                        let msg = format!("internal mesh invariant violated in mesh {id}: {e}");
+                        obj.restore(before);
+                        return Err(ToolError::internal(msg));
+                    }
+                }
+                if record {
+                    obj.history.push(before);
+                }
+                obj.version += 1;
+                obj.update_watermarks();
+                let v = obj.version;
+                drop(obj);
+                self.notify_changed(name);
+                Ok((r, v))
+            }
+            Err(e) => {
+                obj.restore(before);
+                Err(e)
+            }
+        }
+    }
+
+    /// Mutate without the version / owner checks or history (claim/release bookkeeping).
+    pub fn with_object_mut<R>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&mut Object) -> ToolResult<R>,
+    ) -> ToolResult<R> {
+        let arc = self.object(name)?;
+        let mut obj = write(&arc);
+        f(&mut obj)
+    }
+
+    pub fn owner_timeout(&self) -> Duration {
+        self.config.owner_timeout
+    }
+}
+
+fn check_version(ctx: &ToolContext, obj: &Object) -> ToolResult<()> {
+    if let Some(ev) = ctx.meta.expected_version
+        && ev != obj.version
+    {
+        return Err(ToolError::new(
+            ErrorCode::Conflict,
+            format!(
+                "object '{}' is at version {}, not {ev}",
+                obj.name, obj.version
+            ),
+        )
+        .hint("re-read the object (describe) and retry with the current version")
+        .details(serde_json::json!({ "current_version": obj.version })));
+    }
+    Ok(())
 }

@@ -1,7 +1,9 @@
 //! The `meshforge` binary.
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -16,6 +18,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run an MCP server on stdin/stdout.
+    Mcp {
+        /// Run the engine in this process instead of relaying to a daemon.
+        #[arg(long)]
+        standalone: bool,
+        /// Project directory (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// List the tools, or describe one tool.
     Tools {
         /// Tool to describe.
@@ -30,6 +41,30 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Tools { tool, json } => cmd_tools(tool.as_deref(), json),
+        Command::Mcp {
+            standalone: _,
+            project,
+        } => cmd_mcp(project),
+    }
+}
+
+fn project_dir(p: Option<PathBuf>) -> PathBuf {
+    let dir = p.unwrap_or_else(|| std::env::current_dir().expect("current directory"));
+    std::fs::create_dir_all(&dir).ok();
+    dir.canonicalize().unwrap_or(dir)
+}
+
+fn cmd_mcp(project: Option<PathBuf>) -> ExitCode {
+    let dir = project_dir(project);
+    let engine = Arc::new(mf_tools::Engine::new(mf_tools::EngineConfig::new(dir)));
+    let handler = mf_server::McpHandler::new(engine, Arc::new(mf_tools::registry()));
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    match rt.block_on(mf_server::mcp::serve_stdio(handler)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("meshforge mcp: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

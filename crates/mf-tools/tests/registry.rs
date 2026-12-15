@@ -2,9 +2,7 @@ use mf_tools::{Engine, EngineConfig, ErrorCode, ToolContext, registry};
 use serde_json::json;
 
 fn engine() -> Engine {
-    Engine::new(EngineConfig {
-        project_dir: std::env::temp_dir(),
-    })
+    Engine::new(EngineConfig::new(std::env::temp_dir()))
 }
 
 #[test]

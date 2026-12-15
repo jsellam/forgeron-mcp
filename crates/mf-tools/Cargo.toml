@@ -8,6 +8,16 @@ rust-version.workspace = true
 
 [dependencies]
 mf-core.workspace = true
+mf-scene.workspace = true
+mf-render.workspace = true
+mf-export.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+gltf = { version = "1.4", default-features = false, features = ["import", "names", "utils"] }
+
+[lints]
+workspace = true

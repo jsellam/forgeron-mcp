@@ -2,12 +2,23 @@
 
 use crate::registry::{Registry, ToolSpec};
 
-mod server;
+pub mod common;
+pub mod export;
+pub mod modeling;
+pub mod nodes;
+pub mod primitives;
+pub mod render;
+pub mod scene;
 
-/// Build the full registry.
+/// All tool definitions, in catalog order.
 pub fn all_tools() -> Vec<ToolSpec> {
     let mut v = Vec::new();
-    v.extend(server::tools());
+    v.extend(scene::tools());
+    v.extend(nodes::tools());
+    v.extend(primitives::tools());
+    v.extend(modeling::tools());
+    v.extend(render::tools());
+    v.extend(export::tools());
     v
 }
 

@@ -1,0 +1,1188 @@
+//! Modeling, selection and validation tools (§14.4, §14.5).
+
+use super::common::*;
+use crate::context::ToolContext;
+use crate::output::ToolOutput;
+use crate::registry::{Scope, ToolKind, ToolSpec};
+use glam::{Mat3, Mat4, Vec3};
+use mf_core::math::{euler_xyz_deg, round_vec};
+use mf_core::ops::{self, Direction};
+use mf_core::{
+    Axis, EdgeList, EdgeRef, ErrorCode, IdList, Mesh, OpReport, Selector, ToolError, ToolResult,
+    format_ids,
+};
+use mf_scene::Object;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Maximum faces returned by get_geometry.
+pub const GEOMETRY_CAP: usize = 2000;
+
+/// Result of a mesh operation run through [`mesh_op`].
+pub struct MeshOpOut<R> {
+    pub r: R,
+    pub rep: OpReport,
+    pub node: String,
+    pub version: u64,
+    pub node_created: bool,
+    /// Other nodes sharing the edited mesh.
+    pub instances: Vec<String>,
+}
+
+impl<R> MeshOpOut<R> {
+    /// Add `affected_instances` / `node_created` to a response.
+    pub fn extra(&self, m: &mut Map<String, Value>) {
+        if !self.instances.is_empty() {
+            m.insert("affected_instances".into(), json!(self.instances));
+        }
+        if self.node_created {
+            m.insert("node_created".into(), json!(true));
+        }
+    }
+}
+
+/// Run an operation on a node's mesh inside an atomic object mutation.
+/// The closure gets the mesh and the node's world matrix.
+pub fn mesh_op<R>(
+    ctx: &ToolContext,
+    object: &str,
+    node: Option<&str>,
+    parent: Option<&str>,
+    f: impl FnOnce(&mut Mesh, Mat4) -> ToolResult<R>,
+) -> ToolResult<MeshOpOut<R>> {
+    let ((r, rep, name, created, instances), version) =
+        ctx.engine.mutate(ctx, object, |o: &mut Object| {
+            let (id, created) = node_or_create(o, node, parent)?;
+            let world = o.world_matrix(id);
+            let name = o.node_name(id).to_string();
+            let mesh = o.mesh_mut(id);
+            mesh.begin_op();
+            let r = f(mesh, world).map_err(|e| ctx_err(e, object, &name))?;
+            let rep = mesh.end_op();
+            let mid = o.node(id).mesh.unwrap();
+            let instances: Vec<String> = o
+                .mesh_users(mid)
+                .into_iter()
+                .filter(|&n| n != id)
+                .map(|n| o.node_name(n).to_string())
+                .collect();
+            Ok((r, rep, name, created, instances))
+        })?;
+    Ok(MeshOpOut {
+        r,
+        rep,
+        node: name,
+        version,
+        node_created: created,
+        instances,
+    })
+}
+
+fn ctx_err(mut e: ToolError, object: &str, node: &str) -> ToolError {
+    if e.code == ErrorCode::NotFound && !e.message.contains(" of object ") {
+        e.message = format!("{} in node '{node}' of object '{object}'", e.message);
+    }
+    e
+}
+
+/// Run a read-only closure on a node's mesh.
+fn read_mesh<R>(
+    ctx: &ToolContext,
+    object: &str,
+    node: Option<&str>,
+    f: impl FnOnce(&Object, mf_scene::NodeId, &Mesh) -> ToolResult<R>,
+) -> ToolResult<(R, u64, String)> {
+    ctx.engine.read(object, |o| {
+        let id = o.resolve_node(node)?;
+        let mesh = o.require_mesh(id)?;
+        let name = o.node_name(id).to_string();
+        let r = f(o, id, mesh).map_err(|e| ctx_err(e, object, &name))?;
+        Ok((r, o.version, name))
+    })
+}
+
+fn validate_group(g: &Option<String>) -> ToolResult<()> {
+    if let Some(g) = g {
+        mf_scene::validate_name("group", g)?;
+    }
+    Ok(())
+}
+
+fn finish<R>(object: &str, out: &MeshOpOut<R>, extra: Value) -> ToolOutput {
+    let mut m = resp(object, Some(&out.node), out.version);
+    if let Value::Object(e) = extra {
+        m.extend(e);
+    }
+    report_json(&out.rep, &mut m);
+    out.extra(&mut m);
+    ToolOutput::json(Value::Object(m))
+}
+
+// ------------------------------------------------------------------ params
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionMode {
+    /// Treat the selection as one connected region (default).
+    #[default]
+    Region,
+    /// Process each face separately.
+    Individual,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DirectionParam {
+    /// "normal": along the region's average normal.
+    Normal(NormalWord),
+    /// A vector in the node's local space (length ignored).
+    Vector([f32; 3]),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalWord {
+    Normal,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtrudeParams {
+    pub object: String,
+    /// Node (default: root).
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Faces to extrude.
+    pub selector: Selector,
+    /// Distance in meters (negative pushes inward).
+    pub distance: f32,
+    #[serde(default)]
+    pub mode: RegionMode,
+    /// "normal" (default) or a local-space vector [x,y,z].
+    #[serde(default)]
+    pub direction: Option<DirectionParam>,
+    /// Add the new side faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InsetParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    /// Inset distance in the face plane (meters).
+    pub thickness: f32,
+    /// Then move the inner faces along their normal (negative = into the surface).
+    #[serde(default)]
+    pub depth: f32,
+    #[serde(default)]
+    pub mode: RegionMode,
+    /// Add the rim faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BevelParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Edges to bevel.
+    pub edges: EdgeList,
+    /// Distance the new edges slide along adjacent edges (meters).
+    pub width: f32,
+    /// Number of segments of the rounded profile (default 1 = chamfer).
+    #[serde(default = "one")]
+    pub segments: u32,
+    /// Add the new faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoopCutParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// An edge of the quad ring to cut across, as [a, b] (preferred) or an edge ID.
+    pub edge: EdgeRef,
+    /// Number of loops (default 1).
+    #[serde(default = "one")]
+    pub cuts: u32,
+    /// With one cut: position along the edge from `a` (0-1, default 0.5).
+    #[serde(default = "half")]
+    pub position: f32,
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubdivideParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    /// Cuts per edge (default 1).
+    #[serde(default = "one")]
+    pub cuts: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Faces whose vertices move (or use `vertices`).
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    /// Vertex IDs to move.
+    #[serde(default)]
+    pub vertices: Option<IdList>,
+    /// Offset [x,y,z] in meters.
+    #[serde(default)]
+    pub offset: Option<[f32; 3]>,
+    /// Or: move the selection's bounds center to this point.
+    #[serde(default)]
+    pub to: Option<[f32; 3]>,
+    /// "local" (default, node space) or "world".
+    #[serde(default)]
+    pub space: ParamSpace,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    #[serde(default)]
+    pub vertices: Option<IdList>,
+    /// Euler degrees, XYZ order.
+    pub rotation_deg: [f32; 3],
+    /// "selection_center" (default), "node_origin" or a point [x,y,z].
+    #[serde(default)]
+    pub pivot: Option<PivotParam>,
+    #[serde(default)]
+    pub space: ParamSpace,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    #[serde(default)]
+    pub vertices: Option<IdList>,
+    /// Scale factor [x,y,z].
+    pub factor: [f32; 3],
+    /// "selection_center" (default), "node_origin" or a point [x,y,z].
+    #[serde(default)]
+    pub pivot: Option<PivotParam>,
+    #[serde(default)]
+    pub space: ParamSpace,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Mirror across the plane where this coordinate is 0.
+    pub axis: Axis,
+    /// Vertices closer than this to the plane are welded (default 0.0001).
+    #[serde(default = "thr")]
+    pub merge_threshold: f32,
+    /// Plane through the node origin ("local", default) or the world origin ("world").
+    #[serde(default)]
+    pub space: ParamSpace,
+}
+
+fn thr() -> f32 {
+    1e-4
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Faces to delete (vertices/edges left unused are removed too).
+    #[serde(default)]
+    pub faces: Option<Selector>,
+    /// Edges to delete, with the faces using them.
+    #[serde(default)]
+    pub edges: Option<EdgeList>,
+    /// Vertices to delete, with the faces using them.
+    #[serde(default)]
+    pub vertices: Option<IdList>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Vertices to consider (default: all).
+    #[serde(default)]
+    pub vertices: Option<IdList>,
+    /// Merge vertices closer than this (default 0.0001). Ignored with collapse=true.
+    #[serde(default = "thr")]
+    pub distance: f32,
+    /// Merge all given vertices into one at their center.
+    #[serde(default)]
+    pub collapse: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddVerticesParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// If `node` does not exist, create it under this parent.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Positions in node-local space.
+    pub positions: Vec<[f32; 3]>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddFaceParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Vertex IDs, counter-clockwise seen from the front side.
+    pub vertices: IdList,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectorParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadingMode {
+    Flat,
+    Smooth,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShadingParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    pub mode: ShadingMode,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgesParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub edges: EdgeList,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    pub group: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupNameParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub group: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeOptParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeometryPart {
+    Positions,
+    Faces,
+    Uvs,
+    Edges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetGeometryParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Restrict to these faces (default: all faces, if under the size cap).
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    /// Parts to return (default ["positions","faces"]). "edges" lists edges with seam/sharp flags.
+    #[serde(default)]
+    pub include: Option<Vec<GeometryPart>>,
+    /// Coordinates in "local" (default) or "world" space.
+    #[serde(default)]
+    pub space: ParamSpace,
+}
+
+// ------------------------------------------------------------------ registry
+
+pub fn tools() -> Vec<ToolSpec> {
+    use Scope::*;
+    use ToolKind::*;
+    vec![
+        ToolSpec::new(
+            "extrude",
+            "modeling",
+            Mutate,
+            Object,
+            "Extrude faces: the selected faces move by `distance` and side faces are created. Region mode (default) keeps neighbours connected; \
+individual extrudes each face. Returns top (moved faces) and sides. Example: extrude {\"object\":\"house\",\"selector\":{\"faces\":\"0\"},\"distance\":1.5,\"group\":\"roof\"}",
+            extrude,
+        ),
+        ToolSpec::new(
+            "inset",
+            "modeling",
+            Mutate,
+            Object,
+            "Inset faces: shrink them inside their outline by `thickness`, creating rim faces; `depth` then pushes them in/out (windows, panels). \
+Returns inner and rim. Example: inset {\"object\":\"house\",\"selector\":{\"faces\":\"2\"},\"thickness\":0.3,\"depth\":-0.05}",
+            inset,
+        ),
+        ToolSpec::new(
+            "bevel",
+            "modeling",
+            Mutate,
+            Object,
+            "Bevel (chamfer or round) edges by `width`; segments > 1 rounds them. Edges are vertex pairs [[a,b],...]. Returns faces_created and caps. \
+Example: bevel {\"object\":\"crate\",\"edges\":[[0,1],[1,2]],\"width\":0.05,\"segments\":2}",
+            bevel,
+        ),
+        ToolSpec::new(
+            "loop_cut",
+            "modeling",
+            Mutate,
+            Object,
+            "Insert edge loops across the ring of quads that contains `edge`. Returns edge_loops (vertex pairs) and replaced (face lineage). \
+Example: loop_cut {\"object\":\"house\",\"edge\":[0,4],\"cuts\":2}",
+            loop_cut,
+        ),
+        ToolSpec::new(
+            "subdivide",
+            "modeling",
+            Mutate,
+            Object,
+            "Subdivide faces (quads into grids, triangles into triangles, n-gons around a center with cuts=1). Neighbours get the new edge vertices. \
+Example: subdivide {\"object\":\"ground\",\"selector\":{\"all\":true},\"cuts\":2}",
+            subdivide,
+        ),
+        ToolSpec::new(
+            "move",
+            "modeling",
+            Mutate,
+            Object,
+            "Move vertices (of selected faces, or listed) by `offset`, or move their bounds center `to` a point. Space local (default) or world. \
+Example: move {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"offset\":[0,0.5,0]}",
+            move_tool,
+        ),
+        ToolSpec::new(
+            "rotate",
+            "modeling",
+            Mutate,
+            Object,
+            "Rotate vertices by Euler degrees (XYZ) around a pivot (selection_center default, node_origin, or a point). \
+Example: rotate {\"object\":\"tree\",\"selector\":{\"all\":true},\"rotation_deg\":[0,45,0]}",
+            rotate,
+        ),
+        ToolSpec::new(
+            "scale",
+            "modeling",
+            Mutate,
+            Object,
+            "Scale vertices by factor [x,y,z] around a pivot (selection_center default). Example: scale {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"factor\":[1.1,1,1.1]}",
+            scale,
+        ),
+        ToolSpec::new(
+            "mirror",
+            "modeling",
+            Mutate,
+            Object,
+            "Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. \
+Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. Example: mirror {\"object\":\"car\",\"node\":\"body\",\"axis\":\"x\"}",
+            mirror,
+        ),
+        ToolSpec::new(
+            "delete",
+            "modeling",
+            Mutate,
+            Object,
+            "Delete faces (selector), edges or vertices (with the faces that use them). Unused vertices and edges left behind are removed. \
+Example: delete {\"object\":\"house\",\"faces\":{\"faces\":\"3\"}}",
+            delete,
+        ),
+        ToolSpec::new(
+            "merge_vertices",
+            "modeling",
+            Mutate,
+            Object,
+            "Merge vertices closer than `distance` (default all vertices of the node), or collapse listed vertices into one. Returns merged (removed → kept). \
+Example: merge_vertices {\"object\":\"car\",\"node\":\"body\",\"distance\":0.001}",
+            merge_vertices,
+        ),
+        ToolSpec::new(
+            "add_vertices",
+            "modeling",
+            Mutate,
+            Object,
+            "Add loose vertices (node-local positions); connect them with add_face. Example: add_vertices {\"object\":\"sign\",\"positions\":[[0,0,0],[1,0,0],[1,1,0]]}",
+            add_vertices,
+        ),
+        ToolSpec::new(
+            "add_face",
+            "modeling",
+            Mutate,
+            Object,
+            "Create a face from existing vertices, counter-clockwise seen from its front. Example: add_face {\"object\":\"sign\",\"vertices\":[0,1,2]}",
+            add_face,
+        ),
+        ToolSpec::new(
+            "flip_normals",
+            "modeling",
+            Mutate,
+            Object,
+            "Reverse the winding (normal direction) of faces. Back faces render red-tinted. Example: flip_normals {\"object\":\"house\",\"selector\":{\"faces\":\"4\"}}",
+            flip_normals,
+        ),
+        ToolSpec::new(
+            "set_shading",
+            "modeling",
+            Mutate,
+            Object,
+            "Set faces to flat or smooth shading (smooth normals stop at sharp edges). Example: set_shading {\"object\":\"ball\",\"selector\":{\"all\":true},\"mode\":\"smooth\"}",
+            set_shading,
+        ),
+        ToolSpec::new(
+            "mark_sharp",
+            "modeling",
+            Mutate,
+            Object,
+            "Mark edges sharp (they split smooth shading). Example: mark_sharp {\"object\":\"car\",\"node\":\"body\",\"edges\":[[3,7]]}",
+            mark_sharp,
+        ),
+        ToolSpec::new(
+            "clear_sharp",
+            "modeling",
+            Mutate,
+            Object,
+            "Clear the sharp flag of edges. Example: clear_sharp {\"object\":\"car\",\"node\":\"body\",\"edges\":[[3,7]]}",
+            clear_sharp,
+        ),
+        ToolSpec::new(
+            "set_group",
+            "modeling",
+            Mutate,
+            Object,
+            "Add faces to a named group (created if needed). Faces may belong to several groups. Example: set_group {\"object\":\"house\",\"selector\":{\"faces\":\"5-9\"},\"group\":\"walls\"}",
+            set_group,
+        ),
+        ToolSpec::new(
+            "remove_from_group",
+            "modeling",
+            Mutate,
+            Object,
+            "Remove faces from a group. Example: remove_from_group {\"object\":\"house\",\"selector\":{\"faces\":\"5\"},\"group\":\"walls\"}",
+            remove_from_group,
+        ),
+        ToolSpec::new(
+            "delete_group",
+            "modeling",
+            Mutate,
+            Object,
+            "Delete a group (its faces are kept). Example: delete_group {\"object\":\"house\",\"group\":\"walls\"}",
+            delete_group,
+        ),
+        ToolSpec::new(
+            "list_groups",
+            "modeling",
+            Read,
+            Object,
+            "List the groups of a node's mesh with face counts and IDs. Example: list_groups {\"object\":\"house\"}",
+            list_groups,
+        ),
+        ToolSpec::new(
+            "get_geometry",
+            "modeling",
+            Read,
+            Object,
+            "Return raw geometry for selected faces: positions, faces (vertex IDs), uvs, edges (vertex pairs with flags). Capped at 2000 faces. \
+Example: get_geometry {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"include\":[\"positions\",\"faces\"]}",
+            get_geometry,
+        ),
+        ToolSpec::new(
+            "validate_mesh",
+            "modeling",
+            Read,
+            Object,
+            "Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out. \
+Example: validate_mesh {\"object\":\"house\"}",
+            validate_mesh,
+        ),
+        ToolSpec::new(
+            "select_faces",
+            "selection",
+            Read,
+            Object,
+            "Evaluate a selector and return the matching face IDs (nothing is stored). Use it to check a selector before an edit. \
+Example: select_faces {\"object\":\"house\",\"selector\":{\"normal\":{\"direction\":[0,1,0],\"max_angle_deg\":30}}}",
+            select_faces,
+        ),
+    ]
+}
+
+// ------------------------------------------------------------------ handlers
+
+fn extrude(ctx: &ToolContext, p: ExtrudeParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    let dir = match p.direction {
+        None | Some(DirectionParam::Normal(_)) => Direction::Normal,
+        Some(DirectionParam::Vector(v)) => Direction::Vector(vec3(v, "direction")?),
+    };
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let faces = p.selector.eval_nonempty(mesh, world)?;
+        let r = ops::extrude(
+            mesh,
+            &faces,
+            p.distance,
+            p.mode == RegionMode::Individual,
+            dir,
+        )?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, r.sides.iter().copied());
+        }
+        Ok(r)
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "faces": { "top": ids(out.r.top.iter().copied()), "sides": ids(out.r.sides.iter().copied()) } }),
+    ))
+}
+
+fn inset(ctx: &ToolContext, p: InsetParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let faces = p.selector.eval_nonempty(mesh, world)?;
+        let r = ops::inset(
+            mesh,
+            &faces,
+            p.thickness,
+            p.depth,
+            p.mode == RegionMode::Individual,
+        )?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, r.rim.iter().copied());
+        }
+        Ok(r)
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "faces": { "inner": ids(out.r.inner.iter().copied()), "rim": ids(out.r.rim.iter().copied()) } }),
+    ))
+}
+
+fn bevel(ctx: &ToolContext, p: BevelParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
+        let r = ops::bevel(mesh, &p.edges.0, p.width, p.segments)?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, r.strips.iter().chain(&r.caps).copied());
+        }
+        Ok(r)
+    })?;
+    let created: Vec<u32> = out.r.strips.iter().chain(&out.r.caps).copied().collect();
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "faces_created": ids(created), "faces": { "strips": ids(out.r.strips.iter().copied()), "caps": ids(out.r.caps.iter().copied()) } }),
+    ))
+}
+
+fn loop_cut(ctx: &ToolContext, p: LoopCutParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
+        let (_, [a, b]) = mesh.resolve_edge(p.edge)?;
+        let (a, b) = match p.edge {
+            EdgeRef::Pair([x, y]) => (x, y),
+            _ => (a, b),
+        };
+        ops::loop_cut(mesh, a, b, p.cuts, p.position)
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "edge_loops": out.r.edge_loops, "faces_created": ids(out.rep.faces_created.iter().copied()) }),
+    ))
+}
+
+fn subdivide(ctx: &ToolContext, p: SubdivideParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let faces = p.selector.eval_nonempty(mesh, world)?;
+        ops::subdivide(mesh, &faces, p.cuts)
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "faces_created": ids(out.r.iter().copied()) }),
+    ))
+}
+
+/// Vertices from `selector` or `vertices` (exactly one).
+fn pick_verts(
+    mesh: &Mesh,
+    world: Mat4,
+    selector: &Option<Selector>,
+    vertices: &Option<IdList>,
+) -> ToolResult<BTreeSet<u32>> {
+    match (selector, vertices) {
+        (Some(s), None) => Ok(ops::verts_of_faces(mesh, &s.eval_nonempty(mesh, world)?)),
+        (None, Some(v)) => {
+            let set: BTreeSet<u32> = v.0.iter().copied().collect();
+            ops::check_verts(mesh, &set)?;
+            Ok(set)
+        }
+        _ => Err(ToolError::invalid(
+            "give exactly one of `selector` or `vertices`",
+        )),
+    }
+}
+
+fn pivot_point(
+    mesh: &Mesh,
+    verts: &BTreeSet<u32>,
+    pivot: &Option<PivotParam>,
+    world: Mat4,
+    space: ParamSpace,
+) -> Vec3 {
+    match pivot {
+        None | Some(PivotParam::Named(PivotName::SelectionCenter)) => {
+            let c = ops::bounds_center(mesh, verts);
+            if space == ParamSpace::World {
+                world.transform_point3(c)
+            } else {
+                c
+            }
+        }
+        Some(PivotParam::Named(PivotName::NodeOrigin)) => {
+            if space == ParamSpace::World {
+                world.transform_point3(Vec3::ZERO)
+            } else {
+                Vec3::ZERO
+            }
+        }
+        Some(PivotParam::Point(p)) => Vec3::from(*p),
+    }
+}
+
+fn move_tool(ctx: &ToolContext, p: MoveParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let verts = pick_verts(mesh, world, &p.selector, &p.vertices)?;
+        let offset_space = match (p.offset, p.to) {
+            (Some(o), None) => vec3(o, "offset")?,
+            (None, Some(t)) => {
+                let c = ops::bounds_center(mesh, &verts);
+                let c = if p.space == ParamSpace::World {
+                    world.transform_point3(c)
+                } else {
+                    c
+                };
+                vec3(t, "to")? - c
+            }
+            _ => return Err(ToolError::invalid("give exactly one of `offset` or `to`")),
+        };
+        let m = Mat4::from_translation(offset_space);
+        let m = if p.space == ParamSpace::World {
+            world_to_local_xf(world, m)
+        } else {
+            m
+        };
+        ops::transform_verts(mesh, &verts, m)
+    })?;
+    Ok(finish(&p.object, &out, json!({ "moved_vertices": out.r })))
+}
+
+fn rotate(ctx: &ToolContext, p: RotateParams) -> ToolResult<ToolOutput> {
+    let q = euler_xyz_deg(p.rotation_deg);
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let verts = pick_verts(mesh, world, &p.selector, &p.vertices)?;
+        let pv = pivot_point(mesh, &verts, &p.pivot, world, p.space);
+        let m = Mat4::from_translation(pv) * Mat4::from_quat(q) * Mat4::from_translation(-pv);
+        let m = if p.space == ParamSpace::World {
+            world_to_local_xf(world, m)
+        } else {
+            m
+        };
+        ops::transform_verts(mesh, &verts, m)
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "rotated_vertices": out.r }),
+    ))
+}
+
+fn scale(ctx: &ToolContext, p: ScaleParams) -> ToolResult<ToolOutput> {
+    let f = vec3(p.factor, "factor")?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let verts = pick_verts(mesh, world, &p.selector, &p.vertices)?;
+        let pv = pivot_point(mesh, &verts, &p.pivot, world, p.space);
+        if p.space == ParamSpace::World {
+            let m = Mat4::from_translation(pv) * Mat4::from_scale(f) * Mat4::from_translation(-pv);
+            ops::transform_verts(mesh, &verts, world_to_local_xf(world, m))
+        } else {
+            ops::scale(mesh, &verts, f, pv)
+        }
+    })?;
+    Ok(finish(&p.object, &out, json!({ "scaled_vertices": out.r })))
+}
+
+fn mirror(ctx: &ToolContext, p: MirrorParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        if p.space == ParamSpace::World {
+            let inv = world.inverse();
+            let origin = inv.transform_point3(Vec3::ZERO);
+            let n = (Mat3::from_mat4(world).transpose() * p.axis.unit()).normalize_or_zero();
+            ops::mirror_plane(mesh, origin, n, p.merge_threshold)
+        } else {
+            ops::mirror(mesh, p.axis, p.merge_threshold)
+        }
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({
+            "faces_created": ids(out.r.faces_created.iter().copied()),
+            "welded_vertices": ids(out.r.welded_vertices.iter().copied()),
+            "plane_faces_deleted": ids(out.r.faces_deleted.iter().copied()),
+        }),
+    ))
+}
+
+fn delete(ctx: &ToolContext, p: DeleteParams) -> ToolResult<ToolOutput> {
+    let n = p.faces.is_some() as u8 + p.edges.is_some() as u8 + p.vertices.is_some() as u8;
+    if n != 1 {
+        return Err(ToolError::invalid(
+            "give exactly one of `faces`, `edges` or `vertices`",
+        ));
+    }
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        if let Some(s) = &p.faces {
+            let f = s.eval_nonempty(mesh, world)?;
+            ops::delete_faces(mesh, &f)
+        } else if let Some(e) = &p.edges {
+            ops::delete_edges(mesh, &e.0)
+        } else {
+            let v: BTreeSet<u32> = p.vertices.as_ref().unwrap().0.iter().copied().collect();
+            ops::delete_vertices(mesh, &v)
+        }
+    })?;
+    Ok(finish(&p.object, &out, json!({})))
+}
+
+fn merge_vertices(ctx: &ToolContext, p: MergeParams) -> ToolResult<ToolOutput> {
+    if p.collapse && p.vertices.as_ref().is_none_or(|v| v.0.len() < 2) {
+        return Err(ToolError::invalid("collapse needs at least two `vertices`"));
+    }
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
+        let set = p
+            .vertices
+            .as_ref()
+            .map(|v| v.0.iter().copied().collect::<BTreeSet<u32>>());
+        ops::merge_vertices(mesh, set.as_ref(), p.distance, p.collapse)
+    })?;
+    let merged: BTreeMap<String, u32> = out.r.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "merged": merged, "merged_count": out.r.len() }),
+    ))
+}
+
+fn add_vertices(ctx: &ToolContext, p: AddVerticesParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(
+        ctx,
+        &p.object,
+        p.node.as_deref(),
+        p.parent.as_deref(),
+        |mesh, _| ops::add_vertices(mesh, &p.positions),
+    )?;
+    Ok(finish(&p.object, &out, json!({})))
+}
+
+fn add_face(ctx: &ToolContext, p: AddFaceParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
+        let f = ops::add_face(mesh, &p.vertices.0)?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, [f]);
+        }
+        Ok(f)
+    })?;
+    Ok(finish(&p.object, &out, json!({ "face": out.r })))
+}
+
+fn flip_normals(ctx: &ToolContext, p: SelectorParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let f = p.selector.eval_nonempty(mesh, world)?;
+        ops::flip_normals(mesh, &f)
+    })?;
+    Ok(finish(&p.object, &out, json!({ "flipped": out.r })))
+}
+
+fn set_shading(ctx: &ToolContext, p: ShadingParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let f = p.selector.eval_nonempty(mesh, world)?;
+        ops::set_shading(mesh, &f, p.mode == ShadingMode::Smooth)
+    })?;
+    Ok(finish(&p.object, &out, json!({ "faces_changed": out.r })))
+}
+
+fn edge_flag(ctx: &ToolContext, p: EdgesParams, seam: bool, value: bool) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
+        ops::set_edge_flag(mesh, &p.edges.0, seam, value)
+    })?;
+    Ok(finish(&p.object, &out, json!({ "edges_changed": out.r })))
+}
+
+fn mark_sharp(ctx: &ToolContext, p: EdgesParams) -> ToolResult<ToolOutput> {
+    edge_flag(ctx, p, false, true)
+}
+
+fn clear_sharp(ctx: &ToolContext, p: EdgesParams) -> ToolResult<ToolOutput> {
+    edge_flag(ctx, p, false, false)
+}
+
+pub fn mark_seams_impl(ctx: &ToolContext, p: EdgesParams, value: bool) -> ToolResult<ToolOutput> {
+    edge_flag(ctx, p, true, value)
+}
+
+fn set_group(ctx: &ToolContext, p: GroupParams) -> ToolResult<ToolOutput> {
+    mf_scene::validate_name("group", &p.group)?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let f = p.selector.eval_nonempty(mesh, world)?;
+        mesh.add_to_group(&p.group, f.iter().copied());
+        Ok(mesh.groups[&p.group].len())
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "group": p.group, "face_count": out.r }),
+    ))
+}
+
+fn remove_from_group(ctx: &ToolContext, p: GroupParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let f = p.selector.eval_nonempty(mesh, world)?;
+        let g = mesh
+            .groups
+            .get_mut(&p.group)
+            .ok_or_else(|| ToolError::not_found(format!("group '{}' does not exist", p.group)))?;
+        for x in f {
+            g.remove(&x);
+        }
+        Ok(g.len())
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "group": p.group, "face_count": out.r }),
+    ))
+}
+
+fn delete_group(ctx: &ToolContext, p: GroupNameParams) -> ToolResult<ToolOutput> {
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
+        mesh.groups
+            .remove(&p.group)
+            .ok_or_else(|| ToolError::not_found(format!("group '{}' does not exist", p.group)))?;
+        Ok(())
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "group": p.group, "deleted": true }),
+    ))
+}
+
+fn list_groups(ctx: &ToolContext, p: NodeOptParams) -> ToolResult<ToolOutput> {
+    let (g, v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |_, _, mesh| {
+        Ok(mesh.groups.iter().map(|(k, s)| json!({ "group": k, "face_count": s.len(), "faces": format_ids(s.iter().copied()) })).collect::<Vec<_>>())
+    })?;
+    let mut m = resp(&p.object, Some(&node), v);
+    m.insert("groups".into(), json!(g));
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn get_geometry(ctx: &ToolContext, p: GetGeometryParams) -> ToolResult<ToolOutput> {
+    let include = p
+        .include
+        .clone()
+        .unwrap_or(vec![GeometryPart::Positions, GeometryPart::Faces]);
+    let (body, v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |o, id, mesh| {
+        let world = o.world_matrix(id);
+        let faces: BTreeSet<u32> = match &p.selector {
+            Some(s) => s.eval(mesh, world)?,
+            None => mesh.face_ids().into_iter().collect(),
+        };
+        if faces.len() > GEOMETRY_CAP {
+            return Err(ToolError::new(
+                ErrorCode::TooLarge,
+                format!(
+                    "{} faces selected; get_geometry returns at most {GEOMETRY_CAP}",
+                    faces.len()
+                ),
+            )
+            .hint("narrow the selection with a selector (group, normal, position, faces)"));
+        }
+        let xf = |q: Vec3| {
+            if p.space == ParamSpace::World {
+                world.transform_point3(q)
+            } else {
+                q
+            }
+        };
+        let mut m = Map::new();
+        let verts = ops::verts_of_faces(mesh, &faces);
+        if include.contains(&GeometryPart::Positions) {
+            let pos: BTreeMap<String, [f32; 3]> = verts
+                .iter()
+                .map(|&v| (v.to_string(), round_vec(xf(mesh.vertex(v).unwrap()))))
+                .collect();
+            m.insert("positions".into(), json!(pos));
+        }
+        if include.contains(&GeometryPart::Faces) {
+            let fs: BTreeMap<String, &Vec<u32>> = faces
+                .iter()
+                .map(|&f| (f.to_string(), &mesh.face(f).unwrap().verts))
+                .collect();
+            m.insert("faces".into(), json!(fs));
+        }
+        if include.contains(&GeometryPart::Uvs) {
+            let uv: BTreeMap<String, Value> = faces
+                .iter()
+                .map(|&f| {
+                    let face = mesh.face(f).unwrap();
+                    (
+                        f.to_string(),
+                        face.uvs
+                            .as_ref()
+                            .map(|u| {
+                                json!(
+                                    u.iter()
+                                        .map(|x| [
+                                            mf_core::math::round4(x.x),
+                                            mf_core::math::round4(x.y)
+                                        ])
+                                        .collect::<Vec<_>>()
+                                )
+                            })
+                            .unwrap_or(Value::Null),
+                    )
+                })
+                .collect();
+            m.insert("uvs".into(), json!(uv));
+        }
+        if include.contains(&GeometryPart::Edges) {
+            let mut keys = BTreeSet::new();
+            for &f in &faces {
+                for (a, b) in mesh.face(f).unwrap().half_edges() {
+                    keys.insert(mf_core::mesh::edge_key(a, b));
+                }
+            }
+            let es: Vec<Value> = keys
+                .iter()
+                .map(|&(a, b)| {
+                    let e = mesh.edge_between(a, b).unwrap();
+                    let mut v = json!({ "id": mesh.edge_id(a, b), "v": [a, b] });
+                    if e.seam {
+                        v["seam"] = json!(true);
+                    }
+                    if e.sharp {
+                        v["sharp"] = json!(true);
+                    }
+                    v
+                })
+                .collect();
+            m.insert("edges".into(), json!(es));
+        }
+        m.insert("space".into(), json!(p.space));
+        m.insert("face_count".into(), json!(faces.len()));
+        Ok(m)
+    })?;
+    let mut m = resp(&p.object, Some(&node), v);
+    m.extend(body);
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn validate_mesh(ctx: &ToolContext, p: NodeOptParams) -> ToolResult<ToolOutput> {
+    let (r, v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |_, _, mesh| {
+        Ok(ops::validate(mesh))
+    })?;
+    let mut m = resp(&p.object, Some(&node), v);
+    if let Value::Object(body) = serde_json::to_value(&r).unwrap() {
+        m.extend(body);
+    }
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn select_faces(ctx: &ToolContext, p: SelectorParams) -> ToolResult<ToolOutput> {
+    let (f, v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |o, id, mesh| {
+        p.selector.eval(mesh, o.world_matrix(id))
+    })?;
+    let mut m = resp(&p.object, Some(&node), v);
+    m.insert("faces".into(), ids(f.iter().copied()));
+    m.insert("count".into(), json!(f.len()));
+    Ok(ToolOutput::json(Value::Object(m)))
+}
