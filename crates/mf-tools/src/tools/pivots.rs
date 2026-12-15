@@ -410,7 +410,7 @@ fn preview_pose(ctx: &ToolContext, p: PreviewPoseParams) -> ToolResult<ToolOutpu
         let root = o.resolve_node(p.node.as_deref())?;
         Ok(snapshot(o, root, false, &over))
     })?;
-    let out = render_snapshot(&snap, &opts)?;
+    let out = render_snapshot(&snap, &opts, p.overlays.as_ref().is_some_and(|o| o.checker))?;
     let mut m = resp(&p.object, None, snap.version);
     m.insert(
         "views".into(),

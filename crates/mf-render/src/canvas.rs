@@ -127,7 +127,9 @@ where
         return;
     }
     // Normalize to positive orientation so the fill rule works on both windings.
-    let (v, area) = if area < 0.0 {
+    // `swapped` restores the caller's vertex order for the barycentrics.
+    let swapped = area < 0.0;
+    let (v, area) = if swapped {
         ([v[0], v[2], v[1]], -area)
     } else {
         (v, area)
@@ -188,7 +190,8 @@ where
             if z >= cv.depth[i] {
                 continue;
             }
-            if let Some(c) = frag(x, y, [b0, b1, b2]) {
+            let bary = if swapped { [b0, b2, b1] } else { [b0, b1, b2] };
+            if let Some(c) = frag(x, y, bary) {
                 cv.depth[i] = z;
                 cv.color[i] = c;
                 cv.ids[i] = id;
@@ -243,6 +246,45 @@ pub fn line(cv: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, width
             for dx in -r..=(width as i32 - 1 - r) {
                 cv.put(x + dx, y + dy, c);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barycentrics_follow_the_callers_vertex_order() {
+        // Same triangle in both windings: the barycentric weight of each input vertex
+        // must peak near that vertex.
+        for flip in [false, true] {
+            let mut cv = Canvas::new(32, 32, [0, 0, 0, 255]);
+            let a = SVert {
+                x: 2.0,
+                y: 2.0,
+                z: 0.5,
+            };
+            let b = SVert {
+                x: 30.0,
+                y: 2.0,
+                z: 0.5,
+            };
+            let c = SVert {
+                x: 2.0,
+                y: 30.0,
+                z: 0.5,
+            };
+            let tri = if flip { [a, c, b] } else { [a, b, c] };
+            let mut near = [0.0f32; 3];
+            triangle(&mut cv, tri, 1, |x, y, w| {
+                if x == 26 && y == 3 {
+                    near = w;
+                }
+                Some([255, 255, 255, 255])
+            });
+            let bi = if flip { 2 } else { 1 }; // index of vertex `b` in the input
+            assert!(near[bi] > 0.8, "flip={flip}: {near:?}");
         }
     }
 }

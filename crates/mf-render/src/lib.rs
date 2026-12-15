@@ -3,6 +3,7 @@
 
 pub mod canvas;
 pub mod text;
+pub mod uvmap;
 
 use canvas::{Canvas, Color, PixelId, SVert, line, line_depth, pack_id, triangle, unpack_id};
 use glam::{Mat3, Mat4, Vec2, Vec3};

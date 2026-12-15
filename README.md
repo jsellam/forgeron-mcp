@@ -4,9 +4,11 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
 
-> Status: milestone M3 (adds face picking to M1-M2: modeling, rendering, GLB export, MCP server, history, persistence, pivots).
+> Status: milestone M4 (modeling, rendering, GLB export, MCP server, history, persistence, pivots, picking, UVs).
 
 ## Build
+
+Needs Rust (see `rust-toolchain.toml`) and a C++ compiler (for the vendored xatlas).
 
 ```sh
 cargo build --release
@@ -53,8 +55,20 @@ export_glb    {"object":"house","path":"house.glb"}
 Agents rarely know face IDs. Three ways to get them:
 
 1. Roles and lineage in responses: `create_box` returns `faces.top`, `extrude` returns `faces.top` and `faces.sides`.
-2. Selectors: `{"normal":{"direction":[0,1,0]}}`, `{"group":"roof"}`, `{"connected_to":"12","stop_at":"sharp"}`, `{"position":{"min":[..],"max":[..]}}`, combinable with `all_of` / `any_of` / `not`.
+2. Selectors: `{"normal":{"direction":[0,1,0]}}`, `{"group":"roof"}`, `{"connected_to":12,"stop_at":"sharp_edges"}`, `{"position":{"axis":"y","min":2.5}}`, combinable with `all_of` / `any_of` / `not`.
 3. Looking: `render_ids` shows each face's ID on it; `render {"overlays":{"grid":true}}` then `pick_faces {"view":"front","cells":"C5:F8"}` returns what is visible there.
+
+## UVs
+
+```text
+unwrap     {"object":"house","method":"box"}            boxy shapes; packs the whole object into [0,1]
+auto_seams {"object":"barrel"} then unwrap {"object":"barrel","method":"seams"}
+unwrap     {"object":"rock","method":"auto"}             automatic charts (xatlas)
+render     {"object":"house","overlays":{"checker":true}}   square, same-size cells = low distortion
+render_uvs {"object":"house","face_ids":true}
+```
+
+Every UV tool returns statistics: islands, area/angle distortion (1 = none), packing efficiency, overlapping islands, out-of-bounds corners.
 
 ## Conventions
 
@@ -75,6 +89,7 @@ Agents rarely know face IDs. Three ways to get them:
 | Modeling | `extrude`, `inset`, `bevel`, `loop_cut`, `subdivide`, `move`, `rotate`, `scale`, `mirror`, `delete`, `merge_vertices`, `add_vertices`, `add_face`, `flip_normals`, `set_shading`, `mark_sharp`, `clear_sharp`, groups, `get_geometry`, `validate_mesh`, `select_faces` |
 | History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
 | Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
+| UV | `mark_seams`, `clear_seams`, `auto_seams`, `unwrap` (auto, seams, box, planar, cylinder), `pack_uvs`, `uv_stats`, `render_uvs` |
 | Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point) |
 | Export | `export_glb`, `export_scene_glb` |
 
@@ -90,4 +105,4 @@ See `docs/DECISIONS.md` for design decisions taken during implementation.
 
 ## License
 
-Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`).
+Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Vendored xatlas: MIT (`crates/mf-uv/vendor/xatlas/LICENSE`).

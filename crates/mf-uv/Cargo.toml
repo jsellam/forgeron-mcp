@@ -1,0 +1,17 @@
+[package]
+name = "mf-uv"
+description = "UV unwrapping (xatlas, LSCM, projections), packing and UV statistics for MeshForge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+mf-core.workspace = true
+glam.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

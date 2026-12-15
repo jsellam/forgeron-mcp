@@ -63,6 +63,14 @@ pub fn snapshot(
     }
 }
 
+/// Checker shading for UV inspection (magenta where a face has no UVs).
+pub fn checker_shade(uv: Option<Vec2>) -> [u8; 4] {
+    match uv {
+        Some(uv) => mf_render::uvmap::checker(uv),
+        None => [230, 0, 200, 255],
+    }
+}
+
 /// Face color from palette paint data.
 pub fn palette_shade<'a>(
     paint: &'a PaintData,
@@ -99,6 +107,9 @@ pub struct OverlaysParam {
     /// Labeled grid: true (8x8) or a size N (columns A.., rows 1..), used with pick_faces.
     #[serde(default)]
     pub grid: Option<GridParam>,
+    /// Shade faces with a UV checker (8x8 squares over [0,1]) to judge UV distortion; faces without UVs show magenta.
+    #[serde(default)]
+    pub checker: bool,
 }
 
 /// Zoom into part of one view.
@@ -249,6 +260,7 @@ pub fn overlays_of(p: &Option<OverlaysParam>) -> Overlays {
 pub fn render_snapshot(
     snap: &SceneSnapshot,
     opts: &RenderOptions,
+    checker: bool,
 ) -> ToolResult<mf_render::RenderOutput> {
     let bounds = snap.bounds.ok_or_else(|| {
         ToolError::invalid(format!(
@@ -257,10 +269,17 @@ pub fn render_snapshot(
         ))
         .hint("add geometry with a create_* tool, or check set_visibility")
     })?;
-    let shades: Vec<_> = snap
+    type Shade<'a> = Box<dyn Fn(FaceId, Option<Vec2>) -> [u8; 4] + Sync + 'a>;
+    let shades: Vec<Shade> = snap
         .items
         .iter()
-        .map(|(_, m, _)| palette_shade(&snap.paint, m))
+        .map(|(_, m, _)| -> Shade {
+            if checker {
+                Box::new(|_f, uv| checker_shade(uv))
+            } else {
+                Box::new(palette_shade(&snap.paint, m))
+            }
+        })
         .collect();
     let items: Vec<RenderItem> = snap
         .items
@@ -270,7 +289,7 @@ pub fn render_snapshot(
             name: name.clone(),
             mesh,
             world: *world,
-            shade,
+            shade: shade.as_ref(),
         })
         .collect();
     let pivots: Vec<Pivot> = snap
@@ -297,7 +316,7 @@ fn render(ctx: &ToolContext, p: RenderParams) -> ToolResult<ToolOutput> {
         let id = o.resolve_node(p.node.as_deref())?;
         Ok(snapshot(o, id, false, &BTreeMap::new()))
     })?;
-    let out = render_snapshot(&snap, &opts)?;
+    let out = render_snapshot(&snap, &opts, p.overlays.as_ref().is_some_and(|o| o.checker))?;
     let mut m = resp(&p.object, p.node.as_deref(), snap.version);
     m.insert(
         "views".into(),
