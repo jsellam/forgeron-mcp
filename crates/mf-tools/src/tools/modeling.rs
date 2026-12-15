@@ -1096,7 +1096,7 @@ fn get_geometry(ctx: &ToolContext, p: GetGeometryParams) -> ToolResult<ToolOutpu
         let mut m = Map::new();
         let verts = ops::verts_of_faces(mesh, &faces);
         if include.contains(&GeometryPart::Positions) {
-            let pos: BTreeMap<String, [f32; 3]> = verts
+            let pos: BTreeMap<String, [f64; 3]> = verts
                 .iter()
                 .map(|&v| (v.to_string(), round_vec(xf(mesh.vertex(v).unwrap()))))
                 .collect();

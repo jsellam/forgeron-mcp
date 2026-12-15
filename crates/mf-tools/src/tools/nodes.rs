@@ -4,7 +4,7 @@ use super::common::*;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
-use mf_core::math::{euler_xyz_deg, quat_to_euler_xyz_deg, round_vec};
+use mf_core::math::{euler_xyz_deg, rotation_out, round_vec};
 use mf_core::{ToolError, ToolResult};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -215,7 +215,7 @@ Example: set_transform {\"object\":\"car\",\"node\":\"door_left\",\"rotation_deg
 }
 
 fn transform_json(n: &mf_scene::Node) -> Value {
-    json!({ "position": round_vec(n.translation), "rotation_deg": quat_to_euler_xyz_deg(n.rotation), "scale": round_vec(n.scale) })
+    json!({ "position": round_vec(n.translation), "rotation_deg": rotation_out(n.rotation), "scale": round_vec(n.scale) })
 }
 
 fn add_node(ctx: &ToolContext, p: AddNodeParams) -> ToolResult<ToolOutput> {

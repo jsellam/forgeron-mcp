@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
 
-> Status: milestone M1 (core modeling, rendering, GLB export, standalone MCP server).
+> Status: milestone M2 (adds undo/redo, checkpoints, persistence and pivots to M1).
 
 ## Build
 
@@ -34,7 +34,7 @@ Claude Desktop / Cursor (`claude_desktop_config.json`, `.cursor/mcp.json`):
 { "mcpServers": { "meshforge": { "command": "meshforge", "args": ["mcp", "--standalone", "--project", "/path/to/project"] } } }
 ```
 
-Relative export paths are resolved against the project directory.
+Relative export paths are resolved against the project directory. The scene is saved automatically to `<project>/.meshforge/scene/` (one file per object) and reloaded at the next start; checkpoints are kept, the undo stack is not.
 
 ## A first asset
 
@@ -65,6 +65,8 @@ export_glb    {"object":"house","path":"house.glb"}
 | Nodes | `add_node`, `instance_node`, `make_unique`, `remove_node`, `rename_node`, `reparent_node`, `set_transform`, `set_visibility` |
 | Primitives | `create_box`, `create_plane`, `create_cylinder`, `create_cone`, `create_sphere` |
 | Modeling | `extrude`, `inset`, `bevel`, `loop_cut`, `subdivide`, `move`, `rotate`, `scale`, `mirror`, `delete`, `merge_vertices`, `add_vertices`, `add_face`, `flip_normals`, `set_shading`, `mark_sharp`, `clear_sharp`, groups, `get_geometry`, `validate_mesh`, `select_faces` |
+| History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
+| Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
 | Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom) |
 | Export | `export_glb`, `export_scene_glb` |
 

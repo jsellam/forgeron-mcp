@@ -57,9 +57,15 @@ fn project_dir(p: Option<PathBuf>) -> PathBuf {
 fn cmd_mcp(project: Option<PathBuf>) -> ExitCode {
     let dir = project_dir(project);
     let engine = Arc::new(mf_tools::Engine::new(mf_tools::EngineConfig::new(dir)));
-    let handler = mf_server::McpHandler::new(engine, Arc::new(mf_tools::registry()));
+    let (store, errors) = mf_tools::Store::attach(&engine);
+    for e in errors {
+        eprintln!("meshforge: skipped a scene file: {}", e.message);
+    }
+    let handler = mf_server::McpHandler::new(engine.clone(), Arc::new(mf_tools::registry()));
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    match rt.block_on(mf_server::mcp::serve_stdio(handler)) {
+    let res = rt.block_on(mf_server::mcp::serve_stdio(handler));
+    store.flush(true);
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("meshforge mcp: {e}");

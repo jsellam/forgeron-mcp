@@ -13,15 +13,23 @@ pub fn euler_xyz_deg(deg: [f32; 3]) -> Quat {
 pub fn quat_to_euler_xyz_deg(q: Quat) -> [f32; 3] {
     // Qz*Qy*Qx corresponds to glam's intrinsic ZYX.
     let (z, y, x) = q.to_euler(EulerRot::ZYX);
-    [x, y, z].map(|a| round4(a.to_degrees()))
+    [x, y, z].map(|a| round4(a.to_degrees()) as f32)
 }
 
-pub fn round4(v: f32) -> f32 {
-    let r = (v * 10000.0).round() / 10000.0;
+/// Round to 4 decimals for JSON output. Returns f64 so that values like 0.1
+/// serialize as `0.1` rather than the widened f32 `0.10000000149011612`.
+pub fn round4(v: f32) -> f64 {
+    let r = (v as f64 * 10000.0).round() / 10000.0;
     if r == 0.0 { 0.0 } else { r }
 }
 
-pub fn round_vec(v: Vec3) -> [f32; 3] {
+/// Euler XYZ degrees of a rotation, rounded for JSON output.
+pub fn rotation_out(q: Quat) -> [f64; 3] {
+    let [x, y, z] = quat_to_euler_xyz_deg(q);
+    [round4(x), round4(y), round4(z)]
+}
+
+pub fn round_vec(v: Vec3) -> [f64; 3] {
     [round4(v.x), round4(v.y), round4(v.z)]
 }
 

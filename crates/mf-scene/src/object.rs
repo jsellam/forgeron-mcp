@@ -65,6 +65,25 @@ impl Node {
     }
 }
 
+/// Set a node's local matrix, refusing results that TRS cannot represent (shear).
+fn set_checked(n: &mut Node, m: Mat4) -> ToolResult<()> {
+    n.set_from_matrix(m);
+    let back = n.local_matrix();
+    let err = (back - m)
+        .to_cols_array()
+        .iter()
+        .fold(0.0f32, |a, x| a.max(x.abs()));
+    let scale = m.to_cols_array().iter().fold(1.0f32, |a, x| a.max(x.abs()));
+    if err > 1e-3 * scale {
+        return Err(ToolError::new(
+            ErrorCode::GeometryError,
+            format!("node '{}' would need a sheared transform", n.name),
+        )
+        .hint("avoid non-uniform scales on parents of re-oriented pivots"));
+    }
+    Ok(())
+}
+
 /// Everything history snapshots: nodes, meshes, paint. Cloning is cheap
 /// (meshes are shared behind `Arc` and copied on write).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -440,6 +459,105 @@ impl Object {
         }
     }
 
+    /// Bounds of a node's geometry in its own local space: its mesh if it has
+    /// one, otherwise all meshes of its subtree.
+    pub fn local_bounds(&self, node: NodeId) -> Option<(Vec3, Vec3)> {
+        if let Some(m) = self.node_mesh(node) {
+            return m.bounds();
+        }
+        let inv = self.world_matrix(node).inverse();
+        let mut acc: Option<(Vec3, Vec3)> = None;
+        for id in self.subtree(node) {
+            let Some(mesh) = self.node_mesh(id) else {
+                continue;
+            };
+            let m = inv * self.world_matrix(id);
+            for (_, p) in mesh.vertices() {
+                let q = m.transform_point3(p);
+                acc = Some(match acc {
+                    None => (q, q),
+                    Some((lo, hi)) => (lo.min(q), hi.max(q)),
+                });
+            }
+        }
+        acc
+    }
+
+    /// Move a node's origin (pivot) to `world_point` and optionally re-orient it
+    /// to `world_rotation`, without moving any geometry: the mesh, the children
+    /// and every other node sharing the mesh are compensated. Returns the other
+    /// nodes sharing the mesh (their pivots move the same way, in their own frame).
+    pub fn set_pivot(
+        &mut self,
+        node: NodeId,
+        world_point: Vec3,
+        world_rotation: Option<Quat>,
+    ) -> ToolResult<Vec<NodeId>> {
+        let parent_w = self
+            .node(node)
+            .parent
+            .map(|p| self.world_matrix(p))
+            .unwrap_or(Mat4::IDENTITY);
+        let old_local = self.node(node).local_matrix();
+        let n = self.node(node).clone();
+        let new_rot_local = match world_rotation {
+            None => n.rotation,
+            Some(rw) => {
+                let s = n.scale;
+                let uniform = (s.x - s.y).abs() < 1e-5 * s.x.abs().max(1.0)
+                    && (s.y - s.z).abs() < 1e-5 * s.y.abs().max(1.0);
+                if !uniform {
+                    return Err(ToolError::new(ErrorCode::GeometryError, format!("node '{}' has a non-uniform scale; cannot re-orient its pivot", n.name))
+                        .hint("set its scale to uniform (e.g. scale the vertices instead), or omit align_to"));
+                }
+                let (_, pr, _) = parent_w.to_scale_rotation_translation();
+                (pr.inverse() * rw).normalize()
+            }
+        };
+        let t_local = parent_w.inverse().transform_point3(world_point);
+        let new_local = Mat4::from_scale_rotation_translation(n.scale, new_rot_local, t_local);
+        let m = new_local.inverse() * old_local; // old local frame -> new local frame
+        let m_inv = m.inverse();
+        if !m.is_finite() || !m_inv.is_finite() {
+            return Err(ToolError::new(
+                ErrorCode::GeometryError,
+                "the pivot transform is degenerate",
+            ));
+        }
+        let users: Vec<NodeId> = match n.mesh {
+            Some(mid) => self.mesh_users(mid),
+            None => vec![node],
+        };
+        // Geometry.
+        if n.mesh.is_some() {
+            let mesh = self.mesh_mut(node);
+            let ids: Vec<_> = mesh.vertices().map(|(v, _)| v).collect();
+            for v in ids {
+                let p = mesh.vertex(v).unwrap();
+                mesh.set_pos(v, m.transform_point3(p));
+            }
+            if m.determinant() < 0.0 {
+                for f in mesh.face_ids() {
+                    let face = mesh.face_mut(f).unwrap();
+                    face.verts.reverse();
+                    if let Some(uv) = face.uvs.as_mut() {
+                        uv.reverse();
+                    }
+                }
+            }
+        }
+        // Nodes: each user gets L * M^-1; their children get M * C.
+        for &u in &users {
+            let lu = self.node(u).local_matrix() * m_inv;
+            set_checked(self.node_mut(u), lu)?;
+            for c in self.node(u).children.clone() {
+                let lc = m * self.node(c).local_matrix();
+                set_checked(self.node_mut(c), lc)?;
+            }
+        }
+        Ok(users.into_iter().filter(|&u| u != node).collect())
+    }
+
     /// World-space bounds of a node subtree (visible nodes with meshes).
     pub fn world_bounds(&self, root: NodeId, include_hidden: bool) -> Option<(Vec3, Vec3)> {
         let mut acc: Option<(Vec3, Vec3)> = None;
@@ -522,6 +640,39 @@ mod tests {
         assert_ne!(o.node(a).mesh, o.node(b).mesh);
         o.remove_node(b, false).unwrap();
         assert_eq!(o.state.meshes.len(), 1);
+    }
+
+    #[test]
+    fn set_pivot_keeps_geometry_in_place() {
+        let mut o = Object::new("car").unwrap();
+        let door = o.add_node("door", o.root()).unwrap();
+        o.node_mut(door).translation = Vec3::new(1.0, 0.0, 0.0);
+        let handle = o.add_node("handle", door).unwrap();
+        o.node_mut(handle).translation = Vec3::new(0.2, 0.5, 0.1);
+        {
+            let m = o.mesh_mut(door);
+            mf_core::primitives::create_box(m, Mat4::IDENTITY, [0.1, 1.0, 1.0], [1, 1, 1]).unwrap();
+        }
+        let world_pts = |o: &Object| -> Vec<Vec3> {
+            let w = o.world_matrix(door);
+            o.node_mesh(door)
+                .unwrap()
+                .vertices()
+                .map(|(_, p)| w.transform_point3(p))
+                .collect()
+        };
+        let before = world_pts(&o);
+        let handle_before = o.world_matrix(handle).transform_point3(Vec3::ZERO);
+        let hinge = Vec3::new(1.0, 0.0, -0.5);
+        let rot = Quat::from_rotation_x(0.3);
+        o.set_pivot(door, hinge, Some(rot)).unwrap();
+        let after = world_pts(&o);
+        for (a, b) in before.iter().zip(&after) {
+            assert!((*a - *b).length() < 1e-5, "{a} vs {b}");
+        }
+        assert!((o.world_matrix(door).transform_point3(Vec3::ZERO) - hinge).length() < 1e-5);
+        let handle_after = o.world_matrix(handle).transform_point3(Vec3::ZERO);
+        assert!((handle_after - handle_before).length() < 1e-5);
     }
 
     #[test]

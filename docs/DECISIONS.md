@@ -28,3 +28,15 @@ Decisions taken where the specification left a detail open (spec §0.3). Newest 
 - **D19. JSON key order.** `serde_json` with `preserve_order`, so responses start with `object`, `node`, `version`.
 - **D20. `mcp` without `--standalone`.** Until the daemon exists (M6), `meshforge mcp` runs the engine in-process.
 - **D21. Clippy.** `result_large_err`, `too_many_arguments` and `type_complexity` are allowed workspace-wide.
+
+## M2
+
+- **D22. What is persisted.** Each object is saved to `.meshforge/scene/<object>.mfo`: magic `MFOBJ\0\0\0`, little-endian u32 format version (1), then postcard. Saved: nodes, meshes (with ID counters), groups, edge flags, paint, version, ID watermarks and checkpoints. Not saved: the undo/redo stacks (a restart starts with empty undo; checkpoints are the durable history), ownership claims. A file with another format version is refused with an `IO_ERROR` naming both versions (no silent migration before 1.0). Unreadable files are reported at startup and skipped; the server still starts.
+- **D23. Autosave.** Writes are debounced: an object is written 2 s after its last change (atomic temp + rename), deletions remove the file, and everything pending is flushed on shutdown.
+- **D24. Undo/redo/rollback are versions.** They bump the object version (agents holding `expected_version` see the change) but are not themselves pushed on the undo stack, except `rollback`, which is undoable. `checkpoint` and `delete_checkpoint` change no geometry and do not bump the version.
+- **D25. Pivot presets use the node's own axes.** `bottom`, `top`, `left` (−X), `right` (+X), `front` (+Z), `back` (−Z) and `center` come from the bounding box of the node's mesh in its local frame (or of its subtree if it has no mesh). `world_origin` is also available.
+- **D26. Pivots on instances.** A mesh shared by several nodes has a single local frame, so moving one node's pivot moves the mesh data; every other node sharing it is compensated so nothing moves in the world, and its pivot moves to the same place relative to its geometry. These nodes are listed in `affected_instances`. Call `make_unique` first to change one instance only.
+- **D27. Re-orienting a pivot.** `align_to` rotates the node's axes (`world`, `parent`, a face normal or an edge direction for a given node axis) using the minimal rotation from the current frame. It requires a uniform scale on the node; a result that TRS cannot represent (shear from non-uniform parent scale) is refused with `GEOMETRY_ERROR`.
+- **D28. preview_pose semantics.** Rotation and scale are applied about the node's pivot in its own axes; `offset` is a translation in the parent's axes. Several poses on the same node compose in order. Nothing is modified; the response gives the posed bounds.
+- **D29. Primitive defaults.** `create_box` size defaults to 1 m; cylinders, cones and spheres default to 16 segments (spheres 8 rings). Radii and heights stay required.
+- **D30. Numbers in responses.** Coordinates are rounded to 4 decimals and written as f64, so `0.1` appears as `0.1` and not as a widened f32.

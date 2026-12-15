@@ -272,6 +272,37 @@ impl Engine {
         f(&mut obj)
     }
 
+    /// Insert an object loaded from disk (no change notification).
+    pub fn insert_object_quiet(&self, obj: Object) -> ToolResult<()> {
+        let mut map = write(&self.objects);
+        if map.contains_key(&obj.name) {
+            return Err(ToolError::new(
+                ErrorCode::AlreadyExists,
+                format!("object '{}' already exists", obj.name),
+            ));
+        }
+        map.insert(obj.name.clone(), Arc::new(RwLock::new(obj)));
+        Ok(())
+    }
+
+    /// Change object metadata (checkpoints) with the owner check, without a
+    /// version bump or undo entry. The change is persisted.
+    pub fn meta_mutate<R>(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        f: impl FnOnce(&mut Object) -> ToolResult<R>,
+    ) -> ToolResult<R> {
+        let arc = self.object(name)?;
+        let r = {
+            let mut obj = write(&arc);
+            self.check_owner(ctx, &mut obj)?;
+            f(&mut obj)?
+        };
+        self.notify_changed(name);
+        Ok(r)
+    }
+
     pub fn owner_timeout(&self) -> Duration {
         self.config.owner_timeout
     }

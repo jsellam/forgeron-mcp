@@ -39,7 +39,8 @@ pub struct BoxParams {
     /// Node to add the geometry to (default: root).
     #[serde(default)]
     pub node: Option<String>,
-    /// Size [x, y, z] in meters.
+    /// Size [x, y, z] in meters (default [1,1,1]).
+    #[serde(default = "unit3")]
     pub size: [f32; 3],
     /// Segments per axis [x, y, z] (default [1,1,1]).
     #[serde(default)]
@@ -92,7 +93,8 @@ pub struct CylinderParams {
     pub radius: f32,
     /// Height along local Y.
     pub height: f32,
-    /// Number of sides (3-256).
+    /// Number of sides (3-256, default 16).
+    #[serde(default = "sixteen")]
     pub segments: u32,
     /// Close the ends with n-gon caps (default true).
     #[serde(default = "yes")]
@@ -126,6 +128,8 @@ pub struct ConeParams {
     #[serde(default)]
     pub radius_top: f32,
     pub height: f32,
+    /// Number of sides (3-256, default 16).
+    #[serde(default = "sixteen")]
     pub segments: u32,
     /// Center in the node's local space (default [0,0,0]).
     #[serde(default)]
@@ -148,9 +152,11 @@ pub struct SphereParams {
     #[serde(default)]
     pub node: Option<String>,
     pub radius: f32,
-    /// Divisions around Y (3-256).
+    /// Divisions around Y (3-256, default 16).
+    #[serde(default = "sixteen")]
     pub segments: u32,
-    /// Divisions from pole to pole (2-256).
+    /// Divisions from pole to pole (2-256, default 8).
+    #[serde(default = "eight")]
     pub rings: u32,
     /// Center in the node's local space (default [0,0,0]).
     #[serde(default)]
@@ -280,4 +286,16 @@ fn create_sphere(ctx: &ToolContext, p: SphereParams) -> ToolResult<ToolOutput> {
     finish(ctx, &p.object, p.node.as_deref(), &place!(p), |m, xf| {
         primitives::create_sphere(m, xf, p.radius, p.segments, p.rings)
     })
+}
+
+fn unit3() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn sixteen() -> u32 {
+    16
+}
+
+fn eight() -> u32 {
+    8
 }

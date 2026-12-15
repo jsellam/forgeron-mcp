@@ -5,7 +5,7 @@ use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use glam::Vec3;
-use mf_core::math::{quat_to_euler_xyz_deg, round_vec};
+use mf_core::math::{rotation_out, round_vec};
 use mf_core::{ToolError, ToolResult};
 use mf_scene::{NodeId, Object};
 use schemars::JsonSchema;
@@ -267,7 +267,7 @@ pub fn node_json(o: &Object, id: NodeId, detail: Detail) -> Value {
     let mut v = json!({
         "name": n.name,
         "position": round_vec(n.translation),
-        "rotation_deg": quat_to_euler_xyz_deg(n.rotation),
+        "rotation_deg": rotation_out(n.rotation),
         "scale": round_vec(n.scale),
         "pivot_world": round_vec(pivot),
     });
@@ -345,6 +345,17 @@ fn describe(ctx: &ToolContext, p: DescribeParams) -> ToolResult<ToolOutput> {
                 json!({ "min": round_vec(lo), "max": round_vec(hi), "size": round_vec(hi - lo) }),
             );
         }
+        let sub = o.subtree(id);
+        m.insert("nodes".into(), json!(sub.len()));
+        m.insert(
+            "faces".into(),
+            json!(
+                sub.iter()
+                    .filter_map(|&n| o.node_mesh(n))
+                    .map(|m| m.face_count())
+                    .sum::<usize>()
+            ),
+        );
         m.insert("tree".into(), node_json(o, id, p.detail));
         m.insert("paint_mode".into(), json!(o.state.paint.mode));
         m.insert("palette_colors".into(), json!(o.state.paint.palette.len()));
@@ -353,6 +364,7 @@ fn describe(ctx: &ToolContext, p: DescribeParams) -> ToolResult<ToolOutput> {
             json!(o.history.checkpoints.keys().collect::<Vec<_>>()),
         );
         m.insert("undo_available".into(), json!(o.history.undo.len()));
+        m.insert("redo_available".into(), json!(o.history.redo.len()));
         m.insert("owner".into(), json!(o.owner));
         Ok(ToolOutput::json(Value::Object(m)))
     })

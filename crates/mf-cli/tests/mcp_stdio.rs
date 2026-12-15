@@ -70,16 +70,33 @@ fn stdio_server_lists_and_calls_tools() {
     assert_eq!(init["result"]["serverInfo"]["name"], "meshforge");
     c.notify("notifications/initialized");
     let list = c.send("tools/list", json!({}));
-    let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for t in ["create_object", "create_box", "extrude", "render", "export_glb"] {
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for t in [
+        "create_object",
+        "create_box",
+        "extrude",
+        "render",
+        "export_glb",
+    ] {
         assert!(names.contains(&t), "missing {t}");
     }
     let (err, body, _) = c.call("create_object", json!({ "object": "house" }));
     assert!(!err, "{body}");
-    let (err, body, _) = c.call("create_box", json!({ "object": "house", "size": [4, 3, 4] }));
+    let (err, body, _) = c.call(
+        "create_box",
+        json!({ "object": "house", "size": [4, 3, 4] }),
+    );
     assert!(!err);
     assert_eq!(body["faces"]["top"], "0");
-    let (err, body, _) = c.call("extrude", json!({ "object": "house", "selector": "42", "distance": 1 }));
+    let (err, body, _) = c.call(
+        "extrude",
+        json!({ "object": "house", "selector": "42", "distance": 1 }),
+    );
     assert!(err);
     assert_eq!(body["error"]["code"], "NOT_FOUND");
     let (err, _, images) = c.call("render", json!({ "object": "house" }));
