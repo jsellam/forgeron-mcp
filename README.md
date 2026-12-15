@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
 
-> Status: milestone M5 (modeling, rendering, GLB export, MCP server, history, persistence, pivots, picking, UVs, painting).
+> Status: milestone M6 (modeling, rendering, GLB export, history, persistence, pivots, picking, UVs, painting, daemon, CLI, multiple agents).
 
 ## Build
 
@@ -18,25 +18,61 @@ cargo build --release
 
 ## Use from an MCP client
 
-MeshForge speaks MCP over stdio:
-
 ```sh
-meshforge mcp --standalone --project /path/to/project
+meshforge mcp --project /path/to/project
 ```
+
+This is a stdio MCP server that relays to the project's **daemon**, starting it if needed. Every client of a project (MCP agents, the CLI, several agents at once) works on the same live scene.
 
 Claude Code:
 
 ```sh
-claude mcp add meshforge -- meshforge mcp --standalone --project /path/to/project
+claude mcp add meshforge -- meshforge mcp --project /path/to/project
 ```
 
 Claude Desktop / Cursor (`claude_desktop_config.json`, `.cursor/mcp.json`):
 
 ```json
-{ "mcpServers": { "meshforge": { "command": "meshforge", "args": ["mcp", "--standalone", "--project", "/path/to/project"] } } }
+{ "mcpServers": { "meshforge": { "command": "meshforge", "args": ["mcp", "--project", "/path/to/project"] } } }
 ```
 
-Relative export paths are resolved against the project directory. The scene is saved automatically to `<project>/.meshforge/scene/` (one file per object) and reloaded at the next start; checkpoints are kept, the undo stack is not.
+`meshforge mcp --standalone` runs the engine inside the MCP process instead, with no daemon. Use it for sandboxes and tests where only one client works on the project.
+
+Relative export paths are resolved against the project directory. The scene is saved automatically to `<project>/.meshforge/scene/` (one file per object) and reloaded at the next start. Checkpoints are kept; the undo stack is not.
+
+## Use from the command line
+
+Every tool is a subcommand. The project defaults to the current directory, or use `--project DIR`. The first argument is the object, and options follow the tool's parameters:
+
+```sh
+meshforge create_object house
+meshforge create_box house --size 4,3,4 --center 0,1.5,0
+meshforge extrude house --faces 5 --distance 1.5 --group roof
+meshforge paint_faces house --selector '{"group":"roof"}' --color '#8B3A3A'
+meshforge render house -o house.png        # images default to .meshforge/renders/
+meshforge describe house --json            # exact JSON instead of a summary
+meshforge call extrude --json '{"object":"house","selector":"5","distance":1}'
+meshforge tools extrude                    # a tool's options
+```
+
+- Vectors are written `4,3,4`. Selectors and other objects are JSON, with the shortcuts `--faces 12-16` and `--group roof`.
+- `--agent-id` and `--expected-version` pass the common parameters.
+- Exit codes: 0 ok, 1 tool error (code and hint on stderr), 2 usage error, 3 daemon unavailable.
+
+`meshforge run build.mf` runs a script with one command per line, without the `meshforge` prefix. `#` starts a comment, but a `#` directly followed by text is kept, so `--color #A0522D` works without quotes. The script stops at the first failing line unless you pass `--continue-on-error`.
+
+### The daemon
+
+The first CLI or MCP call starts the daemon in the background. It serves MCP over Streamable HTTP on `127.0.0.1` and exits after 30 idle minutes (`--idle-timeout`), saving the scene first.
+
+```sh
+meshforge daemon status | start | stop | logs
+meshforge daemon --idle-timeout 2h         # run in the foreground
+```
+
+There is one daemon per project, enforced by a lock on `.meshforge/daemon.lock`. Its port and access token are in `.meshforge/daemon.json`, readable by you only. Requests need `Authorization: Bearer <token>`, and requests from web browsers (any `Origin` header) are refused. Other HTTP MCP clients can connect to `http://127.0.0.1:<port>/mcp` with that header.
+
+**Several agents** can work at once. Locks are per object, so agents building different objects never wait for each other. Every response carries the object's `version`. Mutating calls accept `expected_version` (CONFLICT if the object changed meanwhile), and `claim_object` reserves an object for one agent (NOT_OWNER for the others; reads stay open). Without an explicit `agent_id`, each MCP session is its own agent.
 
 ## A first asset
 

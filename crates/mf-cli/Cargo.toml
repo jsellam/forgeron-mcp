@@ -16,6 +16,8 @@ mf-server.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 tokio.workspace = true
+rmcp = { version = "3.14", default-features = false, features = ["client"] }
+base64 = "0.22"
 
 [lints]
 workspace = true

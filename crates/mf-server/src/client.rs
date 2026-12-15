@@ -1,0 +1,153 @@
+//! Talking to a project's daemon: discovery, auto-start, MCP client sessions, stop.
+
+use crate::daemon::{DaemonInfo, Paths, VERSION};
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::Value;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// An MCP client session with a daemon.
+pub type Session = RunningService<RoleClient, ()>;
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("http client")
+}
+
+/// `/health` of the daemon described by `info`.
+pub async fn health(info: &DaemonInfo) -> Result<Value, String> {
+    let r = http()
+        .get(info.url("/health"))
+        .bearer_auth(&info.token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("daemon answered {}", r.status()));
+    }
+    r.json().await.map_err(|e| e.to_string())
+}
+
+/// The running daemon of a project, if `daemon.json` exists and the daemon answers.
+pub async fn find_running(paths: &Paths) -> Option<(DaemonInfo, Value)> {
+    let info = DaemonInfo::read(paths)?;
+    let h = health(&info).await.ok()?;
+    Some((info, h))
+}
+
+/// Start `meshforge daemon` for a project as a detached background process.
+pub fn spawn_daemon(project: &Path, idle_timeout: Option<&str>) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon").arg("--project").arg(project);
+    if let Some(t) = idle_timeout {
+        cmd.arg("--idle-timeout").arg(t);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .current_dir(project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: terminal signals (Ctrl-C) do not reach the daemon.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(|_| ())
+}
+
+/// Find the project's daemon, starting it if needed (and `autostart`), and wait until it
+/// answers (10 s). A version mismatch is reported on stderr, not fixed silently.
+pub async fn ensure_daemon(
+    paths: &Paths,
+    autostart: bool,
+    idle_timeout: Option<&str>,
+) -> Result<DaemonInfo, String> {
+    if let Some((info, h)) = find_running(paths).await {
+        let v = h["version"].as_str().unwrap_or("?");
+        if v != VERSION {
+            eprintln!(
+                "meshforge: the running daemon is version {v}, this binary is {VERSION}; \
+run `meshforge daemon stop --project {}` to restart it with this version",
+                paths.project.display()
+            );
+        }
+        return Ok(info);
+    }
+    if !autostart {
+        return Err(format!(
+            "no daemon is running for {} (start one with `meshforge daemon start`)",
+            paths.project.display()
+        ));
+    }
+    spawn_daemon(&paths.project, idle_timeout)
+        .map_err(|e| format!("cannot start the daemon: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Some((info, _)) = find_running(paths).await {
+            return Ok(info);
+        }
+    }
+    Err(format!(
+        "the daemon did not start within 10 s; see {}",
+        paths.log().display()
+    ))
+}
+
+/// Open an MCP session with a daemon.
+pub async fn connect(info: &DaemonInfo) -> Result<Session, String> {
+    let cfg = StreamableHttpClientTransportConfig::with_uri(info.url("/mcp"))
+        .auth_header(info.token.clone());
+    let transport = StreamableHttpClientTransport::from_config(cfg);
+    ().serve(transport)
+        .await
+        .map_err(|e| format!("cannot open an MCP session with the daemon: {e}"))
+}
+
+/// Call a tool over a session.
+pub async fn call_tool(s: &Session, name: &str, args: Value) -> Result<CallToolResult, String> {
+    let mut p = CallToolRequestParams::new(name.to_string());
+    if let Value::Object(m) = args {
+        p = p.with_arguments(m);
+    }
+    s.call_tool(p)
+        .await
+        .map_err(|e| format!("daemon call failed: {e}"))
+}
+
+/// Ask the daemon to shut down and wait until it is gone (10 s).
+pub async fn stop(paths: &Paths) -> Result<Option<DaemonInfo>, String> {
+    let Some((info, _)) = find_running(paths).await else {
+        return Ok(None);
+    };
+    http()
+        .post(info.url("/shutdown"))
+        .bearer_auth(&info.token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if health(&info).await.is_err() && !paths.info().exists() {
+            return Ok(Some(info));
+        }
+    }
+    Err("the daemon did not stop within 10 s".into())
+}

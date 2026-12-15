@@ -12,8 +12,23 @@ mf-scene.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-rmcp = { version = "3.14", default-features = false, features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.14", default-features = false, features = [
+    "server",
+    "client",
+    "transport-io",
+    "macros",
+    "transport-streamable-http-server",
+    "transport-streamable-http-client-reqwest",
+] }
 base64 = "0.22"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+getrandom = "0.4"
+tokio-util = "0.7"
 
 [lints]
 workspace = true

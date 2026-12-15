@@ -11,7 +11,7 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
 use std::sync::Arc;
 
-const INSTRUCTIONS: &str = "MeshForge builds low-poly 3D game assets. Units are meters, +Y is up, assets face +Z. \
+pub const INSTRUCTIONS: &str = "MeshForge builds low-poly 3D game assets. Units are meters, +Y is up, assets face +Z. \
 Typical flow: create_object -> create_box/cylinder/... -> extrude/inset/bevel -> render (look at the image) -> fix -> export_glb. \
 Every response returns the IDs it created and the object version. Call server_info for conventions.";
 
@@ -100,10 +100,20 @@ impl ServerHandler for McpHandler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        Ok(self.call(request.name.to_string(), args, None).await.into())
+        // Over HTTP the default agent identity is the MCP session (§15.3).
+        let session = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|p| p.headers.get("mcp-session-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| format!("session:{s}"));
+        Ok(self
+            .call(request.name.to_string(), args, session)
+            .await
+            .into())
     }
 }
 
