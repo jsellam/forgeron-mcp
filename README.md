@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
 
-> Status: milestone M2 (adds undo/redo, checkpoints, persistence and pivots to M1).
+> Status: milestone M3 (adds face picking to M1-M2: modeling, rendering, GLB export, MCP server, history, persistence, pivots).
 
 ## Build
 
@@ -48,6 +48,14 @@ render        {"object":"house","overlays":{"pivots":true}}
 export_glb    {"object":"house","path":"house.glb"}
 ```
 
+## Finding faces
+
+Agents rarely know face IDs. Three ways to get them:
+
+1. Roles and lineage in responses: `create_box` returns `faces.top`, `extrude` returns `faces.top` and `faces.sides`.
+2. Selectors: `{"normal":{"direction":[0,1,0]}}`, `{"group":"roof"}`, `{"connected_to":"12","stop_at":"sharp"}`, `{"position":{"min":[..],"max":[..]}}`, combinable with `all_of` / `any_of` / `not`.
+3. Looking: `render_ids` shows each face's ID on it; `render {"overlays":{"grid":true}}` then `pick_faces {"view":"front","cells":"C5:F8"}` returns what is visible there.
+
 ## Conventions
 
 - Meters, right-handed, **+Y up**, assets face **+Z** (glTF conventions). `left` is −X, `right` is +X.
@@ -67,7 +75,7 @@ export_glb    {"object":"house","path":"house.glb"}
 | Modeling | `extrude`, `inset`, `bevel`, `loop_cut`, `subdivide`, `move`, `rotate`, `scale`, `mirror`, `delete`, `merge_vertices`, `add_vertices`, `add_face`, `flip_normals`, `set_shading`, `mark_sharp`, `clear_sharp`, groups, `get_geometry`, `validate_mesh`, `select_faces` |
 | History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
 | Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
-| Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom) |
+| Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point) |
 | Export | `export_glb`, `export_scene_glb` |
 
 ## Development

@@ -40,3 +40,12 @@ Decisions taken where the specification left a detail open (spec §0.3). Newest 
 - **D28. preview_pose semantics.** Rotation and scale are applied about the node's pivot in its own axes; `offset` is a translation in the parent's axes. Several poses on the same node compose in order. Nothing is modified; the response gives the posed bounds.
 - **D29. Primitive defaults.** `create_box` size defaults to 1 m; cylinders, cones and spheres default to 16 segments (spheres 8 rings). Radii and heights stay required.
 - **D30. Numbers in responses.** Coordinates are rounded to 4 decimals and written as f64, so `0.1` appears as `0.1` and not as a widened f32.
+
+## M3
+
+- **D31. ID colors.** `render_ids` colors faces with a greedy coloring of screen-space adjacency over 8 colors (often only 2–3 are needed), modulated by lighting so shape stays readable. Edges are always drawn.
+- **D32. Labels.** Face labels sit on the face pixel nearest to its visible centroid; faces smaller than `min_label_area` pixels (default 150) get none, and labels that would overlap a placed one are skipped. The response lists every visible face per view and node, plus `too_small_to_label`, so nothing depends on reading the image alone. With several meshes in the image, face and vertex labels read `node:id`.
+- **D33. Vertex visibility.** A vertex is labeled if a covered neighbouring pixel is not in front of it; empty neighbours do not count, so vertices behind a silhouette stay hidden. Vertices exactly on a silhouette edge may be labeled for both the near and far side.
+- **D34. pick_faces resolution.** Picking uses its own 512 px ID buffer of the full view (the same framing as `render` for the same `node`), so results do not depend on the cell size of the image the agent looked at. Regions are normalized view coordinates; grid cells use the grid overlay's lettering (columns A.., rows 1..). `inside` is the fraction of the face's visible pixels inside the region; `min_inside` filters partial faces.
+- **D35. Golden images.** Renderer goldens live in `crates/mf-render/tests/golden/`. The comparison allows 0.5 % of pixels to differ by more than 24 per channel, to absorb float differences across platforms. Regenerate with `MESHFORGE_BLESS=1` and review the images.
+- **D36. Captions.** When a caption is wider than its cell, the font shrinks (down to 9 px) and spaces are compacted instead of truncating the scale.

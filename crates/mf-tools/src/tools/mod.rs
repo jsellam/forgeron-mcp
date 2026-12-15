@@ -7,6 +7,7 @@ pub mod export;
 pub mod history;
 pub mod modeling;
 pub mod nodes;
+pub mod picking;
 pub mod pivots;
 pub mod primitives;
 pub mod render;
@@ -22,6 +23,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
     v.extend(history::tools());
     v.extend(pivots::tools());
     v.extend(render::tools());
+    v.extend(picking::tools());
     v.extend(export::tools());
     v
 }

@@ -447,21 +447,33 @@ fn render_view(
             .map(|(&id, &(n, sx, sy))| (n, id, sx / n as f64, sy / n as f64))
             .collect();
         cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, id, cx, cy) in cands {
-            // Nearest pixel of the face to its visible centroid (always on the face).
-            let mut best = (f64::INFINITY, 0i32, 0i32);
-            for y in 0..h as i32 {
-                for x in 0..w as i32 {
-                    if cv.ids[(y as u32 * w + x as u32) as usize] == id {
-                        let d = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
-                        if d < best.0 {
-                            best = (d, x, y);
-                        }
+        // Nearest pixel of each face to its visible centroid (always on the face), in one pass.
+        let centroid: HashMap<PixelId, (f64, f64)> = cands
+            .iter()
+            .map(|&(_, id, cx, cy)| (id, (cx, cy)))
+            .collect();
+        let mut nearest: HashMap<PixelId, (f64, i32, i32)> = HashMap::new();
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let id = cv.ids[(y as u32 * w + x as u32) as usize];
+                if let Some(&(cx, cy)) = centroid.get(&id) {
+                    let d = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
+                    let e = nearest.entry(id).or_insert((f64::INFINITY, 0, 0));
+                    if d < e.0 {
+                        *e = (d, x, y);
                     }
                 }
             }
-            let (_, f) = unpack_id(id).unwrap();
-            let txt = f.to_string();
+        }
+        let prefix = items.iter().filter(|i| i.mesh.face_count() > 0).count() > 1;
+        for (_, id, _, _) in cands {
+            let best = nearest[&id];
+            let (item, f) = unpack_id(id).unwrap();
+            let txt = if prefix {
+                format!("{}:{f}", items[item].name)
+            } else {
+                f.to_string()
+            };
             let (tw, th) = text::measure(&txt, 11.0);
             let r = (
                 best.1 - tw / 2 - 2,
@@ -489,31 +501,61 @@ fn render_view(
     }
     // Vertex labels.
     if opts.overlays.vertex_ids {
+        let prefix = items.iter().filter(|i| i.mesh.vertex_count() > 0).count() > 1;
         for it in items {
             for (v, p) in it.mesh.vertices() {
                 let s = pj.project(it.world.transform_point3(p));
                 let (x, y) = (s.x.floor() as i32, s.y.floor() as i32);
-                let mut vis = false;
+                // Visible if some covered neighbour pixel is not in front of the vertex.
+                // Empty neighbours do not count, so vertices behind a silhouette stay hidden.
+                let (mut vis, mut covered, mut inside) = (false, false, false);
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         if let Some(i) = cv.idx(x + dx, y + dy) {
-                            vis |= !cv.depth[i].is_finite() || s.z <= cv.depth[i] + bias;
+                            inside = true;
+                            if cv.depth[i].is_finite() {
+                                covered = true;
+                                vis |= s.z <= cv.depth[i] + bias;
+                            }
                         }
                     }
                 }
-                if !vis {
+                if !inside || (covered && !vis) {
                     continue;
                 }
                 cv.fill_rect(x - 1, y - 1, x + 2, y + 2, [20, 20, 20, 255]);
-                text::label_at(
-                    &mut cv,
-                    x + 3,
-                    y - 14,
-                    &v.to_string(),
-                    10.0,
-                    [0, 0, 0, 255],
-                    [255, 225, 80, 255],
-                );
+                let txt = if prefix {
+                    format!("{}:{v}", it.name)
+                } else {
+                    v.to_string()
+                };
+                // Try a few positions around the vertex; skip the label if all overlap.
+                let (tw, th) = text::measure(&txt, 10.0);
+                let (lw, lh) = (tw + 4, th + 2);
+                let spots = [(3, -lh - 1), (3, 2), (-lw - 3, -lh - 1), (-lw - 3, 2)];
+                for (dx, dy) in spots {
+                    let r = (x + dx, y + dy, x + dx + lw, y + dy + lh);
+                    if r.0 < 0 || r.1 < 0 || r.2 > w as i32 || r.3 > h as i32 {
+                        continue;
+                    }
+                    if placed
+                        .iter()
+                        .any(|p| r.0 < p.2 && r.2 > p.0 && r.1 < p.3 && r.3 > p.1)
+                    {
+                        continue;
+                    }
+                    placed.push(r);
+                    text::label_at(
+                        &mut cv,
+                        r.0,
+                        r.1,
+                        &txt,
+                        10.0,
+                        [0, 0, 0, 255],
+                        [255, 225, 80, 255],
+                    );
+                    break;
+                }
             }
         }
     }
@@ -612,6 +654,25 @@ fn color_ids(cv: &mut Canvas, acc: &BTreeMap<PixelId, (u32, f64, f64)>) {
     }
 }
 
+/// Draw a caption, shrinking the font (then dropping spaces) until it fits `width`.
+fn caption(out: &mut Canvas, x: i32, y: i32, width: u32, text: &str) {
+    let mut t = text.to_string();
+    for pass in 0..2 {
+        let mut size = 12.0;
+        while size >= 9.0 {
+            if text::measure(&t, size).0 + 8 <= width as i32 {
+                text::draw(out, x + 4, y + 2, &t, size, [255, 255, 255, 255]);
+                return;
+            }
+            size -= 0.5;
+        }
+        if pass == 0 {
+            t = t.replace("  ", " ").replace(" = ", "=");
+        }
+    }
+    text::draw(out, x + 4, y + 2, &t, 9.0, [255, 255, 255, 255]);
+}
+
 /// Render views of the items and compose them into one PNG.
 pub fn render(
     items: &[RenderItem],
@@ -631,7 +692,7 @@ pub fn render(
             view.name(),
             info.px_per_m
         );
-        text::draw(&mut out, 4, 2, &cap, 12.0, [255, 255, 255, 255]);
+        caption(&mut out, 0, 0, cv.w, &cap);
         return RenderOutput {
             png: out.to_png(),
             width: out.w,
@@ -672,7 +733,7 @@ pub fn render(
             info.view.name(),
             info.px_per_m
         );
-        text::draw(&mut out, x + 4, y + 2, &cap, 12.0, [255, 255, 255, 255]);
+        caption(&mut out, x, y, cell, &cap);
         out.blit(cv, x, y + CAPTION_H as i32);
     }
     RenderOutput {
