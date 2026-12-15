@@ -36,6 +36,10 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# Release artifacts built by `dist` use the release settings above.
+[profile.dist]
+inherits = "release"
+
 [profile.dev.package."*"]
 opt-level = 2
 

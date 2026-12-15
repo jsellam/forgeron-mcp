@@ -4,17 +4,44 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
 
-> Status: milestone M6 (modeling, rendering, GLB export, history, persistence, pivots, picking, UVs, painting, daemon, CLI, multiple agents).
+> Status: milestone M7 (first release candidate): modeling, rendering, GLB export, history, persistence, pivots, picking, UVs, painting, daemon, CLI, multiple agents.
 
-## Build
+## Quick start (Claude Code, about 2 minutes)
+
+1. Install (pick one):
+
+   ```sh
+   # macOS / Linux
+   curl --proto '=https' --tlsv1.2 -LsSf https://github.com/meshforge/meshforge/releases/latest/download/meshforge-installer.sh | sh
+   # Windows (PowerShell)
+   powershell -ExecutionPolicy Bypass -c "irm https://github.com/meshforge/meshforge/releases/latest/download/meshforge-installer.ps1 | iex"
+   # or nothing to install, with Node.js 18+: use `npx -y meshforge` in place of `meshforge` below
+   ```
+
+   The installers put `meshforge` in `~/.cargo/bin` and add it to your PATH. Open a new terminal afterwards, then check with `meshforge --version`.
+
+2. Connect Claude Code to a project folder (assets, renders and the saved scene live there):
+
+   ```sh
+   claude mcp add meshforge -- meshforge mcp --project ~/my-assets
+   # or: claude mcp add meshforge -- npx -y meshforge mcp --project ~/my-assets
+   ```
+
+3. Ask Claude: *"Use MeshForge to model a low-poly wooden crate, render it, and export crate.glb."* The GLB ends up in `~/my-assets`.
+
+Prebuilt binaries: macOS (Apple Silicon, Intel), Linux (x86_64, arm64, static musl), Windows (x86_64). Every release on GitHub also has archives with SHA-256 checksums.
+
+## Build from source
 
 Needs Rust (see `rust-toolchain.toml`) and a C++ compiler (for the vendored xatlas).
 
 ```sh
 cargo build --release
 ./target/release/meshforge tools              # list the tools
-./target/release/meshforge tools extrude      # describe one tool (JSON Schema)
+./target/release/meshforge tools extrude      # one tool's options
 ```
+
+The full tool reference is [docs/TOOLS.md](docs/TOOLS.md), generated from the code.
 
 ## Use from an MCP client
 
@@ -30,10 +57,18 @@ Claude Code:
 claude mcp add meshforge -- meshforge mcp --project /path/to/project
 ```
 
-Claude Desktop / Cursor (`claude_desktop_config.json`, `.cursor/mcp.json`):
+Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), Windsurf and other clients that use the same format:
 
 ```json
 { "mcpServers": { "meshforge": { "command": "meshforge", "args": ["mcp", "--project", "/path/to/project"] } } }
+```
+
+With npx: `"command": "npx", "args": ["-y", "meshforge", "mcp", "--project", "/path/to/project"]`. On Windows, use the full path to the binary if the client does not see your PATH (`%USERPROFILE%\\.cargo\\bin\\meshforge.exe`).
+
+VS Code (`.vscode/mcp.json`):
+
+```json
+{ "servers": { "meshforge": { "type": "stdio", "command": "meshforge", "args": ["mcp", "--project", "${workspaceFolder}"] } } }
 ```
 
 `meshforge mcp --standalone` runs the engine inside the MCP process instead, with no daemon. Use it for sandboxes and tests where only one client works on the project.
@@ -159,7 +194,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-See `docs/DECISIONS.md` for design decisions taken during implementation.
+See `docs/DECISIONS.md` for design decisions taken during implementation and `docs/RELEASING.md` for cutting a release. `docs/TOOLS.md` is regenerated with `MESHFORGE_BLESS=1 cargo test -p mf-tools --test tools_doc` (a test fails when it is stale).
 
 ## License
 

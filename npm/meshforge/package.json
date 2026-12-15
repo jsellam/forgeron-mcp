@@ -1,0 +1,18 @@
+{
+  "name": "meshforge",
+  "version": "0.1.0",
+  "description": "Agent-first, CPU-only 3D modeling server for low-poly game assets (MCP + CLI)",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/meshforge/meshforge.git" },
+  "keywords": ["mcp", "3d", "modeling", "gltf", "glb", "low-poly", "agents"],
+  "bin": { "meshforge": "bin/meshforge.js" },
+  "files": ["bin/meshforge.js", "README.md"],
+  "engines": { "node": ">=18" },
+  "optionalDependencies": {
+    "meshforge-darwin-arm64": "0.1.0",
+    "meshforge-darwin-x64": "0.1.0",
+    "meshforge-linux-arm64": "0.1.0",
+    "meshforge-linux-x64": "0.1.0",
+    "meshforge-win32-x64": "0.1.0"
+  }
+}

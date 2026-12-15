@@ -79,6 +79,9 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// Print the full reference in Markdown (docs/TOOLS.md).
+        #[arg(long)]
+        markdown: bool,
     },
     #[command(external_subcommand)]
     Tool(Vec<String>),
@@ -105,7 +108,11 @@ fn main() -> ExitCode {
     let project = project_dir(cli.project.clone());
     let paths = Paths::new(&project);
     match cli.command {
-        Command::Tools { tool, json } => cmd_tools(tool.as_deref(), json),
+        Command::Tools { markdown: true, .. } => {
+            print!("{}", mf_tools::docs::tools_markdown(&mf_tools::registry()));
+            ExitCode::SUCCESS
+        }
+        Command::Tools { tool, json, .. } => cmd_tools(tool.as_deref(), json),
         Command::Mcp { standalone } => {
             if standalone {
                 cmd_mcp_standalone(project)

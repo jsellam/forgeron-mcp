@@ -1,6 +1,7 @@
 //! MeshForge tools: definitions, registry, engine.
 
 pub mod context;
+pub mod docs;
 pub mod engine;
 pub mod output;
 pub mod registry;
