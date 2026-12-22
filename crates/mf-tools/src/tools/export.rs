@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -168,8 +169,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> ToolResult<()> {
             .map_err(|e| ToolError::io(format!("cannot create {}: {e}", dir.display())))?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| ToolError::io(format!("cannot write {}: {e}", tmp.display())))?;
+    // Synced before the rename, or a power cut could leave an empty file under the final name.
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            ToolError::io(format!("cannot write {}: {e}", tmp.display()))
+        })?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         ToolError::io(format!("cannot write {}: {e}", path.display()))

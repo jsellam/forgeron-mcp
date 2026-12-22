@@ -593,6 +593,21 @@ fn cmd_daemon(paths: &Paths, action: Option<DaemonAction>, idle: &str, port: u16
 }
 
 fn cmd_mcp_standalone(dir: PathBuf) -> ExitCode {
+    let _lock = match mf_server::daemon::lock_project(&Paths::new(&dir)) {
+        Ok(l) => l,
+        Err(mf_server::daemon::DaemonError::AlreadyRunning) => {
+            eprintln!(
+                "meshforge mcp: another MeshForge process owns {}; run `meshforge mcp` without --standalone to share \
+its scene, or stop it first (`meshforge daemon stop`)",
+                dir.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("meshforge mcp: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let engine = Arc::new(mf_tools::Engine::new(mf_tools::EngineConfig::new(dir)));
     let (store, errors) = mf_tools::Store::attach(&engine);
     for e in errors {

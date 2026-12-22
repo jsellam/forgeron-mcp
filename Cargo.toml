@@ -34,7 +34,8 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# No panic = "abort": a panic in one tool call must not take down the daemon and the
+# unsaved work of every agent (Engine::mutate catches it and restores the object).
 
 # Release artifacts built by `dist` use the release settings above.
 [profile.dist]

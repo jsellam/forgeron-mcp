@@ -42,7 +42,7 @@ No parameters.
 
 ### list_objects
 
-*read*. List all objects with owner, version, node and face counts and paint mode. Example: list_objects {}
+*read*. List all objects with owner, version, node and face counts and paint mode. `unreadable_files` lists saved objects that could not be loaded, if any. Example: list_objects {}
 
 No parameters.
 

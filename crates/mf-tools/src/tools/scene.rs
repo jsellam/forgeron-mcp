@@ -80,7 +80,7 @@ Example: server_info {}",
             "scene",
             Read,
             Server,
-            "List all objects with owner, version, node and face counts and paint mode. Example: list_objects {}",
+            "List all objects with owner, version, node and face counts and paint mode. `unreadable_files` lists saved objects that could not be loaded, if any. Example: list_objects {}",
             list_objects,
         ),
         ToolSpec::new(
@@ -197,7 +197,19 @@ fn list_objects(ctx: &ToolContext, _p: NoParams) -> ToolResult<ToolOutput> {
             out.push(v);
         }
     }
-    Ok(ToolOutput::json(json!({ "objects": out })))
+    let mut res = json!({ "objects": out });
+    let unreadable: Vec<Value> = ctx
+        .engine
+        .unreadable_files()
+        .into_iter()
+        .map(
+            |(n, f)| json!({ "object": n, "file": f.path.display().to_string(), "error": f.error }),
+        )
+        .collect();
+    if !unreadable.is_empty() {
+        res["unreadable_files"] = Value::Array(unreadable);
+    }
+    Ok(ToolOutput::json(res))
 }
 
 fn create_object(ctx: &ToolContext, p: ObjectParam) -> ToolResult<ToolOutput> {

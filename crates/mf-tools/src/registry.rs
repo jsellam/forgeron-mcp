@@ -164,6 +164,14 @@ impl Registry {
         };
         let meta = CallMeta::extract(&mut args, spec)?;
         let ctx = ctx.with_meta(meta, spec);
-        (spec.handler)(&ctx, Value::Object(args))
+        let mut out = (spec.handler)(&ctx, Value::Object(args))?;
+        // Agents must learn that their edits are not being saved.
+        if (spec.is_mutating() || spec.name == "list_objects")
+            && let Some(w) = ctx.engine.storage_warning()
+            && let Value::Object(m) = &mut out.json
+        {
+            m.insert("storage_warning".into(), Value::String(w));
+        }
+        Ok(out)
     }
 }

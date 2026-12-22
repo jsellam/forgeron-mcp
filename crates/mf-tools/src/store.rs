@@ -2,21 +2,27 @@
 //!
 //! File layout: 8-byte magic `MFOBJ\0\0\0`, little-endian u32 format version,
 //! then a postcard-encoded [`ObjectFile`]. Writes are atomic (temp + rename) and
-//! debounced: an object is saved 2 s after its last change, and on shutdown.
+//! debounced: an object is saved 2 s after its last change, at most 5 s after the first
+//! unsaved one, and on shutdown. Failed writes are retried and reported to agents.
 
-use crate::engine::{ChangeListener, Engine};
+use crate::engine::{ChangeListener, Engine, UnreadableFile, panic_message};
 use mf_core::{ToolError, ToolResult};
 use mf_scene::Object;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"MFOBJ\0\0\0";
 /// Bump when the encoded layout changes; old files are refused (no silent migration).
 pub const FORMAT_VERSION: u32 = 3;
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// Longest time a change waits while an object keeps changing.
+const MAX_DELAY: Duration = Duration::from_secs(5);
+/// Wait after a failed write.
+const RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 struct ObjectFile {
@@ -67,7 +73,8 @@ fn object_path(project: &Path, name: &str) -> PathBuf {
     scene_dir(project).join(format!("{name}.mfo"))
 }
 
-/// Load every object file of a project into the engine. Returns load errors (files are skipped).
+/// Load every object file of a project into the engine. Returns load errors; those files
+/// are skipped and their names reserved (see [`Engine::add_unreadable`]).
 pub fn load_all(engine: &Engine) -> Vec<ToolError> {
     let dir = scene_dir(engine.project_dir());
     let mut errors = Vec::new();
@@ -88,6 +95,13 @@ pub fn load_all(engine: &Engine) -> Vec<ToolError> {
                 engine.insert_object_quiet(o)
             });
         if let Err(e) = res {
+            if let Some(name) = p.file_stem() {
+                let file = UnreadableFile {
+                    path: p.clone(),
+                    error: e.message.clone(),
+                };
+                engine.add_unreadable(&name.to_string_lossy(), file);
+            }
             errors.push(e);
         }
     }
@@ -100,11 +114,51 @@ pub fn save_object(engine: &Engine, name: &str) -> ToolResult<()> {
     crate::tools::export::write_atomic(&object_path(engine.project_dir(), name), &bytes)
 }
 
+/// An object waiting to be saved.
+struct Dirty {
+    /// First change since the last save.
+    first: Instant,
+    due: Instant,
+}
+
 #[derive(Default)]
 struct Pending {
-    dirty: BTreeMap<String, Instant>,
-    removed: Vec<String>,
+    dirty: BTreeMap<String, Dirty>,
+    /// Files to delete, by object name. After a rename, the value is the new name: the old
+    /// file goes only once the object is saved under the new one.
+    removed: BTreeMap<String, Option<String>>,
+    /// Last error per object name, until it succeeds.
+    errors: BTreeMap<String, String>,
     stop: bool,
+}
+
+impl Pending {
+    fn change(&mut self, name: &str, delay: Duration) {
+        let now = Instant::now();
+        let d = self.dirty.entry(name.to_string()).or_insert(Dirty {
+            first: now,
+            due: now,
+        });
+        d.due = (now + delay).min(d.first + MAX_DELAY);
+        self.removed.remove(name);
+    }
+
+    /// Old files of renamed objects follow the object: to its next name, or to deletion.
+    fn redirect(&mut self, name: &str, to: Option<&str>) {
+        for after in self.removed.values_mut() {
+            if after.as_deref() == Some(name) {
+                *after = to.map(String::from);
+            }
+        }
+        self.dirty.remove(name);
+        self.errors.remove(name);
+        self.removed.insert(name.to_string(), to.map(String::from));
+    }
+
+    /// Whether the file of a removed object can be deleted now.
+    fn removable(&self, after: &Option<String>) -> bool {
+        after.as_ref().is_none_or(|n| !self.dirty.contains_key(n))
+    }
 }
 
 /// Debounced autosave. Register with [`Engine::set_listener`] via [`Store::attach`].
@@ -112,34 +166,67 @@ pub struct Store {
     engine: Weak<Engine>,
     pending: Mutex<Pending>,
     cv: Condvar,
+    /// Held while files are written, before `pending`: one writer at a time.
+    io: Mutex<()>,
     project: PathBuf,
+    log: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl ChangeListener for Store {
     fn object_changed(&self, name: &str) {
-        let mut p = self.pending.lock().unwrap();
-        p.dirty.insert(name.to_string(), Instant::now());
-        p.removed.retain(|n| n != name);
+        lock(&self.pending).change(name, DEBOUNCE);
         self.cv.notify_all();
     }
 
     fn object_removed(&self, name: &str) {
-        let mut p = self.pending.lock().unwrap();
-        p.dirty.remove(name);
-        p.removed.push(name.to_string());
+        lock(&self.pending).redirect(name, None);
         self.cv.notify_all();
+    }
+
+    fn object_renamed(&self, old: &str, new: &str) {
+        let mut p = lock(&self.pending);
+        p.redirect(old, Some(new));
+        p.change(new, Duration::ZERO);
+        drop(p);
+        self.cv.notify_all();
+    }
+
+    fn warning(&self) -> Option<String> {
+        let p = lock(&self.pending);
+        let (name, e) = p.errors.first_key_value()?;
+        let more = match p.errors.len() {
+            1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        Some(format!(
+            "changes to '{name}'{more} are in memory only, saving fails: {e}. Tell the user; saving is retried automatically."
+        ))
     }
 }
 
 impl Store {
-    /// Load the project's objects into `engine` and start autosaving.
+    /// Load the project's objects into `engine` and start autosaving. Problems go to stderr.
     pub fn attach(engine: &Arc<Engine>) -> (Arc<Store>, Vec<ToolError>) {
+        Self::attach_with_log(engine, |m| eprintln!("meshforge: {m}"))
+    }
+
+    /// [`Store::attach`], reporting save problems to `log`.
+    pub fn attach_with_log(
+        engine: &Arc<Engine>,
+        log: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (Arc<Store>, Vec<ToolError>) {
         let errors = load_all(engine);
         let store = Arc::new(Store {
             engine: Arc::downgrade(engine),
             pending: Mutex::new(Pending::default()),
             cv: Condvar::new(),
+            io: Mutex::new(()),
             project: engine.project_dir().to_path_buf(),
+            log: Box::new(log),
         });
         engine.set_listener(store.clone());
         let s = store.clone();
@@ -151,70 +238,138 @@ impl Store {
     }
 
     fn run(&self) {
-        let mut p = self.pending.lock().unwrap();
-        loop {
-            if p.stop {
-                return;
-            }
+        let mut p = lock(&self.pending);
+        while !p.stop {
             let now = Instant::now();
-            let due: Vec<String> = p
-                .dirty
+            let next = p.dirty.values().map(|d| d.due).min();
+            // A deletion that failed is tried again with the next write, not in a loop.
+            let delete = p
+                .removed
                 .iter()
-                .filter(|(_, t)| now.duration_since(**t) >= DEBOUNCE)
-                .map(|(n, _)| n.clone())
-                .collect();
-            let removed = std::mem::take(&mut p.removed);
-            for n in &due {
-                p.dirty.remove(n);
-            }
-            if !due.is_empty() || !removed.is_empty() {
+                .any(|(n, after)| !p.errors.contains_key(n) && p.removable(after));
+            if delete || next.is_some_and(|t| t <= now) {
                 drop(p);
-                self.write(&due, &removed);
-                p = self.pending.lock().unwrap();
+                self.write(false);
+                p = lock(&self.pending);
                 continue;
             }
-            let wait = p
-                .dirty
-                .values()
-                .map(|t| DEBOUNCE.saturating_sub(now.duration_since(*t)))
-                .min()
-                .unwrap_or(Duration::from_secs(3600));
+            let wait = next.map_or(Duration::from_secs(3600), |t| t - now);
             p = self
                 .cv
                 .wait_timeout(p, wait.max(Duration::from_millis(20)))
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
 
-    fn write(&self, save: &[String], removed: &[String]) {
-        for n in removed {
-            let _ = std::fs::remove_file(object_path(&self.project, n));
+    /// Save what is due (or everything), then delete the files of removed objects.
+    fn write(&self, all: bool) {
+        let _io = lock(&self.io);
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let now = Instant::now();
+        let save: Vec<(String, Instant)> = {
+            let mut p = lock(&self.pending);
+            let due: Vec<_> = p
+                .dirty
+                .iter()
+                .filter(|(_, d)| all || d.due <= now)
+                .map(|(n, d)| (n.clone(), d.first))
+                .collect();
+            // Changes made from here on mark the object dirty again.
+            for (n, _) in &due {
+                p.dirty.remove(n);
+            }
+            due
+        };
+        for (n, first) in save {
+            let res = catch_unwind(AssertUnwindSafe(|| save_object(&engine, &n)))
+                .unwrap_or_else(|p| Err(ToolError::internal(panic_message(p.as_ref()))));
+            let mut p = lock(&self.pending);
+            match res {
+                Ok(()) => {
+                    p.errors.remove(&n);
+                }
+                // Deleted or renamed in the meantime.
+                Err(_) if !engine.has_object(&n) => {}
+                Err(e) => {
+                    let retry = Instant::now() + RETRY;
+                    p.dirty
+                        .entry(n.clone())
+                        .and_modify(|d| d.due = retry)
+                        .or_insert(Dirty { first, due: retry });
+                    let new = p.errors.insert(n.clone(), e.message.clone());
+                    drop(p);
+                    if new.as_ref() != Some(&e.message) {
+                        (self.log)(&format!("saving '{n}' failed: {}", e.message));
+                    }
+                }
+            }
         }
-        if let Some(engine) = self.engine.upgrade() {
-            for n in save {
-                if let Err(e) = save_object(&engine, n) {
-                    eprintln!("meshforge: autosave of '{n}' failed: {}", e.message);
+        let remove: Vec<String> = {
+            let p = lock(&self.pending);
+            p.removed
+                .iter()
+                .filter(|(_, after)| p.removable(after))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        for n in remove {
+            let res = self.remove_file(&engine, &n);
+            let mut p = lock(&self.pending);
+            match res {
+                Ok(()) => {
+                    p.removed.remove(&n);
+                    p.errors.remove(&n);
+                }
+                Err(e) => {
+                    let msg = format!("cannot delete its file: {e}");
+                    let new = p.errors.insert(n.clone(), msg.clone());
+                    drop(p);
+                    if new.as_ref() != Some(&msg) {
+                        (self.log)(&format!("'{n}': {msg}"));
+                    }
                 }
             }
         }
     }
 
-    /// Write everything pending now (shutdown). Stops the autosave thread when `stop` is set.
-    pub fn flush(&self, stop: bool) {
-        let (save, removed) = {
-            let mut p = self.pending.lock().unwrap();
-            p.stop |= stop;
-            let save: Vec<String> = std::mem::take(&mut p.dirty).into_keys().collect();
-            (save, std::mem::take(&mut p.removed))
+    /// Delete the file of a removed object, unless a live object uses it: one that took
+    /// the name since, or whose name differs by its case only where file names ignore it.
+    fn remove_file(&self, engine: &Engine, name: &str) -> std::io::Result<()> {
+        let path = object_path(&self.project, name);
+        let Ok(real) = path.canonicalize() else {
+            return Ok(());
         };
-        self.write(&save, &removed);
+        let used = engine
+            .object_names()
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case(name))
+            .any(|n| {
+                object_path(&self.project, n)
+                    .canonicalize()
+                    .is_ok_and(|p| p == real)
+            });
+        if used {
+            return Ok(());
+        }
+        std::fs::remove_file(path)
+    }
+
+    /// Write everything pending now. Stops the autosave thread when `stop` is set.
+    /// What could not be written stays pending and is logged.
+    pub fn flush(&self, stop: bool) {
+        if stop {
+            lock(&self.pending).stop = true;
+        }
+        self.write(true);
         self.cv.notify_all();
     }
 
     /// Whether changes are waiting to be written.
     pub fn is_dirty(&self) -> bool {
-        let p = self.pending.lock().unwrap();
+        let p = lock(&self.pending);
         !p.dirty.is_empty() || !p.removed.is_empty()
     }
 }

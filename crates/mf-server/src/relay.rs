@@ -3,65 +3,133 @@
 //! other agents (§3.1, §15.3).
 
 use crate::client::{self, Session};
-use crate::daemon::Paths;
+use crate::daemon::{DaemonInfo, Paths};
 use crate::mcp::INSTRUCTIONS;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, ContentBlock,
+    Implementation, ListToolsResult, PaginatedRequestParams, PingRequest, ServerCapabilities,
+    ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+
+/// How long a live daemon may take to answer a ping.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Link {
+    session: Arc<Session>,
+    /// Which daemon the session belongs to.
+    info: DaemonInfo,
+}
 
 #[derive(Clone)]
 pub struct Relay {
     paths: Paths,
-    session: Arc<Mutex<Option<Arc<Session>>>>,
+    link: Arc<Mutex<Option<Link>>>,
+    /// Something the agent must know, added to the next result.
+    notice: Arc<Mutex<Option<String>>>,
+    /// Tools that only read: safe to call again when an answer is lost.
+    read_only: Arc<HashSet<&'static str>>,
 }
 
 impl Relay {
     pub fn new(paths: Paths) -> Relay {
+        let read_only = mf_tools::registry()
+            .tools()
+            .iter()
+            .filter(|t| !t.is_mutating())
+            .map(|t| t.name)
+            .collect();
         Relay {
             paths,
-            session: Arc::new(Mutex::new(None)),
+            link: Arc::new(Mutex::new(None)),
+            notice: Arc::new(Mutex::new(None)),
+            read_only: Arc::new(read_only),
         }
     }
 
-    /// The current session, connecting (and starting the daemon) if needed.
-    async fn session(&self, fresh: bool) -> Result<Arc<Session>, String> {
-        let mut g = self.session.lock().await;
-        if !fresh && let Some(s) = g.as_ref() {
-            return Ok(s.clone());
-        }
-        if let Some(old) = g.take()
-            && let Ok(s) = Arc::try_unwrap(old)
+    /// The current session, connecting (and starting the daemon) if needed. `broken` is a
+    /// session that just failed: it is replaced, unless another call already did.
+    async fn session(&self, broken: Option<&Arc<Session>>) -> Result<Arc<Session>, String> {
+        let mut g = self.link.lock().await;
+        if let Some(l) = g.as_ref()
+            && !broken.is_some_and(|b| Arc::ptr_eq(b, &l.session))
         {
-            let _ = s.cancel().await;
+            return Ok(l.session.clone());
         }
         let info = client::ensure_daemon(&self.paths, true, None).await?;
-        let s = Arc::new(client::connect(&info).await?);
-        *g = Some(s.clone());
-        Ok(s)
+        let session = Arc::new(client::connect(&info).await?);
+        let old = g.replace(Link {
+            session: session.clone(),
+            info: info.clone(),
+        });
+        if let Some(old) = old {
+            let same = (old.info.pid, old.info.started_at) == (info.pid, info.started_at);
+            if !same && info.after_crash {
+                *self.notice.lock().await = Some(
+                    "the MeshForge daemon stopped unexpectedly and was restarted from the saved scene: \
+edits of the last few seconds may be lost, and undo history is gone. Call describe on your objects and compare \
+versions and face counts before continuing."
+                        .into(),
+                );
+            }
+            if let Ok(s) = Arc::try_unwrap(old.session) {
+                let _ = s.cancel().await;
+            }
+        }
+        Ok(session)
     }
 
     /// Run `f` on the session; on failure reconnect once (restarting the daemon if it
-    /// died) and retry.
+    /// died) and retry. Only for requests that change nothing.
     async fn with_retry<T, F, Fut>(&self, f: F) -> Result<T, String>
     where
         F: Fn(Arc<Session>) -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
-        let s = self.session(false).await?;
-        match f(s).await {
+        let s = self.session(None).await?;
+        match f(s.clone()).await {
             Ok(v) => Ok(v),
             Err(_) => {
-                let s = self.session(true).await?;
+                let s = self.session(Some(&s)).await?;
                 f(s).await.map_err(|e| {
                     format!(
                         "lost the connection to the MeshForge daemon and could not restore it: {e}"
                     )
                 })
+            }
+        }
+    }
+
+    /// Call a tool that changes the scene. When the answer is lost nobody knows whether the
+    /// edit was applied, so it is never sent twice; the session is checked first instead, so
+    /// that a daemon that stopped since the last call is replaced without the agent noticing.
+    async fn call_once(&self, req: CallToolRequestParams) -> CallToolResult {
+        let checked = async {
+            let s = self.session(None).await?;
+            let ping = s.send_request(ClientRequest::PingRequest(PingRequest::default()));
+            match tokio::time::timeout(PING_TIMEOUT, ping).await {
+                Ok(Ok(_)) => Ok(s),
+                _ => self.session(Some(&s)).await,
+            }
+        };
+        let s = match checked.await {
+            Ok(s) => s,
+            Err(e) => return relay_error(e),
+        };
+        let name = req.name.clone();
+        match s.call_tool(req).await {
+            Ok(r) => r,
+            Err(e) => {
+                let e = mf_tools::ToolError::internal(format!(
+                    "lost the connection to the MeshForge daemon during {name}: {e}. The edit may or may not have been applied"
+                ))
+                .hint("call describe and check the version and face counts before trying again");
+                CallToolResult::error(vec![ContentBlock::text(e.to_json().to_string())])
             }
         }
     }
@@ -97,16 +165,21 @@ impl ServerHandler for Relay {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let res = self
-            .with_retry(|s| {
+        let mut res = if self.read_only.contains(request.name.as_ref()) {
+            self.with_retry(|s| {
                 let req = request.clone();
                 async move { s.call_tool(req).await.map_err(|e| e.to_string()) }
             })
-            .await;
-        Ok(match res {
-            Ok(r) => r.into(),
-            Err(e) => relay_error(e).into(),
-        })
+            .await
+            .unwrap_or_else(relay_error)
+        } else {
+            self.call_once(request).await
+        };
+        if let Some(n) = self.notice.lock().await.take() {
+            let n = serde_json::json!({ "notice": n }).to_string();
+            res.content.push(ContentBlock::text(n));
+        }
+        Ok(res.into())
     }
 }
 
@@ -115,11 +188,11 @@ pub async fn serve_stdio(paths: Paths) -> Result<(), Box<dyn std::error::Error +
     use rmcp::ServiceExt;
     let relay = Relay::new(paths);
     // Connect eagerly so the daemon is warm by the first call; errors surface per call.
-    let _ = relay.session(false).await;
+    let _ = relay.session(None).await;
     let service = relay.clone().serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
-    if let Some(s) = relay.session.lock().await.take()
-        && let Ok(s) = Arc::try_unwrap(s)
+    if let Some(l) = relay.link.lock().await.take()
+        && let Ok(s) = Arc::try_unwrap(l.session)
     {
         let _ = s.cancel().await;
     }

@@ -58,6 +58,9 @@ pub struct DaemonInfo {
     pub version: String,
     /// Unix time in seconds.
     pub started_at: u64,
+    /// The previous daemon did not stop cleanly: its last few seconds of edits may be lost.
+    #[serde(default)]
+    pub after_crash: bool,
 }
 
 impl DaemonInfo {
@@ -294,13 +297,12 @@ impl std::fmt::Display for DaemonError {
     }
 }
 
-/// Run the daemon in the foreground until shutdown (idle timeout, `/shutdown`, or a
-/// termination signal). Must be called from a multi-threaded tokio runtime.
-pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
-    let paths = Paths::new(&opts.project);
+/// Take the project's exclusive lock, held until the file is dropped: only one process
+/// (a daemon or `mcp --standalone`) may own a project's scene, or they would overwrite
+/// each other's files.
+pub fn lock_project(paths: &Paths) -> Result<std::fs::File, DaemonError> {
     std::fs::create_dir_all(&paths.dir)
         .map_err(|e| DaemonError::Io(format!("cannot create {}: {e}", paths.dir.display())))?;
-    // Single instance per project: an exclusive lock held for the process lifetime.
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -308,20 +310,41 @@ pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
         .open(paths.lock())
         .map_err(|e| DaemonError::Io(format!("cannot open {}: {e}", paths.lock().display())))?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(DaemonError::AlreadyRunning),
-        Err(std::fs::TryLockError::Error(e)) => {
-            return Err(DaemonError::Io(format!(
-                "cannot lock {}: {e}",
-                paths.lock().display()
-            )));
-        }
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(DaemonError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(e)) => Err(DaemonError::Io(format!(
+            "cannot lock {}: {e}",
+            paths.lock().display()
+        ))),
     }
+}
+
+/// Run the daemon in the foreground until shutdown (idle timeout, `/shutdown`, or a
+/// termination signal). Must be called from a multi-threaded tokio runtime.
+pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
+    let paths = Paths::new(&opts.project);
+    // Single instance per project, for the process lifetime.
+    let lock = lock_project(&paths)?;
+    // A daemon removes its daemon.json when it stops; one left behind (we hold the lock, so
+    // its owner is gone) means a crash, a kill or a power cut.
+    let after_crash = paths.info().exists();
     let log = Log::open(&paths.log());
+    {
+        // stderr goes nowhere in the background: keep panics in the log.
+        let lg = log.clone();
+        std::panic::set_hook(Box::new(move |p| {
+            lg.line(format!("panic: {p}"));
+            eprintln!("{p}");
+        }));
+    }
+    if after_crash {
+        log.line("the previous daemon did not stop cleanly; its last edits may be lost");
+    }
     let engine = Arc::new(mf_tools::Engine::new(mf_tools::EngineConfig::new(
         &opts.project,
     )));
-    let (store, errors) = mf_tools::Store::attach(&engine);
+    let lg = log.clone();
+    let (store, errors) = mf_tools::Store::attach_with_log(&engine, move |m| lg.line(m));
     for e in errors {
         log.line(format!("skipped a scene file: {}", e.message));
     }
@@ -343,6 +366,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
         token: token.clone(),
         version: VERSION.to_string(),
         started_at,
+        after_crash,
     };
     write_private(
         &paths.info(),

@@ -4,6 +4,7 @@ use crate::context::ToolContext;
 use mf_core::{ErrorCode, ToolError, ToolResult};
 use mf_scene::Object;
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -35,6 +36,22 @@ pub type ObjectRef = Arc<RwLock<Object>>;
 pub trait ChangeListener: Send + Sync {
     fn object_changed(&self, _name: &str) {}
     fn object_removed(&self, _name: &str) {}
+    fn object_renamed(&self, old: &str, new: &str) {
+        self.object_removed(old);
+        self.object_changed(new);
+    }
+    /// A problem that keeps changes from being saved, to show to agents.
+    fn warning(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A scene file that could not be loaded. Its name stays reserved while the file exists,
+/// so that saving another object never overwrites it.
+#[derive(Debug, Clone)]
+pub struct UnreadableFile {
+    pub path: PathBuf,
+    pub error: String,
 }
 
 /// A web preview server provided by the process hosting the engine (the daemon, or
@@ -50,6 +67,8 @@ pub struct Engine {
     objects: RwLock<BTreeMap<String, ObjectRef>>,
     listener: RwLock<Option<Arc<dyn ChangeListener>>>,
     preview: RwLock<Option<Arc<dyn PreviewHost>>>,
+    /// By object name (file stem).
+    unreadable: RwLock<BTreeMap<String, UnreadableFile>>,
     counter: AtomicU64,
 }
 
@@ -76,6 +95,7 @@ impl Engine {
             objects: RwLock::new(BTreeMap::new()),
             listener: RwLock::new(None),
             preview: RwLock::new(None),
+            unreadable: RwLock::new(BTreeMap::new()),
             counter: AtomicU64::new(0),
         }
     }
@@ -112,6 +132,74 @@ impl Engine {
         }
     }
 
+    fn notify_renamed(&self, old: &str, new: &str) {
+        if let Some(l) = read(&self.listener).as_ref() {
+            l.object_renamed(old, new);
+        }
+    }
+
+    /// Why recent changes are not saved yet, if saving fails.
+    pub fn storage_warning(&self) -> Option<String> {
+        read(&self.listener).as_ref().and_then(|l| l.warning())
+    }
+
+    /// Reserve the name of a scene file that could not be loaded.
+    pub fn add_unreadable(&self, name: &str, file: UnreadableFile) {
+        write(&self.unreadable).insert(name.to_string(), file);
+    }
+
+    /// Scene files that could not be loaded and are still there.
+    pub fn unreadable_files(&self) -> Vec<(String, UnreadableFile)> {
+        read(&self.unreadable)
+            .iter()
+            .filter(|(_, f)| f.path.exists())
+            .map(|(n, f)| (n.clone(), f.clone()))
+            .collect()
+    }
+
+    /// Check that a new object can take `name`. Names must differ by more than their case:
+    /// they are file names, and macOS and Windows would give both objects the same file.
+    /// `renaming` is the object's current name when it is being renamed.
+    fn check_name_free(
+        &self,
+        map: &BTreeMap<String, ObjectRef>,
+        name: &str,
+        renaming: Option<&str>,
+    ) -> ToolResult<()> {
+        if let Some(other) = map
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name) && (*k == name || Some(k.as_str()) != renaming))
+        {
+            let msg = if other == name {
+                format!("object '{name}' already exists")
+            } else {
+                format!(
+                    "object '{other}' already exists; names must differ by more than their case"
+                )
+            };
+            return Err(ToolError::new(ErrorCode::AlreadyExists, msg)
+                .hint("pick another name, or call delete_object first"));
+        }
+        if let Some((n, f)) = self
+            .unreadable_files()
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            return Err(ToolError::new(
+                ErrorCode::AlreadyExists,
+                format!(
+                    "a saved object '{n}' exists but could not be loaded, and would be overwritten: {}",
+                    f.error
+                ),
+            )
+            .hint(format!(
+                "pick another name, or ask the user before moving {} away",
+                f.path.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// A process-wide increasing counter (render file names, etc.).
     pub fn next_counter(&self) -> u64 {
         self.counter.fetch_add(1, Ordering::Relaxed) + 1
@@ -123,8 +211,18 @@ impl Engine {
         read(&self.objects).keys().cloned().collect()
     }
 
+    pub fn has_object(&self, name: &str) -> bool {
+        read(&self.objects).contains_key(name)
+    }
+
     pub fn object(&self, name: &str) -> ToolResult<ObjectRef> {
         read(&self.objects).get(name).cloned().ok_or_else(|| {
+            if let Some((_, f)) = self.unreadable_files().into_iter().find(|(n, _)| n == name) {
+                return ToolError::not_found(format!(
+                    "object '{name}' is saved but could not be loaded: {}",
+                    f.error
+                ));
+            }
             ToolError::not_found(format!("object '{name}' does not exist"))
                 .hint("call list_objects to see existing objects, or create_object to make one")
         })
@@ -133,13 +231,7 @@ impl Engine {
     /// Insert a loaded or new object.
     pub fn insert_object(&self, obj: Object) -> ToolResult<()> {
         let mut map = write(&self.objects);
-        if map.contains_key(&obj.name) {
-            return Err(ToolError::new(
-                ErrorCode::AlreadyExists,
-                format!("object '{}' already exists", obj.name),
-            )
-            .hint("pick another name, or call delete_object first"));
-        }
+        self.check_name_free(&map, &obj.name, None)?;
         let name = obj.name.clone();
         map.insert(name.clone(), Arc::new(RwLock::new(obj)));
         drop(map);
@@ -167,12 +259,7 @@ impl Engine {
     pub fn rename_object(&self, ctx: &ToolContext, name: &str, new_name: &str) -> ToolResult<u64> {
         mf_scene::validate_name("object", new_name)?;
         let mut map = write(&self.objects);
-        if map.contains_key(new_name) {
-            return Err(ToolError::new(
-                ErrorCode::AlreadyExists,
-                format!("object '{new_name}' already exists"),
-            ));
-        }
+        self.check_name_free(&map, new_name, Some(name))?;
         let arc = map
             .get(name)
             .cloned()
@@ -192,8 +279,7 @@ impl Engine {
         map.remove(name);
         map.insert(new_name.to_string(), arc);
         drop(map);
-        self.notify_removed(name);
-        self.notify_changed(new_name);
+        self.notify_renamed(name, new_name);
         Ok(version)
     }
 
@@ -251,7 +337,14 @@ impl Engine {
         self.check_owner(ctx, &mut obj)?;
         check_version(ctx, &obj)?;
         let before = obj.state.clone();
-        match f(&mut obj) {
+        // A panic must not leave a half-edited object behind (it would be saved).
+        let res = catch_unwind(AssertUnwindSafe(|| f(&mut obj))).unwrap_or_else(|p| {
+            Err(ToolError::internal(format!(
+                "the operation panicked: {}; the object is unchanged",
+                panic_message(p.as_ref())
+            )))
+        });
+        match res {
             Ok(r) => {
                 #[cfg(debug_assertions)]
                 for (id, m) in &obj.state.meshes {
@@ -323,6 +416,14 @@ impl Engine {
     pub fn owner_timeout(&self) -> Duration {
         self.config.owner_timeout
     }
+}
+
+/// The text of a caught panic.
+pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
 }
 
 fn check_version(ctx: &ToolContext, obj: &Object) -> ToolResult<()> {

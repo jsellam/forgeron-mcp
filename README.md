@@ -71,7 +71,7 @@ VS Code (`.vscode/mcp.json`):
 { "servers": { "meshforge": { "type": "stdio", "command": "meshforge", "args": ["mcp", "--project", "${workspaceFolder}"] } } }
 ```
 
-`meshforge mcp --standalone` runs the engine inside the MCP process instead, with no daemon. Use it for sandboxes and tests where only one client works on the project.
+`meshforge mcp --standalone` runs the engine inside the MCP process instead, with no daemon. Use it for sandboxes and tests where only one client works on the project: it refuses to start on a project that a daemon or another standalone server has open.
 
 Relative export paths are resolved against the project directory. The scene is saved automatically to `<project>/.meshforge/scene/` (one file per object) and reloaded at the next start. Checkpoints are kept; the undo stack is not.
 

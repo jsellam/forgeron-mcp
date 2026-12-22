@@ -364,3 +364,117 @@ extrude crate --faces 99 --distance 1\ncreate_box crate --node lid --parent crat
     // (create_object fails the second time: the object exists)
     assert_eq!(p.json(&["describe", "crate"])["faces"], 18);
 }
+
+#[test]
+#[cfg(unix)]
+fn a_killed_daemon_is_replaced_and_the_agent_is_told() {
+    let p = Project::new("killed");
+    let mut r = Relay::start(&p.0);
+    r.ok("create_object", json!({"object": "o"}));
+    r.ok("create_box", json!({"object": "o"}));
+    let t = Instant::now();
+    while !p.0.join(".meshforge/scene/o.mfo").exists() {
+        assert!(t.elapsed() < Duration::from_secs(10), "never saved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pid = p.info().unwrap()["pid"].to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // the next edit reaches a new daemon, is applied, and carries the notice
+    let args = json!({"object": "o", "selector": {"faces": "0"}, "distance": 0.5});
+    let res = r.request("tools/call", json!({"name": "extrude", "arguments": args}));
+    let content = res["result"]["content"].as_array().unwrap();
+    assert!(res["result"]["isError"] != true, "{res}");
+    let last = content.last().unwrap()["text"].as_str().unwrap();
+    assert!(last.contains("stopped unexpectedly"), "{res}");
+    assert_eq!(r.ok("describe", json!({"object": "o"}))["faces"], 10);
+    assert!(p.ok(&["daemon", "logs"]).contains("did not stop cleanly"));
+    // a clean stop is not a crash
+    p.ok(&["daemon", "stop"]);
+    let res = r.request("tools/call", json!({"name": "extrude", "arguments": args}));
+    assert_eq!(
+        res["result"]["content"].as_array().unwrap().len(),
+        1,
+        "{res}"
+    );
+    assert_eq!(r.ok("describe", json!({"object": "o"}))["faces"], 14);
+}
+
+/// Forward connections to `port`, cutting them right after the daemon has received a
+/// request containing `cut` (before its answer comes back).
+fn lossy_proxy(port: u16, cut: &'static str) -> u16 {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let proxy = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in l.incoming() {
+            let mut client = client.unwrap();
+            let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+                continue; // the daemon stopped
+            };
+            let (mut c2, mut s2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut s2, &mut c2);
+                let _ = c2.shutdown(std::net::Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65536];
+                while let Ok(n) = client.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if String::from_utf8_lossy(&buf[..n]).contains(cut) {
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        let _ = server.write_all(&buf[..n]);
+                        std::thread::sleep(Duration::from_millis(500));
+                        break;
+                    }
+                    if server.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    proxy
+}
+
+#[test]
+fn an_edit_whose_answer_is_lost_is_not_applied_twice() {
+    let p = Project::new("lossy");
+    p.ok(&["create_object", "o"]);
+    p.ok(&["create_box", "o"]);
+    let file = p.0.join(".meshforge/daemon.json");
+    let original = std::fs::read(&file).unwrap();
+    let mut info = p.info().unwrap();
+    let port = info["port"].as_u64().unwrap() as u16;
+    info["port"] = json!(lossy_proxy(port, "\"extrude\""));
+    std::fs::write(&file, info.to_string()).unwrap();
+    let mut r = Relay::start(&p.0);
+    let (err, e) = r.call(
+        "extrude",
+        json!({"object": "o", "selector": {"faces": "0"}, "distance": 0.5}),
+    );
+    // the relay recovers; the edit was applied once, not twice (14 faces)
+    let faces = r.ok("describe", json!({"object": "o"}))["faces"].clone();
+    std::fs::write(&file, original).unwrap();
+    assert_eq!(faces, 10);
+    assert!(err, "{e}");
+    let msg = e["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("may or may not"), "{e}");
+}
+
+#[test]
+fn standalone_refuses_a_project_already_in_use() {
+    let p = Project::new("lock");
+    p.ok(&["daemon", "start"]);
+    let o = p.cli(&["mcp", "--standalone"]);
+    assert_eq!(o.status.code(), Some(1));
+    let e = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(e.contains("without --standalone"), "{e}");
+}

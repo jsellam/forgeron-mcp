@@ -1,6 +1,6 @@
 //! Talking to a project's daemon: discovery, auto-start, MCP client sessions, stop.
 
-use crate::daemon::{DaemonInfo, Paths, VERSION};
+use crate::daemon::{DaemonError, DaemonInfo, Paths, VERSION, lock_project};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -103,6 +103,13 @@ run `meshforge daemon stop --project {}` to restart it with this version",
         if let Some((info, _)) = find_running(paths).await {
             return Ok(info);
         }
+    }
+    if let Err(DaemonError::AlreadyRunning) = lock_project(paths) {
+        return Err(format!(
+            "another MeshForge process that does not answer owns {} (probably `meshforge mcp --standalone`); \
+stop it, or run it without --standalone to share the project",
+            paths.project.display()
+        ));
     }
     Err(format!(
         "the daemon did not start within 10 s; see {}",
