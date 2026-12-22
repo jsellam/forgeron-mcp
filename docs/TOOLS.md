@@ -19,7 +19,7 @@ Every tool takes a JSON object. Object-scoped tools also accept `agent_id` (owne
 - **history**: [`checkpoint`](#checkpoint), [`rollback`](#rollback), [`undo`](#undo), [`redo`](#redo), [`list_checkpoints`](#list_checkpoints), [`delete_checkpoint`](#delete_checkpoint)
 - **pivots**: [`set_pivot`](#set_pivot), [`preview_pose`](#preview_pose)
 - **uv**: [`mark_seams`](#mark_seams), [`clear_seams`](#clear_seams), [`auto_seams`](#auto_seams), [`unwrap`](#unwrap), [`pack_uvs`](#pack_uvs), [`uv_stats`](#uv_stats), [`render_uvs`](#render_uvs)
-- **paint**: [`set_paint_mode`](#set_paint_mode), [`get_palette`](#get_palette), [`set_palette_color`](#set_palette_color), [`paint_faces`](#paint_faces), [`paint_group`](#paint_group), [`paint_gradient`](#paint_gradient), [`paint_noise`](#paint_noise), [`paint_ramp`](#paint_ramp), [`paint_pattern`](#paint_pattern), [`paint_material`](#paint_material), [`set_finish`](#set_finish), [`clear_paint`](#clear_paint), [`bake_texture`](#bake_texture), [`render_texture`](#render_texture)
+- **paint**: [`set_paint_mode`](#set_paint_mode), [`get_palette`](#get_palette), [`set_palette_color`](#set_palette_color), [`paint_faces`](#paint_faces), [`paint_group`](#paint_group), [`paint_gradient`](#paint_gradient), [`paint_noise`](#paint_noise), [`paint_ramp`](#paint_ramp), [`paint_pattern`](#paint_pattern), [`paint_material`](#paint_material), [`set_finish`](#set_finish), [`clear_paint`](#clear_paint), [`bake_texture`](#bake_texture), [`render_texture`](#render_texture), [`paint_decal`](#paint_decal), [`list_decals`](#list_decals), [`remove_decal`](#remove_decal)
 - **render**: [`render`](#render), [`compare_reference`](#compare_reference), [`preview`](#preview), [`render_ids`](#render_ids), [`pick_faces`](#pick_faces)
 - **export**: [`export_glb`](#export_glb), [`export_scene_glb`](#export_scene_glb)
 
@@ -886,7 +886,7 @@ No parameters.
 
 ### pack_uvs
 
-*mutates*. Pack the UV islands of all nodes into [0,1] without overlaps, with one texel density for the whole object (instances share their mesh's islands). margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint gives the largest that does). Example: pack_uvs {"object":"car","margin_px":8,"resolution":1024}
+*mutates*. Pack the UV islands of all nodes into [0,1] without overlaps, with one texel density for the whole object, or more on the nodes given in `weights` (instances share their mesh's islands). margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint gives the largest that does). Example: pack_uvs {"object":"car","margin_px":8,"resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -896,6 +896,7 @@ No parameters.
 | `resolution` | integer |  | `512` | Texture resolution the margin and density refer to (default 512). |
 | `texel_density` | number |  |  | Fixed texel density in pixels per meter; default: the largest that fits. |
 | `allow_rotation` | boolean |  | `true` | Rotate islands for a tighter fit (default true). |
+| `weights` | object |  | `{}` | Texel density per node relative to the others (default 1), e.g. {"dial": 3}: three times more pixels per meter where drawings need them. Applies to this packing only: unwrap packs evenly again. |
 
 ### uv_stats
 
@@ -921,7 +922,7 @@ No parameters.
 
 ### set_paint_mode
 
-*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024}
+*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1067,7 +1068,7 @@ No parameters.
 
 ### clear_paint
 
-*mutates*. Remove paint from faces (default: all faces of the node). Example: clear_paint {"object":"house","selector":{"group":"roof"}}
+*mutates*. Remove paint from faces (default: all faces of the node, with its decals). Example: clear_paint {"object":"house","selector":{"group":"roof"}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1094,6 +1095,40 @@ No parameters.
 | `object` | string | yes |  |  |
 | `channel` | "color" \| "edges" \| "ao" |  | `"color"` | "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode). |
 | `show_islands` | boolean |  | `true` | Outline UV islands (texture mode, default true). |
+
+### paint_decal
+
+*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | Node to draw on (default: root). Other nodes are not touched. |
+| `name` | string | yes |  | Name of the drawing; an existing one on this node is replaced in place. |
+| `at` | object | yes |  |  |
+| `shapes` | [object] | yes |  | Shapes painted in order (1-64), later ones on top. |
+| `mirror` | "x" \| "y" \| "z" \| null |  |  | Also draw the mirror image across the node's local plane x, y or z = 0. |
+| `depth` | number |  |  | How far the projection reaches in front of and behind the anchor (default: the drawing's larger side). Raise it on strongly curved surfaces, lower it when the drawing also shows on another layer. |
+| `max_angle_deg` | number |  |  | Skip faces turned further than this from the drawing's direction, in degrees (default 80). |
+
+### list_decals
+
+*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes. Example: list_decals {"object":"clock"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | Only this node (default: every node). |
+
+### remove_decal
+
+*mutates*. Remove a drawing made with paint_decal; the paint under it shows again. Example: remove_decal {"object":"clock","node":"dial","name":"face"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | Node the drawing is on (default: root). |
+| `name` | string | yes |  |  |
 
 ## Render
 

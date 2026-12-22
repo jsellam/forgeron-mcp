@@ -1,0 +1,226 @@
+//! Evaluation of decals: signed distances of their shapes, antialiased over the paint.
+
+use crate::color;
+use glam::{Mat4, Vec2, Vec3};
+use mf_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
+use mf_scene::paint::Rgba;
+use mf_scene::{MeshId, Object};
+
+/// Distance from `p` to the segment `a`-`b`, and where along it (0-1).
+fn segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-18)).clamp(0.0, 1.0);
+    (p.distance(a + ab * t), t)
+}
+
+/// Signed distance from `p` to the outline of `g`: negative inside. Exact for polygons,
+/// first order (exact on the outline) for ellipses and tapered strokes.
+pub fn distance(g: &DecalGeom, p: Vec2) -> f32 {
+    match g {
+        DecalGeom::Ellipse {
+            center,
+            radii,
+            rotation,
+        } => {
+            let q = Vec2::from_angle(-rotation).rotate(p - *center);
+            let k = (q / *radii).length();
+            let grad = (q / (*radii * *radii)).length();
+            if grad < 1e-9 {
+                return -radii.min_element();
+            }
+            k * (k - 1.0) / grad
+        }
+        DecalGeom::Polygon { points } => {
+            let mut d = f32::INFINITY;
+            let mut inside = false;
+            for i in 0..points.len() {
+                let (a, b) = (points[i], points[(i + 1) % points.len()]);
+                d = d.min(segment(p, a, b).0);
+                if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+                {
+                    inside = !inside;
+                }
+            }
+            if inside { -d } else { d }
+        }
+        DecalGeom::Stroke { points } => points
+            .windows(2)
+            .map(|w| {
+                let (d, t) = segment(p, w[0].truncate(), w[1].truncate());
+                d - (w[0].z + (w[1].z - w[0].z) * t)
+            })
+            .fold(f32::INFINITY, f32::min),
+    }
+}
+
+fn fill(f: &DecalFill, p: Vec2) -> Rgba {
+    match f {
+        DecalFill::Flat(c) => *c,
+        DecalFill::Linear { colors, from, to } => {
+            let d = *to - *from;
+            color::ramp(colors, (p - *from).dot(d) / d.length_squared().max(1e-18))
+        }
+        DecalFill::Radial {
+            colors,
+            center,
+            radii,
+        } => color::ramp(colors, ((p - *center) / *radii).length()),
+    }
+}
+
+/// `src` over `dst` with coverage `a`.
+fn over(dst: Rgba, src: Rgba, a: f32) -> Rgba {
+    let a = a * src.0[3] as f32 / 255.0;
+    let mut out = color::mix(dst, src, a);
+    let da = dst.0[3] as f32 / 255.0;
+    out.0[3] = ((da + (1.0 - da) * a) * 255.0).round() as u8;
+    out
+}
+
+/// One placement of a decal (the drawing or its mirrored copy).
+struct Placed<'a> {
+    decal: &'a Decal,
+    to_decal: Mat4,
+    /// Normals: local → drawing space.
+    normal: Mat4,
+    lo: Vec2,
+    hi: Vec2,
+    min_facing: f32,
+    mirrored: bool,
+}
+
+impl Placed<'_> {
+    /// Coverage (0-1) of shape `i` at `p`, its clip shapes included.
+    fn coverage(&self, i: usize, p: Vec2, texel: f32) -> f32 {
+        let s: &DecalShape = &self.decal.shapes[i];
+        let w = s.softness.max(texel).max(1e-7);
+        let t = (0.5 - distance(&s.geom, self.at(s, p)) / w).clamp(0.0, 1.0);
+        let c = if s.softness > texel {
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            t
+        };
+        match s.clip {
+            // Clip shapes come first, so this ends.
+            Some(k) if c > 0.0 && (k as usize) < i => c * self.coverage(k as usize, p, texel),
+            _ => c,
+        }
+    }
+
+    /// `p` as seen by a shape: shapes that do not flip are undone in the mirrored copy.
+    /// Their place is mirrored, not their drawing, so they turn around the clip shape's
+    /// center (or the drawing's origin).
+    fn at(&self, s: &DecalShape, p: Vec2) -> Vec2 {
+        if self.mirrored && !s.flip {
+            let c = s.clip.map_or(0.0, |k| {
+                let (lo, hi) = self.decal.shapes[k as usize].geom.bounds();
+                (lo.x + hi.x) * 0.5
+            });
+            Vec2::new(2.0 * c - p.x, p.y)
+        } else {
+            p
+        }
+    }
+}
+
+/// The decals of one mesh, ready to evaluate.
+pub struct Decals<'a>(Vec<Placed<'a>>);
+
+impl<'a> Decals<'a> {
+    pub fn new(o: &'a Object, mesh: MeshId) -> Decals<'a> {
+        let decals = o.state.paint.decals.iter().filter(|d| d.mesh == mesh);
+        Decals(
+            decals
+                .flat_map(|d| {
+                    let (mut lo, mut hi) = d.bounds();
+                    if d.shapes.iter().any(|s| !s.flip) {
+                        // Shapes that keep their side may leave the bounds of the copy.
+                        let m = Vec2::new(hi.x - lo.x, 0.0);
+                        (lo, hi) = (lo - m, hi + m);
+                    }
+                    let place = move |to_decal: Mat4, mirrored| Placed {
+                        decal: d,
+                        to_decal,
+                        normal: to_decal.inverse().transpose(),
+                        lo,
+                        hi,
+                        min_facing: d.max_angle.to_radians().cos(),
+                        mirrored,
+                    };
+                    std::iter::once(place(d.to_decal, false))
+                        .chain(d.mirrored.map(|m| place(m, true)))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `base` with the drawings over it, at local point `p` of a face of local normal `n`.
+    /// `texel` is the size of a texel in meters.
+    pub fn apply(&self, base: Rgba, p: Vec3, n: Vec3, texel: f32) -> Rgba {
+        let mut c = base;
+        for d in &self.0 {
+            let q = d.to_decal.transform_point3(p);
+            let xy = q.truncate();
+            let margin = Vec2::splat(texel);
+            if q.z.abs() > d.decal.depth
+                || xy.cmplt(d.lo - margin).any()
+                || xy.cmpgt(d.hi + margin).any()
+                || d.normal.transform_vector3(n).normalize_or_zero().z < d.min_facing
+            {
+                continue;
+            }
+            for (i, s) in d.decal.shapes.iter().enumerate() {
+                let a = d.coverage(i, xy, texel) * s.opacity;
+                if a > 0.0 {
+                    c = over(c, fill(&s.fill, d.at(s, xy)), a);
+                }
+            }
+        }
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distances_are_signed_and_exact_on_axes() {
+        let e = DecalGeom::Ellipse {
+            center: Vec2::new(1.0, 0.0),
+            radii: Vec2::new(0.2, 0.1),
+            rotation: std::f32::consts::FRAC_PI_2,
+        };
+        // Turned by 90 degrees: 0.2 tall, 0.1 wide.
+        assert!(distance(&e, Vec2::new(1.0, 0.2)).abs() < 1e-6);
+        assert!(distance(&e, Vec2::new(1.1, 0.0)).abs() < 1e-6);
+        assert!(distance(&e, Vec2::new(1.0, 0.0)) < 0.0);
+        assert!(distance(&e, Vec2::new(1.3, 0.0)) > 0.0);
+
+        // Concave: the notch is outside.
+        let l = DecalGeom::Polygon {
+            points: [[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]]
+                .map(Vec2::from)
+                .to_vec(),
+        };
+        assert!((distance(&l, Vec2::new(0.5, 0.5)) + 0.5).abs() < 1e-6);
+        assert!((distance(&l, Vec2::new(1.5, 1.5)) - 0.5).abs() < 1e-6);
+
+        let s = DecalGeom::Stroke {
+            points: vec![Vec3::new(0.0, 0.0, 0.1), Vec3::new(1.0, 0.0, 0.3)],
+        };
+        assert!((distance(&s, Vec2::new(0.5, 0.2))).abs() < 1e-6);
+        assert!((distance(&s, Vec2::new(1.4, 0.0)) - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn over_blends_and_keeps_opaque() {
+        let (k, w) = (Rgba([0, 0, 0, 255]), Rgba([255, 255, 255, 128]));
+        assert_eq!(over(k, w, 1.0), Rgba([128, 128, 128, 255]));
+        assert_eq!(over(k, w, 0.0), k);
+    }
+}

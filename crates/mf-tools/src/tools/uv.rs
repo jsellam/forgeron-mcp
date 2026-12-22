@@ -118,6 +118,9 @@ pub struct PackParams {
     /// Rotate islands for a tighter fit (default true).
     #[serde(default = "yes")]
     pub allow_rotation: bool,
+    /// Texel density per node relative to the others (default 1), e.g. {"dial": 3}: three times more pixels per meter where drawings need them. Applies to this packing only: unwrap packs evenly again.
+    #[serde(default)]
+    pub weights: BTreeMap<String, f32>,
 }
 
 fn four() -> u32 {
@@ -202,7 +205,7 @@ Example: unwrap {\"object\":\"house\",\"method\":\"box\"}",
             "uv",
             Mutate,
             Object,
-            "Pack the UV islands of all nodes into [0,1] without overlaps, with one texel density for the whole object (instances \
+            "Pack the UV islands of all nodes into [0,1] without overlaps, with one texel density for the whole object, or more on the nodes given in `weights` (instances \
 share their mesh's islands). margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint \
 gives the largest that does). Example: pack_uvs {\"object\":\"car\",\"margin_px\":8,\"resolution\":1024}",
             pack_uvs,
@@ -283,6 +286,7 @@ fn pack_object(
     o: &mut Object,
     only: Option<&BTreeSet<MeshId>>,
     opts: &PackOptions,
+    weights: &BTreeMap<MeshId, f32>,
 ) -> ToolResult<mf_uv::PackResult> {
     let scales: BTreeMap<MeshId, f32> = o
         .state
@@ -298,6 +302,7 @@ fn pack_object(
         inputs.push(PackInput {
             mesh: Arc::make_mut(arc),
             scale: scales[mid],
+            weight: weights.get(mid).copied().unwrap_or(1.0),
         });
     }
     mf_uv::pack(&mut inputs, opts)
@@ -442,7 +447,7 @@ fn unwrap(ctx: &ToolContext, p: UnwrapParams) -> ToolResult<ToolOutput> {
             );
         }
         let packed = if opts.pack.unwrap_or(true) {
-            Some(pack_object(o, None, &pack_opts)?)
+            Some(pack_object(o, None, &pack_opts, &BTreeMap::new())?)
         } else {
             None
         };
@@ -483,7 +488,18 @@ fn pack_uvs(ctx: &ToolContext, p: PackParams) -> ToolResult<ToolOutput> {
             }
             None => None,
         };
-        let pr = pack_object(o, only.as_ref(), &opts)?;
+        let mut weights = BTreeMap::new();
+        for (n, &w) in &p.weights {
+            if !(0.05..=20.0).contains(&w) {
+                return Err(ToolError::invalid(format!(
+                    "the weight of '{n}' must be between 0.05 and 20"
+                )));
+            }
+            let id = o.resolve_node(Some(n))?;
+            o.require_mesh(id)?;
+            weights.insert(o.node(id).mesh.unwrap(), w);
+        }
+        let pr = pack_object(o, only.as_ref(), &opts, &weights)?;
         let all = meshes_of(o, o.root(), false);
         Ok((pr, object_stats(o, &all)))
     })?;
@@ -493,6 +509,14 @@ fn pack_uvs(ctx: &ToolContext, p: PackParams) -> ToolResult<ToolOutput> {
         "px_per_m".into(),
         json!((pr.px_per_m * 10.0).round() / 10.0),
     );
+    if !p.weights.is_empty() {
+        let per: Map<String, Value> = p
+            .weights
+            .iter()
+            .map(|(n, w)| (n.clone(), json!((pr.px_per_m * w * 10.0).round() / 10.0)))
+            .collect();
+        m.insert("weighted_px_per_m".into(), Value::Object(per));
+    }
     m.insert("resolution".into(), json!(p.resolution));
     m.insert("stats".into(), stats_json(&stats));
     Ok(ToolOutput::json(Value::Object(m)))

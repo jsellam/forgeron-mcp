@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub mod ao;
 pub mod color;
+pub mod decal;
 pub mod edges;
 pub mod finish;
 pub mod generators;
@@ -235,11 +236,14 @@ struct FaceCtx {
     /// Resolved finish, when the face is painted and a finish is active.
     finish: Option<Finish>,
     world: Mat4,
+    /// Size of a texel in meters (0 when the mesh has no decals).
+    texel: f32,
 }
 
 /// Per-mesh data the color pass needs.
 struct MeshCtx<'a> {
     ev: Evaluator<'a>,
+    decals: decal::Decals<'a>,
     edges: Option<FaceEdges>,
     faces: BTreeMap<FaceId, FaceCtx>,
 }
@@ -251,8 +255,21 @@ fn face_finish(o: &Object, slot: Option<u16>) -> Option<Finish> {
     finish::active(&f).then_some(f)
 }
 
-fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh) -> MeshCtx<'a> {
+/// Size in meters of a texel of a face, at its local → world transform `w`.
+pub fn texel_size(mesh: &Mesh, face: &mf_core::Face, w: Mat4, res: u32) -> Option<f32> {
+    let uv = uv_area(face.uvs.as_ref()?);
+    let pts: Vec<Vec3> = mesh
+        .face_points(face)
+        .iter()
+        .map(|p| w.transform_point3(*p))
+        .collect();
+    let area = mf_core::mesh::newell(&pts).length() * 0.5;
+    (area > 1e-12 && uv > 1e-12).then(|| (area / uv).sqrt() / res as f32)
+}
+
+fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a> {
     let ev = Evaluator::new(o, mid);
+    let decals = decal::Decals::new(o, mid);
     let mut need_edges = false;
     let faces = mesh
         .faces()
@@ -264,12 +281,18 @@ fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh) -> MeshCtx<'a> {
                 normal: mesh.face_normal(face),
                 finish,
                 world: ev.world(face.paint),
+                texel: if decals.is_empty() {
+                    0.0
+                } else {
+                    texel_size(mesh, face, ev.world(None), res).unwrap_or(0.0)
+                },
             };
             (fid, ctx)
         })
         .collect();
     MeshCtx {
         ev,
+        decals,
         edges: need_edges.then(|| FaceEdges::new(mesh)),
         faces,
     }
@@ -328,7 +351,7 @@ pub fn bake_channel(o: &Object, res: u32, padding: u32, channel: Channel) -> (Te
         .state
         .meshes
         .iter()
-        .map(|(mid, m)| (*mid, mesh_ctx(o, *mid, m)))
+        .map(|(mid, m)| (*mid, mesh_ctx(o, *mid, m, res)))
         .collect();
     let occlusion = ao::occlusion(o, &samples, res);
     let colors: Vec<[u8; 4]> = samples
@@ -349,6 +372,7 @@ pub fn bake_channel(o: &Object, res: u32, padding: u32, channel: Channel) -> (Te
             match channel {
                 Channel::Color => {
                     let c = mc.ev.color(fc.slot, s.local, fc.normal);
+                    let c = mc.decals.apply(c, s.local, fc.normal, fc.texel);
                     match &fc.finish {
                         Some(f) => {
                             finish::apply(

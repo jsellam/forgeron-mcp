@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
 
-> Status: milestone M10: modeling (including extruded outlines, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets), daemon, CLI, multiple agents.
+> Status: milestone M11: modeling (including extruded outlines, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), daemon, CLI, multiple agents.
 
 ## Quick start (Claude Code, about 2 minutes)
 

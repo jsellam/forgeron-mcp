@@ -448,14 +448,34 @@ impl Object {
         }
         self.state.meshes.insert(id, Arc::new(copy));
         self.node_mut(node).mesh = Some(id);
+        self.copy_decals(mid, id, Mat4::IDENTITY);
         Ok(true)
     }
 
-    /// Drop meshes no node references.
+    /// Copy the decals of a mesh to another one, whose local space maps to the first
+    /// one's through `inv`. Names already used there get a numeric suffix.
+    fn copy_decals(&mut self, from: MeshId, to: MeshId, inv: Mat4) {
+        let decals = &mut self.state.paint.decals;
+        let copies: Vec<_> = decals.iter().filter(|d| d.mesh == from).cloned().collect();
+        for mut d in copies {
+            let taken = |n: &str| decals.iter().any(|x| x.mesh == to && x.name == n);
+            if taken(&d.name) {
+                let free = (2..).map(|i| format!("{}_{i}", d.name));
+                d.name = free.into_iter().find(|n| !taken(n)).unwrap();
+            }
+            d.mesh = to;
+            d.rebase(inv);
+            decals.push(d);
+        }
+    }
+
+    /// Drop meshes no node references, and their decals.
     pub fn gc_meshes(&mut self) {
         let used: std::collections::BTreeSet<MeshId> =
             self.state.nodes.values().filter_map(|n| n.mesh).collect();
         self.state.meshes.retain(|id, _| used.contains(id));
+        let decals = &mut self.state.paint.decals;
+        decals.retain(|d| used.contains(&d.mesh));
     }
 
     /// Record the ID high-water marks of all meshes (call after every mutation).
@@ -576,6 +596,13 @@ impl Object {
                         uv.reverse();
                     }
                 }
+            }
+        }
+        // Drawings stay where they are on the surface.
+        if let Some(mid) = n.mesh {
+            let decals = &mut self.state.paint.decals;
+            for d in decals.iter_mut().filter(|d| d.mesh == mid) {
+                d.rebase(m_inv);
             }
         }
         // Nodes: each user gets L * M^-1; their children get M * C.
@@ -721,6 +748,8 @@ impl Object {
                 dst.add_to_group(&name, new_faces.iter().copied());
             }
             report.faces.push((name, new_faces));
+            let target_mesh = self.node(target).mesh.expect("mesh_mut created it");
+            self.copy_decals(mid, target_mesh, m.inverse());
         }
         for &s in &order {
             for c in self.node(s).children.clone() {

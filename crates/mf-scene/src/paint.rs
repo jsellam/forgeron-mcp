@@ -1,5 +1,6 @@
 //! Per-object paint data (§4.5, §10).
 
+use crate::decal::Decal;
 use crate::object::NodeId;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -288,6 +289,8 @@ pub struct PaintData {
     pub padding: u32,
     /// Finish defaults of the object (texture mode).
     pub finish: Finish,
+    /// Drawings baked over the paint, in order (texture mode).
+    pub decals: Vec<Decal>,
 }
 
 impl Default for PaintData {
@@ -299,6 +302,7 @@ impl Default for PaintData {
             resolution: 512,
             padding: 4,
             finish: Finish::default(),
+            decals: Vec::new(),
         }
     }
 }

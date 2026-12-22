@@ -197,7 +197,11 @@ mod tests {
         }
         unwrap(mesh, &faces, method, true).unwrap();
         pack(
-            &mut [PackInput { mesh, scale: 1.0 }],
+            &mut [PackInput {
+                mesh,
+                scale: 1.0,
+                weight: 1.0,
+            }],
             &PackOptions::default(),
         )
         .unwrap();
@@ -272,10 +276,12 @@ mod tests {
                 PackInput {
                     mesh: &mut a,
                     scale: 1.0,
+                    weight: 1.0,
                 },
                 PackInput {
                     mesh: &mut b,
                     scale: 2.0,
+                    weight: 1.0,
                 },
             ],
             &PackOptions::default(),
@@ -294,6 +300,7 @@ mod tests {
             &mut [PackInput {
                 mesh: &mut a,
                 scale: 1.0,
+                weight: 1.0,
             }],
             &PackOptions {
                 texel_density: Some(5000.0),

@@ -1,0 +1,780 @@
+//! Decal tools: vector drawings projected on a node and baked into its texture.
+
+use super::common::*;
+use super::paint::{check_positive, check_unit, parse_color, require_texture};
+use crate::context::ToolContext;
+use crate::output::ToolOutput;
+use crate::registry::{Scope, ToolKind, ToolSpec};
+use glam::{Mat4, Vec2, Vec3};
+use mf_core::{ErrorCode, ToolError, ToolResult};
+use mf_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
+use mf_scene::paint::Rgba;
+use mf_scene::{NodeId, Object, validate_name};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+const MAX_SHAPES: usize = 64;
+const MAX_POINTS: usize = 128;
+const MAX_DECALS: usize = 256;
+/// Segments per span of a smoothed line.
+const SMOOTH_STEPS: usize = 8;
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EllipseParam {
+    /// Center [x, y] (default [0, 0]).
+    #[serde(default)]
+    pub center: [f32; 2],
+    /// Full width and height.
+    pub size: [f32; 2],
+    /// Counter-clockwise rotation.
+    #[serde(default)]
+    pub rotation_deg: f32,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolygonParam {
+    /// 3-128 points [x, y], concave allowed.
+    pub points: Vec<[f32; 2]>,
+    /// Round the outline: a smooth closed curve through the points (default false).
+    #[serde(default)]
+    pub smooth: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StrokeParam {
+    /// 2-128 points [x, y].
+    pub points: Vec<[f32; 2]>,
+    /// Line width.
+    #[serde(default)]
+    pub width: Option<f32>,
+    /// Or one width per point (tapered brush strokes).
+    #[serde(default)]
+    pub widths: Option<Vec<f32>>,
+    /// A smooth curve through the points (default true) or straight segments.
+    #[serde(default = "yes")]
+    pub smooth: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FillParam {
+    /// "#RRGGBB" or "#RRGGBBAA".
+    Flat(String),
+    /// Linear gradient over the shape.
+    Linear {
+        /// 2-8 colors.
+        gradient: Vec<String>,
+        /// Direction from the first color to the last, counter-clockwise from +x (default -90: from top to bottom).
+        #[serde(default = "down")]
+        angle_deg: f32,
+    },
+    /// Radial gradient over the shape: 2-8 colors from its center to its border.
+    Radial { radial: Vec<String> },
+}
+
+/// One shape of the drawing: exactly one of ellipse, polygon or stroke. Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShapeParam {
+    #[serde(default)]
+    pub ellipse: Option<EllipseParam>,
+    #[serde(default)]
+    pub polygon: Option<PolygonParam>,
+    #[serde(default)]
+    pub stroke: Option<StrokeParam>,
+    /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}.
+    pub fill: FillParam,
+    /// Name for `clip`.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Only show inside the earlier shape with this id.
+    #[serde(default)]
+    pub clip: Option<String>,
+    /// 0-1 (default 1).
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    /// Width of the border's fade in meters (default 0: crisp and antialiased).
+    #[serde(default)]
+    pub softness: Option<f32>,
+    /// With `mirror`: false keeps this shape unflipped in the mirrored copy (light reflections, letters), within its `clip` shape. Default true.
+    #[serde(default = "yes")]
+    pub flip: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecalAnchor {
+    /// Where the drawing's origin goes; moved onto the surface (along `normal` if given, else to the nearest point).
+    #[serde(default)]
+    pub point: Option<[f32; 3]>,
+    /// Or the center of this face.
+    #[serde(default)]
+    pub face: Option<u32>,
+    /// Direction the drawing faces, out of the surface (default: the normal of the face under the anchor).
+    #[serde(default)]
+    pub normal: Option<[f32; 3]>,
+    /// Direction of the drawing's y axis (default +Y; -Z on horizontal surfaces).
+    #[serde(default)]
+    pub up: Option<[f32; 3]>,
+    /// Space of point, normal and up: "world" (default) or "local".
+    #[serde(default = "world")]
+    pub space: ParamSpace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorAxis {
+    X,
+    Y,
+    Z,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaintDecalParams {
+    pub object: String,
+    /// Node to draw on (default: root). Other nodes are not touched.
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Name of the drawing; an existing one on this node is replaced in place.
+    pub name: String,
+    pub at: DecalAnchor,
+    /// Shapes painted in order (1-64), later ones on top.
+    pub shapes: Vec<ShapeParam>,
+    /// Also draw the mirror image across the node's local plane x, y or z = 0.
+    #[serde(default)]
+    pub mirror: Option<MirrorAxis>,
+    /// How far the projection reaches in front of and behind the anchor (default: the drawing's larger side). Raise it on strongly curved surfaces, lower it when the drawing also shows on another layer.
+    #[serde(default)]
+    pub depth: Option<f32>,
+    /// Skip faces turned further than this from the drawing's direction, in degrees (default 80).
+    #[serde(default)]
+    pub max_angle_deg: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListDecalsParams {
+    pub object: String,
+    /// Only this node (default: every node).
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveDecalParams {
+    pub object: String,
+    /// Node the drawing is on (default: root).
+    #[serde(default)]
+    pub node: Option<String>,
+    pub name: String,
+}
+
+fn yes() -> bool {
+    true
+}
+fn down() -> f32 {
+    -90.0
+}
+fn world() -> ParamSpace {
+    ParamSpace::World
+}
+
+pub fn tools() -> Vec<ToolSpec> {
+    use Scope::*;
+    use ToolKind::*;
+    vec![
+        ToolSpec::new(
+            "paint_decal",
+            "paint",
+            Mutate,
+            Object,
+            "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and \
+brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
+Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. Small drawings need pixels: \
+the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. \
+Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\"at\":{\"point\":[0,1.2,0.1],\"normal\":[0,0,1]},\
+\"shapes\":[{\"id\":\"disc\",\"ellipse\":{\"size\":[0.3,0.3]},\"fill\":\"#F5F0E0\"},\
+{\"stroke\":{\"points\":[[0,0],[0.02,0.11]],\"widths\":[0.014,0.004]},\"fill\":\"#202028\",\"clip\":\"disc\"}]}",
+            paint_decal,
+        ),
+        ToolSpec::new(
+            "list_decals",
+            "paint",
+            Read,
+            Object,
+            "List the drawings of an object: name, node, size in meters and in texels, number of shapes. \
+Example: list_decals {\"object\":\"clock\"}",
+            list_decals,
+        ),
+        ToolSpec::new(
+            "remove_decal",
+            "paint",
+            Mutate,
+            Object,
+            "Remove a drawing made with paint_decal; the paint under it shows again. \
+Example: remove_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\"}",
+            remove_decal,
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- shapes
+
+/// Catmull-Rom interpolation of `p` (any quantity per point), `SMOOTH_STEPS` per span.
+fn smooth(p: &[Vec3], closed: bool) -> Vec<Vec3> {
+    let n = p.len() as isize;
+    let at = |i: isize| -> Vec3 {
+        if closed {
+            p[i.rem_euclid(n) as usize]
+        } else if i < 0 {
+            p[0] * 2.0 - p[1]
+        } else if i >= n {
+            p[n as usize - 1] * 2.0 - p[n as usize - 2]
+        } else {
+            p[i as usize]
+        }
+    };
+    let spans = if closed { n } else { n - 1 };
+    let mut out = Vec::new();
+    for i in 0..spans {
+        let (a, b, c, d) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+        for s in 0..SMOOTH_STEPS {
+            let t = s as f32 / SMOOTH_STEPS as f32;
+            out.push(
+                0.5 * (2.0 * b
+                    + (c - a) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
+                    + (3.0 * b - a - 3.0 * c + d) * t * t * t),
+            );
+        }
+    }
+    if !closed {
+        out.push(p[n as usize - 1]);
+    }
+    out
+}
+
+fn points(v: &[[f32; 2]], min: usize, what: &str) -> ToolResult<Vec<Vec2>> {
+    if !(min..=MAX_POINTS).contains(&v.len()) {
+        return Err(ToolError::invalid(format!(
+            "{what} needs {min} to {MAX_POINTS} points, got {}",
+            v.len()
+        )));
+    }
+    if v.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(ToolError::invalid(format!("{what}: points must be finite")));
+    }
+    Ok(v.iter().map(|&p| Vec2::from(p)).collect())
+}
+
+fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
+    match (&s.ellipse, &s.polygon, &s.stroke) {
+        (Some(e), None, None) => {
+            for v in e.size {
+                check_positive(v, &format!("{what}: size"))?;
+            }
+            let center = Vec2::from(e.center);
+            if !center.is_finite() || !e.rotation_deg.is_finite() {
+                return Err(ToolError::invalid(format!(
+                    "{what}: center and rotation must be finite"
+                )));
+            }
+            Ok(DecalGeom::Ellipse {
+                center,
+                radii: Vec2::from(e.size) * 0.5,
+                rotation: e.rotation_deg.to_radians(),
+            })
+        }
+        (None, Some(g), None) => {
+            let mut pts = points(&g.points, 3, what)?;
+            if g.smooth {
+                let p: Vec<Vec3> = pts.iter().map(|p| p.extend(0.0)).collect();
+                pts = smooth(&p, true).iter().map(|p| p.truncate()).collect();
+            }
+            Ok(DecalGeom::Polygon { points: pts })
+        }
+        (None, None, Some(k)) => {
+            let pts = points(&k.points, 2, what)?;
+            let widths = match (&k.width, &k.widths) {
+                (Some(w), None) => vec![*w; pts.len()],
+                (None, Some(ws)) if ws.len() == pts.len() => ws.clone(),
+                _ => {
+                    return Err(ToolError::invalid(format!(
+                        "{what}: give `width`, or `widths` with one value per point"
+                    )));
+                }
+            };
+            for w in &widths {
+                check_positive(*w, &format!("{what}: width"))?;
+            }
+            let p: Vec<Vec3> = pts
+                .iter()
+                .zip(&widths)
+                .map(|(p, w)| p.extend(w * 0.5))
+                .collect();
+            let thin = widths.iter().copied().fold(f32::INFINITY, f32::min) * 0.5;
+            let mut p = if k.smooth { smooth(&p, false) } else { p };
+            // The curve may overshoot between two very different widths.
+            for q in &mut p {
+                q.z = q.z.max(thin);
+            }
+            Ok(DecalGeom::Stroke { points: p })
+        }
+        _ => Err(ToolError::invalid(format!(
+            "{what}: give exactly one of ellipse, polygon or stroke"
+        ))),
+    }
+}
+
+fn fill(f: &FillParam, g: &DecalGeom, what: &str) -> ToolResult<DecalFill> {
+    let colors = |v: &[String]| -> ToolResult<Vec<Rgba>> {
+        if !(2..=8).contains(&v.len()) {
+            return Err(ToolError::invalid(format!(
+                "{what}: a gradient needs 2 to 8 colors, got {}",
+                v.len()
+            )));
+        }
+        v.iter().map(|c| parse_color(c, "fill")).collect()
+    };
+    let (lo, hi) = g.bounds();
+    let (mid, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+    Ok(match f {
+        FillParam::Flat(c) => DecalFill::Flat(parse_color(c, "fill")?),
+        FillParam::Linear {
+            gradient,
+            angle_deg,
+        } => {
+            if !angle_deg.is_finite() {
+                return Err(ToolError::invalid(format!(
+                    "{what}: angle_deg must be finite"
+                )));
+            }
+            let d = Vec2::from_angle(angle_deg.to_radians());
+            let reach = d * (half.x * d.x.abs() + half.y * d.y.abs());
+            DecalFill::Linear {
+                colors: colors(gradient)?,
+                from: mid - reach,
+                to: mid + reach,
+            }
+        }
+        FillParam::Radial { radial } => DecalFill::Radial {
+            colors: colors(radial)?,
+            center: mid,
+            radii: half.max(Vec2::splat(1e-6)),
+        },
+    })
+}
+
+fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
+    if !(1..=MAX_SHAPES).contains(&params.len()) {
+        return Err(ToolError::invalid(format!(
+            "a drawing has 1 to {MAX_SHAPES} shapes, got {}",
+            params.len()
+        )));
+    }
+    let mut out: Vec<DecalShape> = Vec::new();
+    for (i, s) in params.iter().enumerate() {
+        let what = format!("shape {i}");
+        let geom = geometry(s, &what)?;
+        if let Some(id) = &s.id
+            && out.iter().any(|x| x.id.as_ref() == Some(id))
+        {
+            return Err(ToolError::invalid(format!(
+                "{what}: id '{id}' is used twice"
+            )));
+        }
+        let clip = match &s.clip {
+            None => None,
+            Some(c) => Some(
+                out.iter()
+                    .position(|x| x.id.as_ref() == Some(c))
+                    .ok_or_else(|| {
+                        ToolError::invalid(format!("{what}: no earlier shape has the id '{c}'"))
+                            .hint("a clip shape comes before the shapes it clips")
+                    })? as u16,
+            ),
+        };
+        let softness = s.softness.unwrap_or(0.0);
+        if !(softness >= 0.0 && softness.is_finite()) {
+            return Err(ToolError::invalid(format!(
+                "{what}: softness must be a size in meters, 0 or more"
+            )));
+        }
+        out.push(DecalShape {
+            id: s.id.clone(),
+            fill: fill(&s.fill, &geom, &what)?,
+            geom,
+            opacity: check_unit(s.opacity.unwrap_or(1.0), &format!("{what}: opacity"))?,
+            softness,
+            clip,
+            flip: s.flip,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- placement
+
+/// Closest point to `p` on triangle `t`.
+fn closest_on_triangle(p: Vec3, t: [Vec3; 3]) -> Vec3 {
+    let [a, b, c] = t;
+    let n = (b - a).cross(c - a);
+    let l = n.length_squared();
+    if l > 1e-20 {
+        let q = p - n * ((p - a).dot(n) / l);
+        let inside = [(a, b), (b, c), (c, a)]
+            .iter()
+            .all(|(s, e)| (*e - *s).cross(q - *s).dot(n) >= 0.0);
+        if inside {
+            return q;
+        }
+    }
+    [(a, b), (b, c), (c, a)]
+        .map(|(s, e)| {
+            let d = e - s;
+            s + d * ((p - s).dot(d) / d.length_squared().max(1e-20)).clamp(0.0, 1.0)
+        })
+        .into_iter()
+        .min_by(|x, y| x.distance_squared(p).total_cmp(&y.distance_squared(p)))
+        .unwrap()
+}
+
+/// Where the line through `p` along unit `n` crosses triangle `t`, as a distance from `p`.
+fn line_hit(p: Vec3, n: Vec3, t: [Vec3; 3]) -> Option<f32> {
+    let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
+    let h = n.cross(e2);
+    let det = e1.dot(h);
+    if det.abs() < 1e-14 {
+        return None;
+    }
+    let s = p - t[0];
+    let u = s.dot(h) / det;
+    let q = s.cross(e1);
+    let v = n.dot(q) / det;
+    (u >= -1e-5 && v >= -1e-5 && u + v <= 1.0 + 1e-5).then(|| e2.dot(q) / det)
+}
+
+struct Frame {
+    /// Drawing space → world.
+    to_world: Mat4,
+    face: u32,
+}
+
+/// Put the anchor on the surface of the node.
+fn frame(o: &Object, node: NodeId, a: &DecalAnchor) -> ToolResult<Frame> {
+    let mesh = o.require_mesh(node)?;
+    let w = o.world_matrix(node);
+    let nw = w.inverse().transpose();
+    let dir = |v: [f32; 3], name: &str| -> ToolResult<Vec3> {
+        let v = vec3(v, name)?;
+        let v = match a.space {
+            ParamSpace::World => v,
+            ParamSpace::Local => w.transform_vector3(v),
+        };
+        v.try_normalize()
+            .ok_or_else(|| ToolError::invalid(format!("{name} must not be zero")))
+    };
+    let normal = a.normal.map(|n| dir(n, "normal")).transpose()?;
+    let world_normal = |f: u32| {
+        nw.transform_vector3(mesh.face_normal(mesh.face(f).unwrap()))
+            .normalize_or_zero()
+    };
+    let (origin, face) = match (a.point, a.face) {
+        (None, Some(f)) => {
+            let face = mesh
+                .get_face(f)
+                .map_err(|e| with_node_context(e, o, node))?;
+            (w.transform_point3(mesh.face_centroid(face)), f)
+        }
+        (Some(p), None) => {
+            let mut p = vec3(p, "point")?;
+            if a.space == ParamSpace::Local {
+                p = w.transform_point3(p);
+            }
+            let mut best: Option<(f32, Vec3, u32)> = None;
+            for (f, face) in mesh.faces() {
+                if normal.is_some_and(|n| world_normal(f).dot(n) <= 0.0) {
+                    continue;
+                }
+                let pts: Vec<Vec3> = mesh
+                    .face_points(face)
+                    .iter()
+                    .map(|q| w.transform_point3(*q))
+                    .collect();
+                for t in mf_core::triangulate::triangulate(&pts) {
+                    let t = t.map(|i| pts[i]);
+                    let q = match normal {
+                        Some(n) => match line_hit(p, n, t) {
+                            Some(d) => p + n * d,
+                            None => continue,
+                        },
+                        None => closest_on_triangle(p, t),
+                    };
+                    let d = q.distance(p);
+                    if best.is_none_or(|b| d < b.0) {
+                        best = Some((d, q, f));
+                    }
+                }
+            }
+            let (_, q, f) = best.ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::GeometryError,
+                    format!(
+                        "the line through the anchor along its normal misses node '{}'",
+                        o.node_name(node)
+                    ),
+                )
+                .hint("check point and normal, or omit normal to use the nearest point of the surface")
+            })?;
+            (q, f)
+        }
+        _ => return Err(ToolError::invalid("at: give exactly one of point or face")),
+    };
+    let n = match normal {
+        Some(n) => n,
+        None => world_normal(face)
+            .try_normalize()
+            .ok_or_else(|| ToolError::invalid(format!("face {face} is degenerate: pass normal")))?,
+    };
+    let up = match a.up {
+        Some(u) => dir(u, "up")?,
+        None if n.y.abs() > 0.999 => Vec3::new(0.0, 0.0, -n.y.signum()),
+        None => Vec3::Y,
+    };
+    let v = (up - n * up.dot(n)).normalize_or_zero();
+    if v == Vec3::ZERO {
+        return Err(ToolError::invalid("up must not be parallel to the normal"));
+    }
+    let u = v.cross(n);
+    Ok(Frame {
+        to_world: Mat4::from_cols(
+            u.extend(0.0),
+            v.extend(0.0),
+            n.extend(0.0),
+            origin.extend(1.0),
+        ),
+        face,
+    })
+}
+
+// ---------------------------------------------------------------- tools
+
+fn round(v: f32, k: f64) -> f64 {
+    (v as f64 * k).round() / k
+}
+
+/// Size of a decal: meters, and texels at the density of the faces it covers.
+/// Also the width in texels of its thinnest line or shape.
+fn describe(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Option<f32> {
+    let (lo, hi) = d.bounds();
+    let size = hi - lo;
+    m.insert(
+        "size".into(),
+        json!([round(size.x, 1e4), round(size.y, 1e4)]),
+    );
+    m.insert("shapes".into(), json!(d.shapes.len()));
+    m.insert("mirrored".into(), json!(d.mirrored.is_some()));
+    let mesh = &o.state.meshes[&d.mesh];
+    let w = o.world_matrix(*o.mesh_users(d.mesh).first()?);
+    let nrm = d.to_decal.inverse().transpose();
+    let limit = d.max_angle.to_radians().cos();
+    // Coarsest texel among the faces the drawing touches (by bounds).
+    let (mut texel, mut faces, mut bare) = (0.0f32, 0usize, 0usize);
+    for (_, f) in mesh.faces() {
+        let (mut a, mut b) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for p in mesh.face_points(f) {
+            let q = d.to_decal.transform_point3(p);
+            (a, b) = (a.min(q), b.max(q));
+        }
+        if a.x > hi.x || b.x < lo.x || a.y > hi.y || b.y < lo.y || a.z > d.depth || b.z < -d.depth {
+            continue;
+        }
+        let facing = nrm
+            .transform_vector3(mesh.face_normal(f))
+            .normalize_or_zero();
+        if facing.z < limit {
+            continue;
+        }
+        faces += 1;
+        match mf_paint::texel_size(mesh, f, w, o.state.paint.resolution) {
+            Some(t) => texel = texel.max(t),
+            None => bare += 1,
+        }
+    }
+    m.insert("faces_touched".into(), json!(faces));
+    if bare > 0 {
+        m.insert("faces_without_uvs".into(), json!(bare));
+    }
+    if texel <= 0.0 {
+        return None;
+    }
+    let px = size / texel;
+    m.insert("size_px".into(), json!([px.x.round(), px.y.round()]));
+    d.shapes
+        .iter()
+        .map(|s| match &s.geom {
+            DecalGeom::Stroke { points } => {
+                points.iter().map(|p| p.z).fold(0.0, f32::max) * 2.0 / texel
+            }
+            g => {
+                let (a, b) = g.bounds();
+                (b - a).min_element() / texel
+            }
+        })
+        .reduce(f32::min)
+}
+
+fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput> {
+    validate_name("decal", &p.name)?;
+    let shapes = build_shapes(&p.shapes)?;
+    let depth = p.depth.map(|d| check_positive(d, "depth")).transpose()?;
+    let max_angle = p.max_angle_deg.unwrap_or(80.0);
+    if !(1.0..=90.0).contains(&max_angle) {
+        return Err(ToolError::invalid("max_angle_deg must be between 1 and 90"));
+    }
+    let ((name, out), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+        require_texture(o, "paint_decal")?;
+        let id = o.resolve_node(p.node.as_deref())?;
+        let fr = frame(o, id, &p.at)?;
+        let mid = o.node(id).mesh.unwrap();
+        let to_decal = fr.to_world.inverse() * o.world_matrix(id);
+        if !to_decal.is_finite() || !to_decal.inverse().is_finite() {
+            return Err(ToolError::new(
+                ErrorCode::GeometryError,
+                format!("node '{}' has a degenerate transform", o.node_name(id)),
+            ));
+        }
+        let mirrored = p.mirror.map(|a| {
+            to_decal
+                * Mat4::from_scale(match a {
+                    MirrorAxis::X => Vec3::new(-1.0, 1.0, 1.0),
+                    MirrorAxis::Y => Vec3::new(1.0, -1.0, 1.0),
+                    MirrorAxis::Z => Vec3::new(1.0, 1.0, -1.0),
+                })
+        });
+        let mut d = Decal {
+            name: p.name.clone(),
+            mesh: mid,
+            to_decal,
+            mirrored,
+            depth: 0.0,
+            max_angle,
+            shapes: shapes.clone(),
+        };
+        let (lo, hi) = d.bounds();
+        d.depth = depth.unwrap_or((hi - lo).max_element());
+        let mut out = Map::new();
+        out.insert("decal".into(), json!(d.name));
+        out.insert("face".into(), json!(fr.face));
+        let thin = describe(o, &d, &mut out);
+        let mut warnings = Vec::new();
+        if out["faces_touched"] == json!(0) {
+            warnings.push(
+                "no face is under the drawing: check the anchor, `depth` and `max_angle_deg`"
+                    .to_string(),
+            );
+        }
+        if out.contains_key("faces_without_uvs") {
+            warnings.push("some faces under the drawing have no UVs: unwrap again".to_string());
+        }
+        if let Some(t) = thin.filter(|t| *t < 2.0) {
+            warnings.push(format!(
+                "the thinnest shape is {t:.1} texels wide and will look blurred: raise this node's density with pack_uvs `weights`, or the resolution"
+            ));
+        }
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
+        }
+        let decals = &mut o.state.paint.decals;
+        let old = decals
+            .iter()
+            .position(|x| x.mesh == mid && x.name == p.name);
+        out.insert("replaced".into(), json!(old.is_some()));
+        match old {
+            Some(i) => decals[i] = d,
+            None if decals.len() >= MAX_DECALS => {
+                return Err(ToolError::invalid(format!(
+                    "an object holds at most {MAX_DECALS} decals"
+                ))
+                .hint("draw several shapes in one decal, or remove some with remove_decal"));
+            }
+            None => decals.push(d),
+        }
+        let shared: Vec<String> = o
+            .mesh_users(mid)
+            .into_iter()
+            .filter(|&n| n != id)
+            .map(|n| o.node_name(n).to_string())
+            .collect();
+        if !shared.is_empty() {
+            out.insert("affected_instances".into(), json!(shared));
+        }
+        Ok((o.node_name(id).to_string(), out))
+    })?;
+    let mut m = resp(&p.object, Some(&name), version);
+    m.extend(out);
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput> {
+    ctx.engine.read(&p.object, |o| {
+        let only = match &p.node {
+            Some(n) => {
+                let id = o.resolve_node(Some(n))?;
+                o.require_mesh(id)?;
+                o.node(id).mesh
+            }
+            None => None,
+        };
+        let list: Vec<Value> = o
+            .state
+            .paint
+            .decals
+            .iter()
+            .filter(|d| only.is_none_or(|m| d.mesh == m))
+            .map(|d| {
+                let mut m = Map::new();
+                m.insert("name".into(), json!(d.name));
+                let nodes: Vec<&str> = o
+                    .mesh_users(d.mesh)
+                    .into_iter()
+                    .map(|n| o.node_name(n))
+                    .collect();
+                m.insert("nodes".into(), json!(nodes));
+                describe(o, d, &mut m);
+                Value::Object(m)
+            })
+            .collect();
+        let mut m = resp(&o.name, p.node.as_deref(), o.version);
+        m.insert("decals".into(), json!(list));
+        Ok(ToolOutput::json(Value::Object(m)))
+    })
+}
+
+fn remove_decal(ctx: &ToolContext, p: RemoveDecalParams) -> ToolResult<ToolOutput> {
+    let (name, version) = ctx.engine.mutate(ctx, &p.object, |o| {
+        let id = o.resolve_node(p.node.as_deref())?;
+        let mid = o.node(id).mesh;
+        let decals = &mut o.state.paint.decals;
+        let before = decals.len();
+        decals.retain(|d| !(Some(d.mesh) == mid && d.name == p.name));
+        if decals.len() == before {
+            return Err(ToolError::not_found(format!(
+                "node '{}' has no decal '{}'",
+                o.node_name(id),
+                p.name
+            ))
+            .hint("call list_decals"));
+        }
+        Ok(o.node_name(id).to_string())
+    })?;
+    let mut m = resp(&p.object, Some(&name), version);
+    m.insert("removed".into(), json!(p.name));
+    Ok(ToolOutput::json(Value::Object(m)))
+}

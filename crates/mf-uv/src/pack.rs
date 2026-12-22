@@ -1,7 +1,8 @@
 //! Packing UV islands of several meshes into one [0, 1] atlas.
 //!
 //! Every island is first rescaled so that its UV area equals its surface area (in world
-//! meters, using each mesh's world scale), so the whole atlas has one texel density.
+//! meters, using each mesh's world scale), so the whole atlas has one texel density, times
+//! the weight of each mesh.
 //! Islands are rotated to their minimal bounding rectangle (if allowed), then shelf-packed;
 //! the largest scale that fits is found by bisection, or `texel_density` fixes it.
 
@@ -35,12 +36,14 @@ pub struct PackInput<'a> {
     pub mesh: &'a mut Mesh,
     /// World size factor of the mesh (cube root of the determinant of its node's world matrix).
     pub scale: f32,
+    /// Texel density of this mesh relative to the others (1 = same).
+    pub weight: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct PackResult {
     pub islands: usize,
-    /// Texel density obtained, in pixels per meter at the given resolution.
+    /// Texel density obtained (at weight 1), in pixels per meter at the given resolution.
     pub px_per_m: f32,
 }
 
@@ -140,11 +143,12 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
                 a2 += signed_area(uv).abs();
                 a3 += mesh.face_area(face) * inp.scale * inp.scale;
             }
-            let k = if a2 > 1e-14 && a3 > 1e-14 {
-                (a3 / a2).sqrt()
-            } else {
-                1.0
-            };
+            let k = inp.weight
+                * if a2 > 1e-14 && a3 > 1e-14 {
+                    (a3 / a2).sqrt()
+                } else {
+                    1.0
+                };
             let pts: Vec<Vec2> = pts.iter().map(|p| *p * k).collect();
             let mut rot = Mat2::IDENTITY;
             if opts.allow_rotation {

@@ -4,6 +4,7 @@ use crate::registry::{Registry, ToolSpec};
 
 pub mod batch;
 pub mod common;
+pub mod decals;
 pub mod export;
 pub mod history;
 pub mod modeling;
@@ -38,6 +39,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
     v.extend(pivots::tools());
     v.extend(uv::tools());
     v.extend(paint::tools());
+    v.extend(decals::tools());
     v.extend(render::tools());
     v.extend(reference::tools());
     v.extend(preview::tools());

@@ -202,7 +202,8 @@ large flat face with nothing on it reads as unfinished.
 - **Trims, piping, edging, cables:** `sweep` along the edge or the route.
 - **Lights, screens, glass:** inset the face, put the inner faces in a group (`group` on
   `inset`) and paint it later.
-- **Markings and insignias:** paint (texture mode) or thin parts 1-2 mm proud of the surface.
+- **Markings, insignias, eyes, dials:** draw them with `paint_decal` (topic `paint`); thin parts 1-2 mm
+  proud of the surface only when they must show in profile.
 
 Keep detail proportionate: a fastener or vent should be readable at the camera's distance.
 Use `render` with a `camera` and `zoom` to check the detail at the size the player will see it.
@@ -268,6 +269,11 @@ outline matches from the reference's camera, and the remaining differences are d
   assets), `set_paint_mode {"mode":"texture"}`, then `paint_ramp`, `paint_pattern`,
   `paint_gradient`, `paint_material` (presets such as `painted_metal`, `wood_planks`,
   `stone_bricks`, `fabric`).
+- **Drawings:** `paint_decal` projects ellipses, polygons and tapered strokes on a surface, whatever its
+  edges: eyes, mouths, logos, numbers, dials, stripes. Order the shapes from back to front, keep a
+  shape inside another with `clip`, draw a symmetric pair with `mirror` (`flip: false` on light
+  reflections). Give the node more pixels first: `pack_uvs {"weights":{"head":3}}`, after the last
+  `unwrap`. Calling it again with the same `name` replaces the drawing (another expression, another number).
 - **Finishes make forms readable:** `set_finish` with `edges` (light band on convex edges, dark
   line in creases) and `ao` (darker recesses). Check them with `render_texture` channels
   `edges` and `ao`.

@@ -16,8 +16,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"MFOBJ\0\0\0";
-/// Bump when the encoded layout changes; old files are refused (no silent migration).
-pub const FORMAT_VERSION: u32 = 3;
+/// Bump when the encoded layout changes, and convert files of the previous version in
+/// [`decode`]: version 3 is read, older ones are refused.
+pub const FORMAT_VERSION: u32 = 4;
 const DEBOUNCE: Duration = Duration::from_secs(2);
 /// Longest time a change waits while an object keeps changing.
 const MAX_DELAY: Duration = Duration::from_secs(5);
@@ -52,15 +53,24 @@ pub fn decode(bytes: &[u8], source: &str) -> ToolResult<Object> {
         )));
     }
     let v = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if v != FORMAT_VERSION {
+    if !(3..=FORMAT_VERSION).contains(&v) {
         return Err(ToolError::io(format!(
-            "{source} has format version {v}; this build reads version {FORMAT_VERSION}"
+            "{source} has format version {v}; this build reads versions 3 to {FORMAT_VERSION}"
         ))
         .hint("open it with the MeshForge version that wrote it, or move the file away"));
     }
-    let f: ObjectFile = postcard::from_bytes(&bytes[12..])
-        .map_err(|e| ToolError::io(format!("{source} is corrupt: {e}")))?;
-    let mut o = f.object;
+    let corrupt = |e: postcard::Error| ToolError::io(format!("{source} is corrupt: {e}"));
+    let body = &bytes[12..];
+    // `ObjectFile` has one field, so it is encoded like the object itself.
+    let mut o = if v == 3 {
+        postcard::from_bytes::<mf_scene::v3::ObjectV3>(body)
+            .map_err(corrupt)?
+            .into()
+    } else {
+        postcard::from_bytes::<ObjectFile>(body)
+            .map_err(corrupt)?
+            .object
+    };
     o.after_load();
     Ok(o)
 }

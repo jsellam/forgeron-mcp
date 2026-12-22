@@ -328,7 +328,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Switch paint mode. \"palette\" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. \
 \"texture\": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and \
-paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. \
+paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. \
 Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\":1024}",
             set_paint_mode,
         ),
@@ -434,7 +434,7 @@ Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\"
             "paint",
             Mutate,
             Object,
-            "Remove paint from faces (default: all faces of the node). Example: clear_paint {\"object\":\"house\",\"selector\":{\"group\":\"roof\"}}",
+            "Remove paint from faces (default: all faces of the node, with its decals). Example: clear_paint {\"object\":\"house\",\"selector\":{\"group\":\"roof\"}}",
             clear_paint,
         ),
         ToolSpec::new(
@@ -460,7 +460,7 @@ Optionally change resolution (64-4096, power of two) and padding_px (border dila
 
 // ---------------------------------------------------------------- helpers
 
-fn parse_color(s: &str, field: &str) -> ToolResult<Rgba> {
+pub(super) fn parse_color(s: &str, field: &str) -> ToolResult<Rgba> {
     Rgba::parse(s).ok_or_else(|| {
         ToolError::invalid(format!(
             "{field} '{s}' is not a color: use \"#RRGGBB\" or \"#RRGGBBAA\""
@@ -484,7 +484,7 @@ fn check_padding(p: u32) -> ToolResult<u32> {
     Ok(p)
 }
 
-fn require_texture(o: &Object, tool: &str) -> ToolResult<()> {
+pub(super) fn require_texture(o: &Object, tool: &str) -> ToolResult<()> {
     if o.state.paint.mode != PaintMode::Texture {
         return Err(ToolError::new(
             ErrorCode::ModeUnsupported,
@@ -635,7 +635,7 @@ fn parse_colors(v: &[String], field: &str, min: usize) -> ToolResult<Vec<Rgba>> 
     v.iter().map(|c| parse_color(c, field)).collect()
 }
 
-fn check_positive(v: f32, field: &str) -> ToolResult<f32> {
+pub(super) fn check_positive(v: f32, field: &str) -> ToolResult<f32> {
     if !(v > 0.0 && v.is_finite()) {
         return Err(ToolError::invalid(format!(
             "{field} must be a positive size in meters"
@@ -644,7 +644,7 @@ fn check_positive(v: f32, field: &str) -> ToolResult<f32> {
     Ok(v)
 }
 
-fn check_unit(v: f32, field: &str) -> ToolResult<f32> {
+pub(super) fn check_unit(v: f32, field: &str) -> ToolResult<f32> {
     if !(0.0..=1.0).contains(&v) {
         return Err(ToolError::invalid(format!(
             "{field} must be between 0 and 1"
@@ -827,6 +827,12 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
         out.insert("resolution".into(), json!(o.state.paint.resolution));
         out.insert("padding_px".into(), json!(o.state.paint.padding));
         out.insert("palette_colors".into(), json!(o.state.paint.palette.len()));
+        if p.mode == PaintMode::Palette && !o.state.paint.decals.is_empty() {
+            out.insert(
+                "hidden_decals".into(),
+                json!("decals do not show in palette mode; they come back in texture mode"),
+            );
+        }
         Ok(out)
     })?;
     let mut m = resp(&p.object, None, version);
@@ -1383,14 +1389,24 @@ fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
 
 fn clear_paint(ctx: &ToolContext, p: ClearPaintParams) -> ToolResult<ToolOutput> {
     let sel = p.selector.clone().unwrap_or(Selector::All);
-    let ((count, name, inst), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+    let ((count, name, inst, decals), version) = ctx.engine.mutate(ctx, &p.object, |o| {
         let id = o.resolve_node(p.node.as_deref())?;
         let faces = select(o, id, &sel)?;
         let inst = assign(o, id, &faces, None);
-        Ok((faces.len(), o.node_name(id).to_string(), inst))
+        // Clearing the whole node also clears its drawings.
+        let mid = o.node(id).mesh;
+        let before = o.state.paint.decals.len();
+        if p.selector.is_none() {
+            o.state.paint.decals.retain(|d| Some(d.mesh) != mid);
+        }
+        let decals = before - o.state.paint.decals.len();
+        Ok((faces.len(), o.node_name(id).to_string(), inst, decals))
     })?;
     let mut m = resp(&p.object, Some(&name), version);
     m.insert("faces_cleared".into(), json!(count));
+    if decals > 0 {
+        m.insert("decals_removed".into(), json!(decals));
+    }
     if !inst.is_empty() {
         m.insert("affected_instances".into(), json!(inst));
     }
