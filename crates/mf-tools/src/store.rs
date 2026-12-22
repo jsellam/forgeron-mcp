@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"MFOBJ\0\0\0";
 /// Bump when the encoded layout changes; old files are refused (no silent migration).
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 const DEBOUNCE: Duration = Duration::from_secs(2);
 
 #[derive(Serialize, Deserialize)]

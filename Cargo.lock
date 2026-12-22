@@ -1044,6 +1044,9 @@ dependencies = [
  "mf-core",
  "mf-scene",
  "png",
+ "rayon",
+ "schemars",
+ "serde",
 ]
 
 [[package]]
@@ -1057,6 +1060,8 @@ dependencies = [
  "rayon",
  "schemars",
  "serde",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1103,6 +1108,7 @@ dependencies = [
  "mf-render",
  "mf-scene",
  "mf-uv",
+ "png",
  "postcard",
  "schemars",
  "serde",

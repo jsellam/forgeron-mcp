@@ -469,6 +469,42 @@ pub struct GetGeometryParams {
     pub space: ParamSpace,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RadialParam {
+    /// Rotation axis in the node's local space (default [0,1,0]).
+    #[serde(default)]
+    pub axis: Option<[f32; 3]>,
+    /// A point on the axis (default the node origin).
+    #[serde(default)]
+    pub center: Option<[f32; 3]>,
+    /// Total angle covered (default 360: copies evenly around the circle; otherwise the last copy lands on this angle).
+    #[serde(default)]
+    pub angle_deg: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArrayParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Faces to copy (default: the whole mesh).
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    /// Total number of instances including the original (2-256).
+    pub count: u32,
+    /// Linear array: offset between consecutive copies, in the node's local space (meters).
+    #[serde(default)]
+    pub offset: Option<[f32; 3]>,
+    /// Radial array around an axis.
+    #[serde(default)]
+    pub radial: Option<RadialParam>,
+    /// Add the copies' faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
 // ------------------------------------------------------------------ registry
 
 pub fn tools() -> Vec<ToolSpec> {
@@ -498,8 +534,9 @@ Returns inner and rim. Example: inset {\"object\":\"house\",\"selector\":{\"face
             "modeling",
             Mutate,
             Object,
-            "Bevel (chamfer or round) edges by `width`; segments > 1 rounds them. Edges are vertex pairs [[a,b],...]. Returns faces_created and caps. \
-Example: bevel {\"object\":\"crate\",\"edges\":[[0,1],[1,2]],\"width\":0.05,\"segments\":2}",
+            "Bevel (chamfer or round) edges by `width`; segments > 1 rounds them. Edges are vertex pairs [[a,b],...], edge IDs, or an edge selector \
+such as {\"sharper_than\":30} (every hard edge), {\"border_of\":{\"group\":\"lid\"}}, {\"parallel_to\":{\"axis\":[0,1,0]}} combined with all_of / any_of / not. \
+Returns faces_created and caps. Example: bevel {\"object\":\"crate\",\"edges\":{\"sharper_than\":30},\"width\":0.03}",
             bevel,
         ),
         ToolSpec::new(
@@ -525,8 +562,11 @@ Example: subdivide {\"object\":\"ground\",\"selector\":{\"all\":true},\"cuts\":2
             "modeling",
             Mutate,
             Object,
-            "Move vertices (of selected faces, or listed) by `offset`, or move their bounds center `to` a point. Space local (default) or world. \
-Example: move {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"offset\":[0,0.5,0]}",
+            concat!(
+                "Move vertices (of selected faces, or listed) by `offset`, or move their bounds center `to` a point. Space local (default) or world. ",
+                crate::overlap_hint!(),
+                " Example: move {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"offset\":[0,0.5,0]}"
+            ),
             move_tool,
         ),
         ToolSpec::new(
@@ -545,6 +585,17 @@ Example: rotate {\"object\":\"tree\",\"selector\":{\"all\":true},\"rotation_deg\
             Object,
             "Scale vertices by factor [x,y,z] around a pivot (selection_center default). Example: scale {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"factor\":[1.1,1,1.1]}",
             scale,
+        ),
+        ToolSpec::new(
+            "array",
+            "modeling",
+            Mutate,
+            Object,
+            "Copy faces several times in the same mesh: linearly (`offset` per step) or around an axis (`radial`). \
+`count` includes the original. Copies keep paint, UVs, groups and sharp/seam flags. Use it for fence posts, stairs, shelves, columns, \
+windows along a facade, spokes or teeth around a hub. Returns copies (faces per copy). \
+Example: array {\"object\":\"fence\",\"node\":\"posts\",\"count\":6,\"offset\":[0.8,0,0]}",
+            array,
         ),
         ToolSpec::new(
             "mirror",
@@ -578,7 +629,11 @@ Example: merge_vertices {\"object\":\"car\",\"node\":\"body\",\"distance\":0.001
             "modeling",
             Mutate,
             Object,
-            "Add loose vertices (node-local positions); connect them with add_face. Example: add_vertices {\"object\":\"sign\",\"positions\":[[0,0,0],[1,0,0],[1,1,0]]}",
+            concat!(
+                "Add loose vertices (node-local positions); connect them with add_face. ",
+                crate::overlap_hint!(),
+                " Example: add_vertices {\"object\":\"sign\",\"positions\":[[0,0,0],[1,0,0],[1,1,0]]}"
+            ),
             add_vertices,
         ),
         ToolSpec::new(
@@ -610,7 +665,8 @@ Example: merge_vertices {\"object\":\"car\",\"node\":\"body\",\"distance\":0.001
             "modeling",
             Mutate,
             Object,
-            "Mark edges sharp (they split smooth shading). Example: mark_sharp {\"object\":\"car\",\"node\":\"body\",\"edges\":[[3,7]]}",
+            "Mark edges sharp (they split smooth shading). Edges are vertex pairs, edge IDs or an edge selector. \
+Example: mark_sharp {\"object\":\"car\",\"node\":\"body\",\"edges\":{\"sharper_than\":40}}",
             mark_sharp,
         ),
         ToolSpec::new(
@@ -667,8 +723,10 @@ Example: get_geometry {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"
             "modeling",
             Read,
             Object,
-            "Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out. \
-Example: validate_mesh {\"object\":\"house\"}",
+            "Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out, \
+and z_fighting: coplanar faces facing the same way that overlap, inside the node or against the object's other visible nodes (they flicker in engines; \
+move one part 1-2 mm). With all_nodes=true, checks every visible mesh node in one call. \
+Example: validate_mesh {\"object\":\"house\",\"node\":\"roof\"}",
             validate_mesh,
         ),
         ToolSpec::new(
@@ -737,8 +795,9 @@ fn inset(ctx: &ToolContext, p: InsetParams) -> ToolResult<ToolOutput> {
 
 fn bevel(ctx: &ToolContext, p: BevelParams) -> ToolResult<ToolOutput> {
     validate_group(&p.group)?;
-    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
-        let r = ops::bevel(mesh, &p.edges.0, p.width, p.segments)?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let edges = p.edges.resolve(mesh, world)?;
+        let r = ops::bevel(mesh, &edges, p.width, p.segments)?;
         if let Some(g) = &p.group {
             mesh.add_to_group(g, r.strips.iter().chain(&r.caps).copied());
         }
@@ -911,6 +970,70 @@ fn mirror(ctx: &ToolContext, p: MirrorParams) -> ToolResult<ToolOutput> {
     ))
 }
 
+fn array(ctx: &ToolContext, p: ArrayParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    if !(2..=256).contains(&p.count) {
+        return Err(ToolError::invalid(
+            "count must be between 2 and 256 (it includes the original)",
+        ));
+    }
+    let xfs: Vec<Mat4> = match (&p.offset, &p.radial) {
+        (Some(o), None) => {
+            let o = vec3(*o, "offset")?;
+            (1..p.count)
+                .map(|i| Mat4::from_translation(o * i as f32))
+                .collect()
+        }
+        (None, Some(r)) => {
+            let axis = vec3(r.axis.unwrap_or([0.0, 1.0, 0.0]), "radial.axis")?.normalize_or_zero();
+            if axis == Vec3::ZERO {
+                return Err(ToolError::invalid("radial.axis must be a non-zero vector"));
+            }
+            let c = vec3(r.center.unwrap_or([0.0; 3]), "radial.center")?;
+            let total = r.angle_deg.unwrap_or(360.0);
+            if !total.is_finite() || total == 0.0 || total.abs() > 360.0 {
+                return Err(ToolError::invalid(
+                    "radial.angle_deg must be in [-360, 360] and not 0",
+                ));
+            }
+            let step = if (total.abs() - 360.0).abs() < 1e-4 {
+                total / p.count as f32
+            } else {
+                total / (p.count - 1) as f32
+            };
+            (1..p.count)
+                .map(|i| {
+                    Mat4::from_translation(c)
+                        * Mat4::from_axis_angle(axis, (step * i as f32).to_radians())
+                        * Mat4::from_translation(-c)
+                })
+                .collect()
+        }
+        _ => {
+            return Err(ToolError::invalid(
+                "give exactly one of `offset` or `radial`",
+            ));
+        }
+    };
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let faces = match &p.selector {
+            Some(s) => s.eval_nonempty(mesh, world)?,
+            None => mesh.face_ids().into_iter().collect(),
+        };
+        let copies = ops::duplicate_faces(mesh, &faces, &xfs)?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, copies.iter().flatten().copied());
+        }
+        Ok(copies)
+    })?;
+    let copies: Vec<Value> = out.r.iter().map(|c| ids(c.iter().copied())).collect();
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "copies": copies, "faces_created": ids(out.r.iter().flatten().copied()) }),
+    ))
+}
+
 fn delete(ctx: &ToolContext, p: DeleteParams) -> ToolResult<ToolOutput> {
     let n = p.faces.is_some() as u8 + p.edges.is_some() as u8 + p.vertices.is_some() as u8;
     if n != 1 {
@@ -923,7 +1046,8 @@ fn delete(ctx: &ToolContext, p: DeleteParams) -> ToolResult<ToolOutput> {
             let f = s.eval_nonempty(mesh, world)?;
             ops::delete_faces(mesh, &f)
         } else if let Some(e) = &p.edges {
-            ops::delete_edges(mesh, &e.0)
+            let edges = e.resolve(mesh, world)?;
+            ops::delete_edges(mesh, &edges)
         } else {
             let v: BTreeSet<u32> = p.vertices.as_ref().unwrap().0.iter().copied().collect();
             ops::delete_vertices(mesh, &v)
@@ -991,8 +1115,9 @@ fn set_shading(ctx: &ToolContext, p: ShadingParams) -> ToolResult<ToolOutput> {
 }
 
 fn edge_flag(ctx: &ToolContext, p: EdgesParams, seam: bool, value: bool) -> ToolResult<ToolOutput> {
-    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, _| {
-        ops::set_edge_flag(mesh, &p.edges.0, seam, value)
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let edges = p.edges.resolve(mesh, world)?;
+        ops::set_edge_flag(mesh, &edges, seam, value)
     })?;
     Ok(finish(&p.object, &out, json!({ "edges_changed": out.r })))
 }
@@ -1166,13 +1291,132 @@ fn get_geometry(ctx: &ToolContext, p: GetGeometryParams) -> ToolResult<ToolOutpu
     Ok(ToolOutput::json(Value::Object(m)))
 }
 
-fn validate_mesh(ctx: &ToolContext, p: NodeOptParams) -> ToolResult<ToolOutput> {
-    let (r, v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |_, _, mesh| {
-        Ok(ops::validate(mesh))
+/// Maximum z-fighting pairs listed.
+const Z_FIGHTING_CAP: usize = 64;
+
+/// Visible mesh nodes of an object with their world matrices.
+fn visible_meshes(o: &Object) -> Vec<(mf_scene::NodeId, &Mesh, Mat4)> {
+    o.subtree(o.root())
+        .into_iter()
+        .filter(|&id| o.effective_visible(id))
+        .filter_map(|id| o.node_mesh(id).map(|m| (id, m, o.world_matrix(id))))
+        .collect()
+}
+
+/// Z-fighting pairs involving `only` (or all pairs), as JSON, plus the total count.
+fn z_fighting_json(o: &Object, only: Option<mf_scene::NodeId>) -> (Vec<Value>, usize) {
+    let mut nodes = visible_meshes(o);
+    if let Some(id) = only
+        && !nodes.iter().any(|n| n.0 == id)
+        && let Some(m) = o.node_mesh(id)
+    {
+        nodes.push((id, m, o.world_matrix(id))); // a hidden node checked on request
+    }
+    let items: Vec<(&Mesh, Mat4)> = nodes.iter().map(|n| (n.1, n.2)).collect();
+    let pairs: Vec<ops::Overlap> = ops::coplanar_overlaps(&items)
+        .into_iter()
+        .filter(|ov| only.is_none_or(|id| nodes[ov.a.0].0 == id || nodes[ov.b.0].0 == id))
+        .collect();
+    let total = pairs.len();
+    let list = pairs
+        .into_iter()
+        .take(Z_FIGHTING_CAP)
+        .map(|ov| {
+            // the checked node first
+            let (a, b) = if only.is_some_and(|id| nodes[ov.b.0].0 == id && nodes[ov.a.0].0 != id) {
+                (ov.b, ov.a)
+            } else {
+                (ov.a, ov.b)
+            };
+            json!({
+                "node": o.node_name(nodes[a.0].0),
+                "face": a.1,
+                "other_node": o.node_name(nodes[b.0].0),
+                "other_face": b.1,
+                "area": mf_core::math::round4(ov.area * 1e4) / 1e4,
+            })
+        })
+        .collect();
+    (list, total)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateParams {
+    pub object: String,
+    /// Node to check (default: root).
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Check every visible mesh node of the object (node is then ignored).
+    #[serde(default)]
+    pub all_nodes: bool,
+    /// Look for z-fighting (default true).
+    #[serde(default = "yes")]
+    pub z_fighting: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn validate_mesh(ctx: &ToolContext, p: ValidateParams) -> ToolResult<ToolOutput> {
+    if p.all_nodes {
+        let (body, v) = ctx.engine.read(&p.object, |o| {
+            let mut nodes = Map::new();
+            let mut valid = true;
+            let mut issues = Vec::new();
+            for (id, mesh, _) in visible_meshes(o) {
+                let r = ops::validate(mesh);
+                valid &= r.valid;
+                for i in &r.issues {
+                    if !i.contains("boundary edge") {
+                        issues.push(format!("{}: {i}", o.node_name(id)));
+                    }
+                }
+                nodes.insert(
+                    o.node_name(id).to_string(),
+                    json!({ "valid": r.valid, "closed": r.closed, "issues": r.issues }),
+                );
+            }
+            let mut body = Map::new();
+            body.insert("valid".into(), json!(valid));
+            if p.z_fighting {
+                let (list, total) = z_fighting_json(o, None);
+                if total > 0 {
+                    issues.push(format!(
+                        "{total} z-fighting pair(s): offset one of the parts by 1-2 mm"
+                    ));
+                }
+                body.insert("z_fighting".into(), json!(list));
+                body.insert("z_fighting_count".into(), json!(total));
+            }
+            body.insert("issues".into(), json!(issues));
+            body.insert("nodes".into(), Value::Object(nodes));
+            Ok((body, o.version))
+        })?;
+        let mut m = resp(&p.object, None, v);
+        m.extend(body);
+        return Ok(ToolOutput::json(Value::Object(m)));
+    }
+    let ((r, zf), v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |o, id, mesh| {
+        let r = ops::validate(mesh);
+        let zf = p.z_fighting.then(|| z_fighting_json(o, Some(id)));
+        Ok((r, zf))
     })?;
     let mut m = resp(&p.object, Some(&node), v);
     if let Value::Object(body) = serde_json::to_value(&r).unwrap() {
         m.extend(body);
+    }
+    if let Some((list, total)) = zf {
+        if total > 0
+            && let Some(Value::Array(issues)) = m.get_mut("issues")
+        {
+            issues.push(json!(format!(
+                "{total} z-fighting pair(s) (coplanar overlapping faces): offset one of the parts by 1-2 mm"
+            )));
+        }
+        m.insert("z_fighting".into(), json!(list));
+        m.insert("z_fighting_count".into(), json!(total));
     }
     Ok(ToolOutput::json(Value::Object(m)))
 }

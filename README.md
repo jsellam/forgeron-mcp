@@ -2,9 +2,9 @@
 
 MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, built to be driven by LLM agents. It is a single native binary that serves the [Model Context Protocol](https://modelcontextprotocol.io) and a CLI. No GPU, display or system libraries are needed.
 
-Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders, and export glTF binary (`.glb`).
+Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
 
-> Status: milestone M7 (first release candidate): modeling, rendering, GLB export, history, persistence, pivots, picking, UVs, painting, daemon, CLI, multiple agents.
+> Status: milestone M9: modeling (including tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, edge selectors, parts placed on faces), rendering (orthographic views and perspective cameras, reference comparison with silhouettes), z-fighting checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets), daemon, CLI, multiple agents.
 
 ## Quick start (Claude Code, about 2 minutes)
 
@@ -96,6 +96,21 @@ meshforge tools extrude                    # a tool's options
 
 `meshforge run build.mf` runs a script with one command per line, without the `meshforge` prefix. `#` starts a comment, but a `#` directly followed by text is kept, so `--color #A0522D` works without quotes. The script stops at the first failing line unless you pass `--continue-on-error`.
 
+### Modeling guide
+
+[`docs/MODELING.md`](docs/MODELING.md) explains how to build an asset that matches its reference: silhouette-first block-out, shaping at vertex level, secondary details, checking against the reference, paint and export. It is built into the binary: agents read it with the `guide` tool, people with `meshforge guide` (overview and topics) or `meshforge guide blockout` (one topic).
+
+### Live preview in the browser
+
+```sh
+meshforge preview house                    # opens a three.js viewer in your browser
+meshforge preview --open false             # only print the URL
+```
+
+The page shows the model as `export_glb` would write it and reloads it whenever an object changes, so you can watch an agent work. Drag to orbit, right-drag to pan, scroll to zoom, `F` frames the model, `W` cycles the view modes (shaded, shaded with wireframe or polygon edges, wireframe, edges). The side panel sets the sun, sky and environment light, exposure and tone mapping, the cast shadow, the ground (solid, shadow only, none), SSAO (GTAO) and the grid; settings are remembered by the browser. The corner shows faces, triangles, vertices, and draw calls for the model and for the whole frame. Agents open the same page with the `preview` MCP tool.
+
+The viewer is served by the daemon on `127.0.0.1` under a random path, read-only, and only answers requests addressed to the loopback host. three.js is loaded from the jsDelivr CDN (pinned to 0.187.0), so the page needs internet access. Set `MESHFORGE_NO_BROWSER=1` to never launch a browser.
+
 ### The daemon
 
 The first CLI or MCP call starts the daemon in the background. It serves MCP over Streamable HTTP on `127.0.0.1` and exits after 30 idle minutes (`--idle-timeout`), saving the scene first.
@@ -170,6 +185,7 @@ Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split 
 - Edges are vertex pairs `[a, b]` (or edge IDs).
 - Every response carries the object `version`; mutating tools accept `expected_version`.
 - Errors are `{ "error": { "code", "message", "hint" } }`.
+- Overlapping parts never share a plane: when a part sits on or into another (trim on a body, a rail ending inside a post), its faces stick out or sit back by at least 1-2 mm. Coplanar overlapping faces flicker in game engines (z-fighting). Agents get this rule in the MCP instructions, `server_info` (`modeling_rules`) and the descriptions of the tools that place geometry.
 
 ## Tool overview
 
@@ -183,7 +199,7 @@ Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split 
 | Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
 | UV | `mark_seams`, `clear_seams`, `auto_seams`, `unwrap` (auto, seams, box, planar, cylinder), `pack_uvs`, `uv_stats`, `render_uvs` |
 | Paint | `set_paint_mode` (palette, texture), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `clear_paint`, `bake_texture`, `render_texture` |
-| Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point) |
+| Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point), `preview` (live three.js viewer in the browser) |
 | Export | `export_glb`, `export_scene_glb` |
 
 ## Development

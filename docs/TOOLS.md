@@ -4,19 +4,22 @@
 
 Every tool takes a JSON object. Object-scoped tools also accept `agent_id` (ownership, see `claim_object`); mutating ones accept `expected_version` (CONFLICT if the object changed). From the CLI, each tool is a subcommand: `meshforge <tool> <object> --param value` (see the README).
 
+**Modeling rule.** Parts that overlap must never share a plane: when a part sits on or into another (trim on a body, a rail ending inside a post, a bolt on a plate), make its faces stick out or sit back by at least 1-2 mm (about 1% of the part size). Coplanar overlapping faces flicker in game engines (z-fighting).
+
 ## Contents
 
-- **server**: [`server_info`](#server_info)
+- **server**: [`server_info`](#server_info), [`guide`](#guide)
 - **scene**: [`list_objects`](#list_objects), [`create_object`](#create_object), [`delete_object`](#delete_object), [`rename_object`](#rename_object), [`claim_object`](#claim_object), [`release_object`](#release_object), [`describe`](#describe)
-- **nodes**: [`add_node`](#add_node), [`instance_node`](#instance_node), [`make_unique`](#make_unique), [`remove_node`](#remove_node), [`rename_node`](#rename_node), [`reparent_node`](#reparent_node), [`set_transform`](#set_transform), [`set_visibility`](#set_visibility)
-- **primitives**: [`create_box`](#create_box), [`create_plane`](#create_plane), [`create_cylinder`](#create_cylinder), [`create_cone`](#create_cone), [`create_sphere`](#create_sphere)
-- **modeling**: [`extrude`](#extrude), [`inset`](#inset), [`bevel`](#bevel), [`loop_cut`](#loop_cut), [`subdivide`](#subdivide), [`move`](#move), [`rotate`](#rotate), [`scale`](#scale), [`mirror`](#mirror), [`delete`](#delete), [`merge_vertices`](#merge_vertices), [`add_vertices`](#add_vertices), [`add_face`](#add_face), [`flip_normals`](#flip_normals), [`set_shading`](#set_shading), [`mark_sharp`](#mark_sharp), [`clear_sharp`](#clear_sharp), [`set_group`](#set_group), [`remove_from_group`](#remove_from_group), [`delete_group`](#delete_group), [`list_groups`](#list_groups), [`get_geometry`](#get_geometry), [`validate_mesh`](#validate_mesh)
+- **nodes**: [`add_node`](#add_node), [`instance_node`](#instance_node), [`make_unique`](#make_unique), [`remove_node`](#remove_node), [`rename_node`](#rename_node), [`reparent_node`](#reparent_node), [`set_transform`](#set_transform), [`join_nodes`](#join_nodes), [`set_visibility`](#set_visibility)
+- **primitives**: [`create_box`](#create_box), [`create_plane`](#create_plane), [`create_cylinder`](#create_cylinder), [`create_cone`](#create_cone), [`create_sphere`](#create_sphere), [`create_torus`](#create_torus), [`create_tube`](#create_tube), [`lathe`](#lathe), [`sweep`](#sweep)
+- **modeling**: [`extrude`](#extrude), [`inset`](#inset), [`bevel`](#bevel), [`loop_cut`](#loop_cut), [`subdivide`](#subdivide), [`move`](#move), [`rotate`](#rotate), [`scale`](#scale), [`array`](#array), [`mirror`](#mirror), [`delete`](#delete), [`merge_vertices`](#merge_vertices), [`add_vertices`](#add_vertices), [`add_face`](#add_face), [`flip_normals`](#flip_normals), [`set_shading`](#set_shading), [`mark_sharp`](#mark_sharp), [`clear_sharp`](#clear_sharp), [`set_group`](#set_group), [`remove_from_group`](#remove_from_group), [`delete_group`](#delete_group), [`list_groups`](#list_groups), [`get_geometry`](#get_geometry), [`validate_mesh`](#validate_mesh)
 - **selection**: [`select_faces`](#select_faces)
+- **placement**: [`face_frame`](#face_frame), [`place_on_face`](#place_on_face)
 - **history**: [`checkpoint`](#checkpoint), [`rollback`](#rollback), [`undo`](#undo), [`redo`](#redo), [`list_checkpoints`](#list_checkpoints), [`delete_checkpoint`](#delete_checkpoint)
 - **pivots**: [`set_pivot`](#set_pivot), [`preview_pose`](#preview_pose)
 - **uv**: [`mark_seams`](#mark_seams), [`clear_seams`](#clear_seams), [`auto_seams`](#auto_seams), [`unwrap`](#unwrap), [`pack_uvs`](#pack_uvs), [`uv_stats`](#uv_stats), [`render_uvs`](#render_uvs)
-- **paint**: [`set_paint_mode`](#set_paint_mode), [`get_palette`](#get_palette), [`set_palette_color`](#set_palette_color), [`paint_faces`](#paint_faces), [`paint_group`](#paint_group), [`paint_gradient`](#paint_gradient), [`paint_noise`](#paint_noise), [`clear_paint`](#clear_paint), [`bake_texture`](#bake_texture), [`render_texture`](#render_texture)
-- **render**: [`render`](#render), [`render_ids`](#render_ids), [`pick_faces`](#pick_faces)
+- **paint**: [`set_paint_mode`](#set_paint_mode), [`get_palette`](#get_palette), [`set_palette_color`](#set_palette_color), [`paint_faces`](#paint_faces), [`paint_group`](#paint_group), [`paint_gradient`](#paint_gradient), [`paint_noise`](#paint_noise), [`paint_ramp`](#paint_ramp), [`paint_pattern`](#paint_pattern), [`paint_material`](#paint_material), [`set_finish`](#set_finish), [`clear_paint`](#clear_paint), [`bake_texture`](#bake_texture), [`render_texture`](#render_texture)
+- **render**: [`render`](#render), [`compare_reference`](#compare_reference), [`preview`](#preview), [`render_ids`](#render_ids), [`pick_faces`](#pick_faces)
 - **export**: [`export_glb`](#export_glb), [`export_scene_glb`](#export_scene_glb)
 
 ## Server
@@ -26,6 +29,14 @@ Every tool takes a JSON object. Object-scoped tools also accept `agent_id` (owne
 *read*. Return the server version, project directory, limits, coordinate conventions and the list of tools. Call this first. Conventions: meters, right-handed, +Y up, asset front faces +Z; rotations are Euler angles in degrees applied in XYZ order. Example: server_info {}
 
 No parameters.
+
+### guide
+
+*read*. Return the modeling guide: how to build an asset that matches its reference (silhouette-first block-out, shaping at vertex level, secondary details, checking against the reference, paint, export) and the mistakes to avoid. Without a topic: the principles, the workflow and the list of topics. Read it before modeling, and the topic of each stage when you reach it. Example: guide {}; guide {"topic":"blockout"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `topic` | string |  |  | Topic key (see the list returned without a topic), or "all" for the whole guide. |
 
 ## Scene
 
@@ -153,7 +164,7 @@ No parameters.
 
 ### set_transform
 
-*mutates*. Set a node's local transform (relative to its parent); omitted fields are unchanged. Rotation: Euler degrees, XYZ order. Example: set_transform {"object":"car","node":"door_left","rotation_deg":[0,-30,0]}
+*mutates*. Set a node's local transform (relative to its parent); omitted fields are unchanged. Rotation: Euler degrees, XYZ order. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: set_transform {"object":"car","node":"door_left","rotation_deg":[0,-30,0]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -162,6 +173,20 @@ No parameters.
 | `position` | [number; 3] |  |  | Translation [x, y, z] in the parent's space. |
 | `rotation_deg` | [number; 3] |  |  | Euler angles in degrees, XYZ order. |
 | `scale` | [number; 3] |  |  |  |
+
+### join_nodes
+
+*mutates*. Join nodes into one: their geometry moves into `target`'s mesh at the same place in the world (UVs, paint, smooth shading, groups, sharp edges and seams kept; mirrored instances are rewound to face outward), then the joined nodes are removed. Each mesh is one draw call once exported, so join the parts that never move on their own (a plate, its bolts and lights) into the node of the joint that carries them. Children that are not joined move under the target. Each joined node's faces form a group named after it. Procedural paint in local space (patterns, ramps) follows the target's axes afterwards. Example: join_nodes {"object":"robot","target":"forearm","exclude":["hand"]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `target` | string | yes |  | Node that receives the geometry; it keeps its name, transform and pivot. |
+| `nodes` | [string] |  |  | Nodes to join into the target (default: the target's descendants). |
+| `descendants` | boolean |  | `true` | Also join the descendants of the listed nodes (default true). |
+| `exclude` | [string] |  | `[]` | Nodes to leave out, with their subtrees: they stay separate nodes (moved under the target if their parent is joined). |
+| `include_hidden` | boolean |  | `false` | Also join hidden nodes (default false: hidden nodes stay separate). |
+| `name_groups` | boolean |  | `true` | Put the faces of each joined node in a group named after it, so they stay selectable (default true). |
 
 ### set_visibility
 
@@ -177,7 +202,7 @@ No parameters.
 
 ### create_box
 
-*mutates*. Add a box to a node's mesh, centered on `center`. Returns face roles: top (+Y), bottom (-Y), front (+Z), back (-Z), right (+X), left (-X). Example: create_box {"object":"house","size":[4,3,4]}
+*mutates*. Add a box to a node's mesh, centered on `center`. Returns face roles: top (+Y), bottom (-Y), front (+Z), back (-Z), right (+X), left (-X). `taper` narrows the top (pyramids, plinths, hoppers, lamp shades), `shear` slants it (sloped faces), `bevel` chamfers or rounds the outline edges. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_box {"object":"house","size":[4,3,4]}; create_box {"object":"table","node":"top","size":[1.2,0.04,0.8],"bevel":0.01,"bevel_segments":2}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -185,6 +210,10 @@ No parameters.
 | `node` | string |  |  | Node to add the geometry to (default: root). |
 | `size` | [number; 3] |  | `[1.0,1.0,1.0]` | Size [x, y, z] in meters (default [1,1,1]). |
 | `segments` | [integer; 3] |  |  | Segments per axis [x, y, z] (default [1,1,1]). |
+| `taper` | [number; 2] |  |  | Size factors of the top face relative to the bottom along X and Z (default [1,1]; [0.7,0.9] narrows the top). |
+| `shear` | [number; 2] |  |  | Offset of the top face relative to the bottom along X and Z in meters (slanted box, e.g. a sloped hull front). |
+| `bevel` | number |  |  | Chamfer (or round, with bevel_segments > 1) the 12 outline edges by this width in meters. Adds role `bevel`. |
+| `bevel_segments` | integer |  |  | Segments of the bevel profile (default 1 = flat chamfer). |
 | `center` | [number; 3] |  |  | Center in the node's local space (default [0,0,0]). |
 | `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
 | `group` | string |  |  | Add the created faces to this group. |
@@ -192,7 +221,7 @@ No parameters.
 
 ### create_plane
 
-*mutates*. Add a flat grid in the XZ plane facing +Y. Returns role `faces`. Example: create_plane {"object":"ground","size":[10,10],"subdivisions":[4,4]}
+*mutates*. Add a flat grid in the XZ plane facing +Y. Returns role `faces`. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_plane {"object":"ground","size":[10,10],"subdivisions":[4,4]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -207,7 +236,7 @@ No parameters.
 
 ### create_cylinder
 
-*mutates*. Add a cylinder along local Y (rotate with rotation_deg, e.g. [0,0,90] for a wheel axle along X). Returns roles top_cap, bottom_cap, sides. Example: create_cylinder {"object":"cart","node":"wheel_fl","parent":"cart","radius":0.3,"height":0.15,"segments":16,"rotation_deg":[0,0,90]}
+*mutates*. Add a cylinder along local Y (rotate with rotation_deg, e.g. [0,0,90] for a wheel axle along X). Returns roles top_cap, bottom_cap, sides (and bevel when `bevel` chamfers the cap edges). Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_cylinder {"object":"cart","node":"wheel_fl","parent":"cart","radius":0.3,"height":0.15,"segments":16,"rotation_deg":[0,0,90]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -217,6 +246,8 @@ No parameters.
 | `height` | number | yes |  | Height along local Y. |
 | `segments` | integer |  | `16` | Number of sides (3-256, default 16). |
 | `caps` | boolean |  | `true` | Close the ends with n-gon caps (default true). |
+| `bevel` | number |  |  | Chamfer (or round, with bevel_segments > 1) the cap edges by this width in meters. Adds role `bevel`. |
+| `bevel_segments` | integer |  |  | Segments of the bevel profile (default 1 = flat chamfer). |
 | `center` | [number; 3] |  |  | Center in the node's local space (default [0,0,0]). |
 | `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
 | `group` | string |  |  | Add the created faces to this group. |
@@ -224,7 +255,7 @@ No parameters.
 
 ### create_cone
 
-*mutates*. Add a cone (radius_top=0) or frustum along local Y. Returns roles bottom_cap, top_cap (frustum only), sides. Example: create_cone {"object":"tree","radius_bottom":1,"height":2,"segments":8,"center":[0,2,0]}
+*mutates*. Add a cone (radius_top=0) or frustum along local Y. Returns roles bottom_cap, top_cap (frustum only), sides. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_cone {"object":"tree","radius_bottom":1,"height":2,"segments":8,"center":[0,2,0]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -241,7 +272,7 @@ No parameters.
 
 ### create_sphere
 
-*mutates*. Add a UV sphere. Returns roles faces, top_pole_faces, bottom_pole_faces. Example: create_sphere {"object":"ball","radius":0.5,"segments":16,"rings":8}
+*mutates*. Add a UV sphere. Returns roles faces, top_pole_faces, bottom_pole_faces. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_sphere {"object":"ball","radius":0.5,"segments":16,"rings":8}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -252,6 +283,75 @@ No parameters.
 | `rings` | integer |  | `8` | Divisions from pole to pole (2-256, default 8). |
 | `center` | [number; 3] |  |  | Center in the node's local space (default [0,0,0]). |
 | `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
+| `group` | string |  |  | Add the created faces to this group. |
+| `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
+
+### create_torus
+
+*mutates*. Add a torus (ring) around local Y: tires, rims, handles, pipe bends. Returns role faces. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_torus {"object":"cart","node":"tire","parent":"cart","major_radius":0.3,"minor_radius":0.08,"rotation_deg":[0,0,90]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `major_radius` | number | yes |  | Distance from the center to the middle of the ring (meters). |
+| `minor_radius` | number | yes |  | Radius of the ring's cross-section (meters, smaller than major_radius). |
+| `segments` | integer |  | `16` | Divisions around local Y (3-256, default 16). |
+| `sides` | integer |  | `8` | Divisions around the cross-section (3-128, default 8). |
+| `center` | [number; 3] |  |  | Center in the node's local space (default [0,0,0]). |
+| `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
+| `group` | string |  |  | Add the created faces to this group. |
+| `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
+
+### create_tube
+
+*mutates*. Add a hollow cylinder along local Y: pipes, rings, collars, flower pots, wheel rims. Returns roles outer, inner, top, bottom. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: create_tube {"object":"plumbing","node":"pipe","outer_radius":0.05,"inner_radius":0.04,"height":1.2,"segments":12,"rotation_deg":[0,0,90]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `outer_radius` | number | yes |  |  |
+| `inner_radius` | number | yes |  | Radius of the hole (smaller than outer_radius). |
+| `height` | number | yes |  | Height along local Y. |
+| `segments` | integer |  | `16` | Number of sides (3-256, default 16). |
+| `center` | [number; 3] |  |  | Center in the node's local space (default [0,0,0]). |
+| `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
+| `group` | string |  |  | Add the created faces to this group. |
+| `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
+
+### lathe
+
+*mutates*. Revolve a profile of [radius, y] points around local Y (surface of revolution): barrels, wheels with hubs, bottles, domes, knobs, vases. Normals face outward whatever the profile's direction. Returns roles sides, start_cap, end_cap. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: lathe {"object":"barrel","profile":[[0.30,0],[0.36,0.4],[0.30,0.8]],"segments":12}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `profile` | [[number; 2]] | yes |  | Profile points [radius, y] (radius >= 0; a point with radius 0 closes the shape on the axis), drawn in order. |
+| `segments` | integer |  | `16` | Divisions around local Y (3-256, default 16). |
+| `angle_deg` | number |  | `360.0` | Revolution angle in degrees (default 360; less leaves the shape open). |
+| `closed` | boolean |  | `false` | Connect the last profile point back to the first (rings, hollow shapes). |
+| `caps` | boolean |  | `true` | Close open ends that are off the axis with n-gon caps (default true). |
+| `center` | [number; 3] |  |  | Center in the node's local space (default [0,0,0]). |
+| `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
+| `group` | string |  |  | Add the created faces to this group. |
+| `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
+
+### sweep
+
+*mutates*. Sweep a cross-section along a path: moldings and trims, handrails, arches and frames, straps and bands, cables, pipes, belts and rims (closed path). Profile x runs along the path's side and y along `up`; corners are mitered so the thickness stays even. For a planar path, `up` defaults to the plane normal: an arch in the XY plane with {"rect":[thickness, width]} gets its width along Z. Returns roles sides, start_cap, end_cap, plus `up` and the first frame. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: sweep {"object":"doorway","node":"arch","profile":{"rect":[0.15,0.3]},"path":{"arc":{"center":[0,2,0],"radius":0.6,"plane":"xy","start_deg":0,"end_deg":180}}}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `profile` | [[number; 2]] \| object | yes |  | Cross-section: [[x,y],...] points, {"rect":[w,h]} or {"circle":{"radius":r,"segments":n}}. |
+| `path` | [[number; 3]] \| object | yes |  | Path: [[x,y,z],...] points, or {"arc":{"center":[0,1,0],"radius":0.5,"plane":"xy","start_deg":0,"end_deg":180,"segments":12}}. |
+| `closed` | boolean |  | `false` | Join the end of the path to its start (loops such as rims, belts or frames). No caps then. |
+| `up` | [number; 3] |  |  | Direction the profile's y axis leans toward (default: the plane normal of a planar path, else +Y). |
+| `scales` | [number] |  |  | Profile scale at each path point (same count as the path), for tapering. |
+| `caps` | boolean |  | `true` | Cap the ends of an open path (default true). |
 | `group` | string |  |  | Add the created faces to this group. |
 | `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
 
@@ -287,13 +387,13 @@ No parameters.
 
 ### bevel
 
-*mutates*. Bevel (chamfer or round) edges by `width`; segments > 1 rounds them. Edges are vertex pairs [[a,b],...]. Returns faces_created and caps. Example: bevel {"object":"crate","edges":[[0,1],[1,2]],"width":0.05,"segments":2}
+*mutates*. Bevel (chamfer or round) edges by `width`; segments > 1 rounds them. Edges are vertex pairs [[a,b],...], edge IDs, or an edge selector such as {"sharper_than":30} (every hard edge), {"border_of":{"group":"lid"}}, {"parallel_to":{"axis":[0,1,0]}} combined with all_of / any_of / not. Returns faces_created and caps. Example: bevel {"object":"crate","edges":{"sharper_than":30},"width":0.03}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
-| `edges` | [[integer; 2] \| integer] \| string | yes |  | Edges to bevel. |
+| `edges` | [[integer; 2] \| integer] \| string \| object | yes |  | Edges to bevel. |
 | `width` | number | yes |  | Distance the new edges slide along adjacent edges (meters). |
 | `segments` | integer |  | `1` | Number of segments of the rounded profile (default 1 = chamfer). |
 | `group` | string |  |  | Add the new faces to this group. |
@@ -323,7 +423,7 @@ No parameters.
 
 ### move
 
-*mutates*. Move vertices (of selected faces, or listed) by `offset`, or move their bounds center `to` a point. Space local (default) or world. Example: move {"object":"house","selector":{"group":"roof"},"offset":[0,0.5,0]}
+*mutates*. Move vertices (of selected faces, or listed) by `offset`, or move their bounds center `to` a point. Space local (default) or world. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: move {"object":"house","selector":{"group":"roof"},"offset":[0,0.5,0]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -363,6 +463,20 @@ No parameters.
 | `pivot` | "selection_center" \| "node_origin" \| [number; 3] |  |  | "selection_center" (default), "node_origin" or a point [x,y,z]. |
 | `space` | "local" \| "world" |  | `"local"` | Coordinate space of a parameter. |
 
+### array
+
+*mutates*. Copy faces several times in the same mesh: linearly (`offset` per step) or around an axis (`radial`). `count` includes the original. Copies keep paint, UVs, groups and sharp/seam flags. Use it for fence posts, stairs, shelves, columns, windows along a facade, spokes or teeth around a hub. Returns copies (faces per copy). Example: array {"object":"fence","node":"posts","count":6,"offset":[0.8,0,0]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `selector` | object \| string \| [integer] \| integer |  |  | Faces to copy (default: the whole mesh). |
+| `count` | integer | yes |  | Total number of instances including the original (2-256). |
+| `offset` | [number; 3] |  |  | Linear array: offset between consecutive copies, in the node's local space (meters). |
+| `radial` | object |  |  | Radial array around an axis. |
+| `group` | string |  |  | Add the copies' faces to this group. |
+
 ### mirror
 
 *mutates*. Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. Example: mirror {"object":"car","node":"body","axis":"x"}
@@ -384,7 +498,7 @@ No parameters.
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
 | `faces` | object \| string \| [integer] \| integer |  |  | Faces to delete (vertices/edges left unused are removed too). |
-| `edges` | [[integer; 2] \| integer] \| string |  |  | Edges to delete, with the faces using them. |
+| `edges` | [[integer; 2] \| integer] \| string \| object |  |  | Edges to delete, with the faces using them. |
 | `vertices` | string \| [integer] \| integer |  |  | Vertices to delete, with the faces using them. |
 
 ### merge_vertices
@@ -401,7 +515,7 @@ No parameters.
 
 ### add_vertices
 
-*mutates*. Add loose vertices (node-local positions); connect them with add_face. Example: add_vertices {"object":"sign","positions":[[0,0,0],[1,0,0],[1,1,0]]}
+*mutates*. Add loose vertices (node-local positions); connect them with add_face. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: add_vertices {"object":"sign","positions":[[0,0,0],[1,0,0],[1,1,0]]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -444,13 +558,13 @@ No parameters.
 
 ### mark_sharp
 
-*mutates*. Mark edges sharp (they split smooth shading). Example: mark_sharp {"object":"car","node":"body","edges":[[3,7]]}
+*mutates*. Mark edges sharp (they split smooth shading). Edges are vertex pairs, edge IDs or an edge selector. Example: mark_sharp {"object":"car","node":"body","edges":{"sharper_than":40}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
-| `edges` | [[integer; 2] \| integer] \| string | yes |  | Edges: an array of vertex pairs [[a,b],...] (preferred), an array of edge IDs, or an edge-ID list string "5-9" |
+| `edges` | [[integer; 2] \| integer] \| string \| object | yes |  | Edges: an array of vertex pairs [[a,b],...], an array of edge IDs, an edge-ID list string "5-9", or an edge selector object: {"sharper_than":30} \| {"boundary":true} \| {"all":true} \| {"of_faces":<face selector>} \| {"border_of":<face selector>} \| {"parallel_to":{"axis":[0,1,0],"max_angle_deg":10,"space":"world"}} \| {"flag":"sharp"\|"seam"} \| {"position":{"axis":"y","min":0.5}} \| {"edges":[[a,b],...]} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}} |
 
 ### clear_sharp
 
@@ -460,7 +574,7 @@ No parameters.
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
-| `edges` | [[integer; 2] \| integer] \| string | yes |  | Edges: an array of vertex pairs [[a,b],...] (preferred), an array of edge IDs, or an edge-ID list string "5-9" |
+| `edges` | [[integer; 2] \| integer] \| string \| object | yes |  | Edges: an array of vertex pairs [[a,b],...], an array of edge IDs, an edge-ID list string "5-9", or an edge selector object: {"sharper_than":30} \| {"boundary":true} \| {"all":true} \| {"of_faces":<face selector>} \| {"border_of":<face selector>} \| {"parallel_to":{"axis":[0,1,0],"max_angle_deg":10,"space":"world"}} \| {"flag":"sharp"\|"seam"} \| {"position":{"axis":"y","min":0.5}} \| {"edges":[[a,b],...]} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}} |
 
 ### set_group
 
@@ -517,12 +631,14 @@ No parameters.
 
 ### validate_mesh
 
-*read*. Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out. Example: validate_mesh {"object":"house"}
+*read*. Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out, and z_fighting: coplanar faces facing the same way that overlap, inside the node or against the object's other visible nodes (they flicker in engines; move one part 1-2 mm). With all_nodes=true, checks every visible mesh node in one call. Example: validate_mesh {"object":"house","node":"roof"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `node` | string |  |  |  |
+| `node` | string |  |  | Node to check (default: root). |
+| `all_nodes` | boolean |  | `false` | Check every visible mesh node of the object (node is then ignored). |
+| `z_fighting` | boolean |  | `true` | Look for z-fighting (default true). |
 
 ## Selection
 
@@ -535,6 +651,44 @@ No parameters.
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
 | `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
+
+## Placement
+
+### face_frame
+
+*read*. Describe faces in their own frame, in world space: origin (center of the face), n (out of the face), v (up on the face: world +Y projected on it; -Z for top faces, +Z for bottom faces, like the orthographic views), u = right, and size [along u, along v]. place_on_face positions are in this frame. Example: face_frame {"object":"house","node":"walls","faces":{"normal":{"direction":[1,0,0]}}}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `faces` | object \| string \| [integer] \| integer | yes |  | Faces to describe (at most 64). |
+
+### place_on_face
+
+*mutates*. Put parts (box, cylinder, cone, sphere) on faces, oriented by each face's frame (see face_frame): knobs on drawers, studs or screws in the corners of a panel, a row of windows, buttons on a device, feet under furniture, a raised panel or a handle centered on a door. Position with `anchor` (center, top, bottom, left, right, top_left, ...; parts stay `margin` inside the face) plus `at` [u, v], or repeat with `pattern` (corners, grid, row, column, perimeter). Parts sink 1 mm into the face (no z-fighting). Each selected face gets the pattern. Returns faces_created and the world position of each part.  Example: place_on_face {"object":"cabinet","node":"doors","faces":{"normal":{"direction":[0,0,1]}},"shape":"cylinder","radius":0.015,"height":0.02,"segments":6,"bevel":0.003,"pattern":"corners","margin":0.02,"target_node":"screws","group":"metal"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | Node owning the faces (default: root). |
+| `faces` | object \| string \| [integer] \| integer | yes |  | Faces to place parts on (each selected face gets the pattern). |
+| `shape` | "box" \| "cylinder" \| "cone" \| "sphere" | yes |  |  |
+| `size` | [number; 3] |  |  | Box size [width along u, height along v, depth out of the face] in meters. |
+| `radius` | number |  |  | Radius of cylinders, cones and spheres. |
+| `radius_top` | number |  |  | Top radius of cones (default 0 = pointed). |
+| `height` | number |  |  | Height out of the face for cylinders and cones. |
+| `segments` | integer |  |  | Sides of cylinders and cones (default 16; 6 gives a hexagonal prism) and of spheres (default 12). |
+| `bevel` | number |  |  | Chamfer of box and cylinder edges (meters). |
+| `anchor` | "center" \| "top" \| "bottom" \| "left" \| "right" \| "top_left" \| "top_right" \| "bottom_left" \| "bottom_right" \| null |  |  | Where on the face (default center). Anchors keep the whole part inside the face, `margin` from its border. |
+| `at` | [number; 2] |  |  | Extra offset [u, v] in meters from the anchor (u = right, v = up, as when looking at the face). |
+| `margin` | number |  |  | Free space between the parts and the face's border (meters, default 0). |
+| `pattern` | "single" \| "corners" \| object |  |  | "single" (default), "corners", {"grid":[nu,nv]}, {"row":n}, {"column":n} or {"perimeter":spacing}. |
+| `spin_deg` | number |  |  | Rotation of the part around the face normal (degrees, counter-clockwise). |
+| `sink` | number |  |  | How far the part sinks into the face so its base never shares the face's plane (default 1 mm, at most a quarter of its depth). |
+| `target_node` | string |  |  | Node receiving the parts (default: `node`). Created under `parent` if missing. |
+| `parent` | string |  |  | Parent for a new target_node (default: `node`). |
+| `group` | string |  |  | Add the parts' faces to this group (paint them with paint_group). |
 
 ## History
 
@@ -628,7 +782,7 @@ No parameters.
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
-| `edges` | [[integer; 2] \| integer] \| string | yes |  | Edges: an array of vertex pairs [[a,b],...] (preferred), an array of edge IDs, or an edge-ID list string "5-9" |
+| `edges` | [[integer; 2] \| integer] \| string \| object | yes |  | Edges: an array of vertex pairs [[a,b],...], an array of edge IDs, an edge-ID list string "5-9", or an edge selector object: {"sharper_than":30} \| {"boundary":true} \| {"all":true} \| {"of_faces":<face selector>} \| {"border_of":<face selector>} \| {"parallel_to":{"axis":[0,1,0],"max_angle_deg":10,"space":"world"}} \| {"flag":"sharp"\|"seam"} \| {"position":{"axis":"y","min":0.5}} \| {"edges":[[a,b],...]} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}} |
 
 ### clear_seams
 
@@ -638,7 +792,7 @@ No parameters.
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
-| `edges` | [[integer; 2] \| integer] \| string | yes |  | Edges: an array of vertex pairs [[a,b],...] (preferred), an array of edge IDs, or an edge-ID list string "5-9" |
+| `edges` | [[integer; 2] \| integer] \| string \| object | yes |  | Edges: an array of vertex pairs [[a,b],...], an array of edge IDs, an edge-ID list string "5-9", or an edge selector object: {"sharper_than":30} \| {"boundary":true} \| {"all":true} \| {"of_faces":<face selector>} \| {"border_of":<face selector>} \| {"parallel_to":{"axis":[0,1,0],"max_angle_deg":10,"space":"world"}} \| {"flag":"sharp"\|"seam"} \| {"position":{"axis":"y","min":0.5}} \| {"edges":[[a,b],...]} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}} |
 
 ### auto_seams
 
@@ -700,12 +854,12 @@ No parameters.
 
 ### set_paint_mode
 
-*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient / paint_noise become available; palette colors carry over. Back to palette, each face takes its color at its center. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024}
+*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients and noise). |
+| `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes). |
 | `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). |
 | `padding_px` | integer |  |  | Border dilation when baking, in pixels (default 4). |
 
@@ -780,6 +934,70 @@ No parameters.
 | `scale` | number | yes |  | Feature size in meters. |
 | `seed` | integer |  | `0` | Noise seed (default 0). |
 
+### paint_ramp
+
+*mutates*. Texture mode: organic noise mapped through 2-8 colors (dark to light), feature size `scale` in meters; `stretch` elongates it per axis, `warp` swirls it. Use hue-shifted colors (cool darks, warm lights) for a hand-painted look. Example: paint_ramp {"object":"rock","selector":{"all":true},"colors":["#4A4A5A","#7A7268","#A89C84"],"scale":0.4,"warp":0.4}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
+| `colors` | [string] | yes |  | 2-8 colors, from the noise's low values to its high values. |
+| `scale` | number | yes |  | Feature size in meters. |
+| `stretch` | [number; 3] |  |  | Feature size multiplier per axis [x, y, z] (e.g. [4, 1, 1] for grain along x; default [1, 1, 1]). |
+| `warp` | number |  |  | Domain warp, 0-1 (organic swirls; default 0). |
+| `seed` | integer |  | `0` |  |
+| `space` | "world" \| "local" |  | `"local"` | "local" (default: the node's axes, the pattern follows the part) or "world". |
+
+### paint_pattern
+
+*mutates*. Texture mode: procedural pattern projected on each face: bricks, tiles, planks or cells (stones), cells of `size` meters separated by `gap` joints, each cell a color from `colors`, with `grain` inside. Follows the node (space local) unless space="world". Example: paint_pattern {"object":"crate","selector":{"all":true},"pattern":"planks","size":[1.2,0.15],"colors":["#7A4E28","#8B5A2B","#9C6A38"],"grain":0.35}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
+| `pattern` | "bricks" \| "tiles" \| "planks" \| "cells" | yes |  | "bricks", "tiles", "planks" or "cells" (Voronoi stones / scales). |
+| `size` | [number; 2] | yes |  | Cell size [length along `axis`, height] in meters (cells: spacing = size[0]). |
+| `colors` | [string] | yes |  | 1-8 colors; each cell picks one along this ramp. |
+| `gap` | number |  |  | Joint width in meters (default 0.02). |
+| `gap_color` | string |  |  | Joint color (default: the first color, darkened). |
+| `grain` | number |  |  | Variation inside each cell, 0-1 (wood grain, speckles; default 0.15). |
+| `offset` | number |  |  | Row offset as a fraction of the cell length (bricks default 0.5, tiles 0; planks are staggered randomly). |
+| `axis` | string \| [number; 3] |  |  | Direction the cells are long along: "x", "y", "z" or a vector (default "x"). |
+| `seed` | integer |  | `0` |  |
+| `space` | "world" \| "local" |  | `"local"` | "local" (default) or "world" (lines up across several nodes). |
+
+### paint_material
+
+*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
+| `preset` | string | yes |  | wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal or fabric. |
+| `base` | string |  |  | Main color; the preset derives its shades from it (default: the preset's own). |
+| `scale` | number |  |  | Multiplier of every size in the preset (planks, bricks, edge width, AO radius; default 1). |
+| `seed` | integer |  | `0` |  |
+
+### set_finish
+
+*mutates*. Texture mode: hand-painted finishes baked over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity), `ao` (darker recesses and contacts), `variation` (slow hue/value drift). Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | With neither node nor selector: set the object defaults. With node (and/or selector): override those faces only. |
+| `selector` | object \| string \| [integer] \| integer |  |  |  |
+| `edges` | object |  |  |  |
+| `ao` | object |  |  |  |
+| `variation` | object |  |  |  |
+| `reset` | boolean |  | `false` | Back to the defaults first (object: all finishes off; faces: drop their overrides). |
+
 ### clear_paint
 
 *mutates*. Remove paint from faces (default: all faces of the node). Example: clear_paint {"object":"house","selector":{"group":"roof"}}
@@ -807,13 +1025,14 @@ No parameters.
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
+| `channel` | "color" \| "edges" \| "ao" |  | `"color"` | "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode). |
 | `show_islands` | boolean |  | `true` | Outline UV islands (texture mode, default true). |
 
 ## Render
 
 ### render
 
-*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. Overlays: edges (default on), seams, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. Example: render {"object":"house","overlays":{"pivots":true}}
+*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. Overlays: edges (default on), seams, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -823,6 +1042,33 @@ No parameters.
 | `cell_size` | integer |  |  | Pixel size of each view (128-1024, default 256). |
 | `overlays` | object |  |  |  |
 | `region` | object |  |  | Zoom into part of one view instead. |
+| `camera` | "three_quarter" \| "three_quarter_left" \| "three_quarter_back" \| "three_quarter_back_left" \| "low" \| object |  |  | Perspective camera instead of orthographic views: a preset ("three_quarter", "three_quarter_left", "three_quarter_back", "three_quarter_back_left", "low") or {"yaw_deg":35,"pitch_deg":25,"fov_deg":35,"zoom":1}. Shows the object as a reference picture would. |
+| `cameras` | ["three_quarter" \| "three_quarter_left" \| "three_quarter_back" \| "three_quarter_back_left" \| "low" \| object] |  |  | Several perspective cameras composed in one image (up to 6, three per row). |
+| `aspect` | number |  |  | Camera renders: width / height of each image (default 4/3). cell_size is then the long side (128-2048, default 768). |
+
+### compare_reference
+
+*read*. Put a reference picture (PNG/JPEG) next to a perspective render of the object with the same aspect ratio. Pick the camera that matches the reference's point of view (yaw: 0 = front, 90 = right side, -90 = left side; pitch > 0 = from above) and adjust until the two line up. When the reference has a plain background, a third panel compares silhouettes after aligning their bounding boxes: red = in the reference but missing from the model, blue = extra in the model; `silhouette` reports IoU, both aspect ratios and the regions that differ most. Then list the differences you see (missing parts, proportions, colors, details on each visible face) and fix them one by one. Example: compare_reference {"object":"chair","reference":"refs/chair.jpg","camera":{"yaw_deg":-30,"pitch_deg":20}}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | Render only this node's subtree (default: whole object). |
+| `reference` | string | yes |  | Reference picture (PNG or JPEG), relative to the project directory or absolute. |
+| `camera` | "three_quarter" \| "three_quarter_left" \| "three_quarter_back" \| "three_quarter_back_left" \| "low" \| object |  |  | Camera matching the reference's point of view (default "three_quarter"); see render.camera. |
+| `size` | integer |  |  | Long side of each panel in pixels (128-2048, default 768). |
+| `edges` | boolean |  | `false` | Draw edges on the render (default false, to look like the reference). |
+| `silhouette` | boolean |  | `true` | Compare silhouettes when the reference has a plain background (default true). |
+| `ignore_shadows` | boolean |  | `true` | Treat the reference's soft shadows (background color darkened, without hue) as background (default true). Turn off for grey or white subjects. |
+
+### preview
+
+*read*. Open a live 3D preview in the web browser (three.js): orbit with the mouse, a side panel for lighting, ground, cast shadows, SSAO and wireframe, and the draw call, face and triangle counts. The page follows the scene: it reloads the model whenever the object changes. It is for the human watching; agents should keep using render to see the result. Example: preview {"object":"house"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string |  |  | Object to show first (default: the first object; the page can switch to any object or to all of them). |
+| `open` | boolean |  | `true` | Open the page in the default web browser (default true). With false, only the URL is returned. |
 
 ### render_ids
 
@@ -858,7 +1104,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors. Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents only with tangents=true, for a normal map added later). Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -866,6 +1112,7 @@ No parameters.
 | `path` | string | yes |  | Output path (.glb). Relative paths are resolved against the project directory. |
 | `texture_filter` | "linear" \| "nearest" |  |  | Texture sampling: "linear" (default) or "nearest" (crisp pixel art / palettes). |
 | `include_hidden` | boolean |  | `false` | Include hidden nodes (default false). |
+| `tangents` | boolean |  | `false` | Write MikkTSpace tangents (default false). Only a normal map uses them, and MeshForge exports none: enable this if you add one in your engine. |
 | `allow_outside_project` | boolean |  | `false` | Allow writing outside the project directory (default false). |
 
 ### export_scene_glb
@@ -877,5 +1124,6 @@ No parameters.
 | `path` | string | yes |  |  |
 | `objects` | [string] |  |  | Objects to export (default: all), placed side by side along +X. |
 | `texture_filter` | "linear" \| "nearest" |  |  |  |
+| `tangents` | boolean |  | `false` | Write MikkTSpace tangents (default false). Only a normal map uses them, and MeshForge exports none: enable this if you add one in your engine. |
 | `allow_outside_project` | boolean |  | `false` |  |
 

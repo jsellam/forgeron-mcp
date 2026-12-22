@@ -11,6 +11,9 @@ mf-core.workspace = true
 mf-scene.workspace = true
 glam.workspace = true
 png = "0.18"
+rayon.workspace = true
+serde.workspace = true
+schemars.workspace = true
 
 [lints]
 workspace = true

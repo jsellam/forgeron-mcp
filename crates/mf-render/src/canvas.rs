@@ -102,12 +102,15 @@ impl Canvas {
     }
 }
 
-/// A projected vertex: screen x, y (pixels) and depth (smaller = nearer).
+/// A projected vertex: screen x, y (pixels), depth (smaller = nearer) and `w`,
+/// the view depth used for perspective-correct interpolation (1 in orthographic
+/// views).
 #[derive(Debug, Clone, Copy)]
 pub struct SVert {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    pub w: f32,
 }
 
 #[inline]
@@ -173,6 +176,7 @@ where
         if is_top_left(v[2], v[0]) { 0.0 } else { -1e-7 },
         if is_top_left(v[0], v[1]) { 0.0 } else { -1e-7 },
     ];
+    let persp = v.iter().any(|p| (p.w - 1.0).abs() > 1e-6);
     for y in min_y..=max_y {
         let py = y as f32 + 0.5;
         for x in min_x..=max_x {
@@ -184,7 +188,13 @@ where
             if !(inside(w0, bias[0]) && inside(w1, bias[1]) && inside(w2, bias[2])) {
                 continue;
             }
-            let (b0, b1, b2) = (w0 / area, w1 / area, w2 / area);
+            let (mut b0, mut b1, mut b2) = (w0 / area, w1 / area, w2 / area);
+            if persp {
+                // Perspective-correct weights: interpolate attribute/w and 1/w.
+                let (q0, q1, q2) = (b0 / v[0].w, b1 / v[1].w, b2 / v[2].w);
+                let sum = q0 + q1 + q2;
+                (b0, b1, b2) = (q0 / sum, q1 / sum, q2 / sum);
+            }
             let z = b0 * v[0].z + b1 * v[1].z + b2 * v[2].z;
             let i = (y as u32 * cv.w + x as u32) as usize;
             if z >= cv.depth[i] {
@@ -264,16 +274,19 @@ mod tests {
                 x: 2.0,
                 y: 2.0,
                 z: 0.5,
+                w: 1.0,
             };
             let b = SVert {
                 x: 30.0,
                 y: 2.0,
                 z: 0.5,
+                w: 1.0,
             };
             let c = SVert {
                 x: 2.0,
                 y: 30.0,
                 z: 0.5,
+                w: 1.0,
             };
             let tri = if flip { [a, c, b] } else { [a, b, c] };
             let mut near = [0.0f32; 3];

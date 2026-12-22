@@ -35,6 +35,10 @@ pub struct ExportParams {
     /// Include hidden nodes (default false).
     #[serde(default)]
     pub include_hidden: bool,
+    /// Write MikkTSpace tangents (default false). Only a normal map uses them, and MeshForge exports none:
+    /// enable this if you add one in your engine.
+    #[serde(default)]
+    pub tangents: bool,
     /// Allow writing outside the project directory (default false).
     #[serde(default)]
     pub allow_outside_project: bool,
@@ -49,6 +53,10 @@ pub struct ExportSceneParams {
     pub objects: Option<Vec<String>>,
     #[serde(default)]
     pub texture_filter: FilterParam,
+    /// Write MikkTSpace tangents (default false). Only a normal map uses them, and MeshForge exports none:
+    /// enable this if you add one in your engine.
+    #[serde(default)]
+    pub tangents: bool,
     #[serde(default)]
     pub allow_outside_project: bool,
 }
@@ -62,8 +70,8 @@ pub fn tools() -> Vec<ToolSpec> {
             "export",
             Read,
             Object,
-            "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors. \
-Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+            "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
+(tangents only with tangents=true, for a normal map added later). Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
         ToolSpec::new(
@@ -219,6 +227,7 @@ fn do_export(
     include_hidden: bool,
     filter: FilterParam,
     side_by_side: bool,
+    tangents: bool,
 ) -> ToolResult<(Vec<u8>, mf_export::ExportStats)> {
     let mut nodes = Vec::new();
     let mut meshes: Vec<(MeshId, &Object)> = Vec::new();
@@ -297,7 +306,7 @@ fn do_export(
         roots,
         meshes: export_meshes,
         materials,
-        tangents: true,
+        tangents,
     };
     Ok(write_glb(&scene))
 }
@@ -311,7 +320,7 @@ fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
                 o.name
             )));
         }
-        let (b, s) = do_export(&[o], p.include_hidden, p.texture_filter, false)?;
+        let (b, s) = do_export(&[o], p.include_hidden, p.texture_filter, false, p.tangents)?;
         Ok((b, s, o.version))
     })?;
     write_atomic(&path, &bytes)?;
@@ -339,11 +348,74 @@ fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolO
         .map(|a| a.read().unwrap_or_else(|e| e.into_inner()))
         .collect();
     let objs: Vec<&Object> = guards.iter().map(|g| &**g).collect();
-    let (bytes, stats) = do_export(&objs, false, p.texture_filter, true)?;
+    let (bytes, stats) = do_export(&objs, false, p.texture_filter, true, p.tangents)?;
     drop(guards);
     write_atomic(&path, &bytes)?;
     Ok(ToolOutput::json(json!({
         "objects": names, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "triangles": stats.triangles,
     })))
+}
+
+/// What the web preview shows: a GLB built in memory, as `export_glb` would write it
+/// (one object), or as `export_scene_glb` (several, side by side).
+pub struct PreviewGlb {
+    pub bytes: Vec<u8>,
+    /// `(object, version)` of each exported object.
+    pub versions: Vec<(String, u64)>,
+    /// Polygon faces (MeshForge faces, before triangulation) of the visible nodes.
+    pub faces: usize,
+    pub triangles: usize,
+    pub vertices: usize,
+}
+
+/// Build the preview GLB of `objects` (empty: every object). Hidden nodes are left out.
+pub fn preview_glb(engine: &crate::Engine, objects: &[String]) -> ToolResult<PreviewGlb> {
+    let names = if objects.is_empty() {
+        engine.object_names()
+    } else {
+        objects.to_vec()
+    };
+    if names.is_empty() {
+        return Err(ToolError::invalid("there are no objects to show"));
+    }
+    let arcs = names
+        .iter()
+        .map(|n| engine.object(n))
+        .collect::<ToolResult<Vec<_>>>()?;
+    let guards: Vec<_> = arcs
+        .iter()
+        .map(|a| a.read().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let objs: Vec<&Object> = guards
+        .iter()
+        .map(|g| &**g)
+        .filter(|o| o.face_count() > 0)
+        .collect();
+    let versions = guards.iter().map(|g| (g.name.clone(), g.version)).collect();
+    if objs.is_empty() {
+        return Err(
+            ToolError::invalid("nothing to show yet: the objects have no geometry")
+                .hint("add geometry with create_box, create_cylinder, ..."),
+        );
+    }
+    let faces = objs
+        .iter()
+        .map(|o| {
+            o.subtree(o.root())
+                .into_iter()
+                .filter(|&id| o.effective_visible(id))
+                .filter_map(|id| o.node(id).mesh)
+                .map(|m| o.mesh(m).face_count())
+                .sum::<usize>()
+        })
+        .sum();
+    let (bytes, stats) = do_export(&objs, false, FilterParam::Linear, objs.len() > 1, false)?;
+    Ok(PreviewGlb {
+        bytes,
+        versions,
+        faces,
+        triangles: stats.triangles,
+        vertices: stats.vertices,
+    })
 }

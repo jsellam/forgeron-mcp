@@ -37,11 +37,19 @@ pub trait ChangeListener: Send + Sync {
     fn object_removed(&self, _name: &str) {}
 }
 
+/// A web preview server provided by the process hosting the engine (the daemon, or
+/// `mcp --standalone`). The `preview` tool asks it for its address.
+pub trait PreviewHost: Send + Sync {
+    /// Start the server if it is not running yet; return its base URL (ends with `/`).
+    fn base_url(&self) -> Result<String, String>;
+}
+
 /// Holds the scene and configuration.
 pub struct Engine {
     config: EngineConfig,
     objects: RwLock<BTreeMap<String, ObjectRef>>,
     listener: RwLock<Option<Arc<dyn ChangeListener>>>,
+    preview: RwLock<Option<Arc<dyn PreviewHost>>>,
     counter: AtomicU64,
 }
 
@@ -67,6 +75,7 @@ impl Engine {
             config,
             objects: RwLock::new(BTreeMap::new()),
             listener: RwLock::new(None),
+            preview: RwLock::new(None),
             counter: AtomicU64::new(0),
         }
     }
@@ -81,6 +90,14 @@ impl Engine {
 
     pub fn set_listener(&self, l: Arc<dyn ChangeListener>) {
         *write(&self.listener) = Some(l);
+    }
+
+    pub fn set_preview_host(&self, host: Arc<dyn PreviewHost>) {
+        *write(&self.preview) = Some(host);
+    }
+
+    pub fn preview_host(&self) -> Option<Arc<dyn PreviewHost>> {
+        read(&self.preview).clone()
     }
 
     fn notify_changed(&self, name: &str) {

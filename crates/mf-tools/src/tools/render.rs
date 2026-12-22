@@ -215,6 +215,141 @@ pub fn region_window(r: &RegionParam) -> ToolResult<(View, Window)> {
     Ok((r.view, w))
 }
 
+/// Named camera angles.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraPreset {
+    /// yaw 35, pitch 25: front-right corner from above (the usual product shot).
+    ThreeQuarter,
+    /// yaw -35, pitch 25: front-left corner.
+    ThreeQuarterLeft,
+    /// yaw 145, pitch 25: back-right corner.
+    ThreeQuarterBack,
+    /// yaw -145, pitch 25: back-left corner.
+    ThreeQuarterBackLeft,
+    /// yaw 35, pitch 8: low front-right view.
+    Low,
+}
+
+/// A perspective camera orbiting the object.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraSpec {
+    /// Horizontal angle in degrees: 0 looks from +Z (front view), 90 from +X (right view), -90 from -X, 180 from -Z (default 35).
+    #[serde(default)]
+    pub yaw_deg: Option<f32>,
+    /// Elevation in degrees: positive looks from above (default 25).
+    #[serde(default)]
+    pub pitch_deg: Option<f32>,
+    /// Vertical field of view in degrees (5-120, default 35; smaller is flatter, larger exaggerates perspective).
+    #[serde(default)]
+    pub fov_deg: Option<f32>,
+    /// World point looked at (default: center of the bounds).
+    #[serde(default)]
+    pub target: Option<[f32; 3]>,
+    /// Distance from the target in meters (default: the closest that frames the whole object).
+    #[serde(default)]
+    pub distance: Option<f32>,
+    /// Magnification (default 1; 2 = twice as close, to inspect details).
+    #[serde(default)]
+    pub zoom: Option<f32>,
+}
+
+/// A named camera or explicit angles.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CameraParam {
+    Preset(CameraPreset),
+    Spec(CameraSpec),
+}
+
+pub fn camera_of(c: &CameraParam) -> ToolResult<mf_render::Camera> {
+    let d = mf_render::Camera::default();
+    let preset = |yaw: f32, pitch: f32| mf_render::Camera {
+        yaw_deg: yaw,
+        pitch_deg: pitch,
+        ..d
+    };
+    Ok(match c {
+        CameraParam::Preset(p) => match p {
+            CameraPreset::ThreeQuarter => preset(35.0, 25.0),
+            CameraPreset::ThreeQuarterLeft => preset(-35.0, 25.0),
+            CameraPreset::ThreeQuarterBack => preset(145.0, 25.0),
+            CameraPreset::ThreeQuarterBackLeft => preset(-145.0, 25.0),
+            CameraPreset::Low => preset(35.0, 8.0),
+        },
+        CameraParam::Spec(s) => {
+            let fin = |v: Option<f32>, name: &str| -> ToolResult<Option<f32>> {
+                match v {
+                    Some(x) if !x.is_finite() => Err(ToolError::invalid(format!(
+                        "camera.{name} must be a finite number"
+                    ))),
+                    v => Ok(v),
+                }
+            };
+            let fov = fin(s.fov_deg, "fov_deg")?.unwrap_or(d.fov_deg);
+            if !(5.0..=120.0).contains(&fov) {
+                return Err(ToolError::invalid(
+                    "camera.fov_deg must be between 5 and 120",
+                ));
+            }
+            let pitch = fin(s.pitch_deg, "pitch_deg")?.unwrap_or(d.pitch_deg);
+            if !(-89.0..=89.0).contains(&pitch) {
+                return Err(ToolError::invalid(
+                    "camera.pitch_deg must be between -89 and 89",
+                ));
+            }
+            let zoom = fin(s.zoom, "zoom")?.unwrap_or(1.0);
+            if !(0.1..=50.0).contains(&zoom) {
+                return Err(ToolError::invalid("camera.zoom must be between 0.1 and 50"));
+            }
+            let distance = fin(s.distance, "distance")?;
+            if distance.is_some_and(|x| x <= 0.0) {
+                return Err(ToolError::invalid("camera.distance must be positive"));
+            }
+            mf_render::Camera {
+                yaw_deg: fin(s.yaw_deg, "yaw_deg")?.unwrap_or(d.yaw_deg),
+                pitch_deg: pitch,
+                fov_deg: fov,
+                target: s.target.map(|t| vec3(t, "camera.target")).transpose()?,
+                distance,
+                zoom,
+            }
+        }
+    })
+}
+
+pub fn camera_json(cam: &mf_render::Camera, setup: &mf_render::CameraSetup) -> Value {
+    json!({
+        "yaw_deg": cam.yaw_deg,
+        "pitch_deg": cam.pitch_deg,
+        "fov_deg": setup.fov_deg,
+        "target": round_vec(setup.target),
+        "distance": mf_core::math::round4(setup.distance),
+        "eye": round_vec(setup.eye),
+        "zoom": cam.zoom,
+    })
+}
+
+/// Pixel size of a perspective image: `size` on the long side, `aspect` = width / height.
+pub fn camera_size(size: Option<u32>, aspect: Option<f32>) -> ToolResult<(u32, u32)> {
+    let size = size.unwrap_or(768);
+    if !(128..=2048).contains(&size) {
+        return Err(ToolError::invalid(
+            "image size must be between 128 and 2048",
+        ));
+    }
+    let a = aspect.unwrap_or(4.0 / 3.0);
+    if !(a.is_finite() && (0.25..=4.0).contains(&a)) {
+        return Err(ToolError::invalid("aspect must be between 0.25 and 4"));
+    }
+    Ok(if a >= 1.0 {
+        (size, ((size as f32 / a).round() as u32).max(16))
+    } else {
+        (((size as f32 * a).round() as u32).max(16), size)
+    })
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderParams {
@@ -233,6 +368,15 @@ pub struct RenderParams {
     /// Zoom into part of one view instead.
     #[serde(default)]
     pub region: Option<RegionParam>,
+    /// Perspective camera instead of orthographic views: a preset ("three_quarter", "three_quarter_left", "three_quarter_back", "three_quarter_back_left", "low") or {"yaw_deg":35,"pitch_deg":25,"fov_deg":35,"zoom":1}. Shows the object as a reference picture would.
+    #[serde(default)]
+    pub camera: Option<CameraParam>,
+    /// Several perspective cameras composed in one image (up to 6, three per row).
+    #[serde(default)]
+    pub cameras: Option<Vec<CameraParam>>,
+    /// Camera renders: width / height of each image (default 4/3). cell_size is then the long side (128-2048, default 768).
+    #[serde(default)]
+    pub aspect: Option<f32>,
 }
 
 pub fn tools() -> Vec<ToolSpec> {
@@ -246,7 +390,9 @@ pub fn tools() -> Vec<ToolSpec> {
         "Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). \
 All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. \
 Overlays: edges (default on), seams, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. \
-Example: render {\"object\":\"house\",\"overlays\":{\"pivots\":true}}",
+`camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and \
+details on faces seen at an angle; compare_reference puts it next to the reference. \
+Example: render {\"object\":\"house\",\"overlays\":{\"pivots\":true}}; render {\"object\":\"lamp\",\"cameras\":[\"three_quarter\",\"three_quarter_back_left\"]}",
         render,
     )]
 }
@@ -281,6 +427,17 @@ pub fn render_snapshot(
     opts: &RenderOptions,
     checker: bool,
 ) -> ToolResult<mf_render::RenderOutput> {
+    with_items(snap, checker, |items, pivots, bounds| {
+        mf_render::render(items, pivots, bounds, opts)
+    })
+}
+
+/// Shading closures and render items of a snapshot.
+pub fn with_items<R>(
+    snap: &SceneSnapshot,
+    checker: bool,
+    f: impl FnOnce(&[RenderItem], &[Pivot], (Vec3, Vec3)) -> R,
+) -> ToolResult<R> {
     let bounds = snap.bounds.ok_or_else(|| {
         ToolError::invalid(format!(
             "object '{}' has no visible geometry to render",
@@ -319,10 +476,81 @@ pub fn render_snapshot(
             world: *w,
         })
         .collect();
-    Ok(mf_render::render(&items, &pivots, bounds, opts))
+    Ok(f(&items, &pivots, bounds))
+}
+
+fn render_cameras(ctx: &ToolContext, p: &RenderParams) -> ToolResult<ToolOutput> {
+    if p.views.is_some() || p.region.is_some() {
+        return Err(ToolError::invalid(
+            "camera renders do not take `views` or `region` (use camera.zoom and camera.target to look closer)",
+        ));
+    }
+    let cams: Vec<CameraParam> = match (&p.camera, &p.cameras) {
+        (Some(c), None) => vec![c.clone()],
+        (None, Some(v)) if (1..=6).contains(&v.len()) => v.clone(),
+        (None, Some(_)) => return Err(ToolError::invalid("cameras takes 1 to 6 cameras")),
+        _ => return Err(ToolError::invalid("give `camera` or `cameras`, not both")),
+    };
+    let cams: Vec<mf_render::Camera> = cams.iter().map(camera_of).collect::<ToolResult<_>>()?;
+    let (w, h) = camera_size(p.cell_size, p.aspect)?;
+    let mut overlays = overlays_of(&p.overlays);
+    overlays.grid = None;
+    let opts = RenderOptions {
+        overlays,
+        ..Default::default()
+    };
+    let snap = ctx.engine.read(&p.object, |o| {
+        let id = o.resolve_node(p.node.as_deref())?;
+        Ok(snapshot(o, id, false, &BTreeMap::new()))
+    })?;
+    let checker = p.overlays.as_ref().is_some_and(|o| o.checker);
+    let renders = with_items(&snap, checker, |items, pivots, bounds| {
+        cams.iter()
+            .map(|c| mf_render::render_camera_canvas(items, pivots, bounds, c, w, h, &opts))
+            .collect::<Vec<_>>()
+    })?;
+    let cap = mf_render::CAPTION_HEIGHT;
+    let cols = renders.len().min(3) as u32;
+    let rows = renders.len().div_ceil(3) as u32;
+    let gap = 2;
+    let mut out = mf_render::canvas::Canvas::new(
+        cols * w + (cols + 1) * gap,
+        rows * (h + cap) + (rows + 1) * gap,
+        [170, 170, 170, 255],
+    );
+    for (i, (r, c)) in renders.iter().zip(&cams).enumerate() {
+        let (cx, cy) = (i as u32 % 3, i as u32 / 3);
+        let x = (gap + cx * (w + gap)) as i32;
+        let y = (gap + cy * (h + cap + gap)) as i32;
+        mf_render::draw_caption(&mut out, x, y, w, &mf_render::camera_caption(c, &r.setup));
+        out.blit(&r.canvas, x, y + cap as i32);
+    }
+    let mut m = resp(&p.object, p.node.as_deref(), snap.version);
+    m.insert(
+        "cameras".into(),
+        json!(
+            renders
+                .iter()
+                .zip(&cams)
+                .map(|(r, c)| camera_json(c, &r.setup))
+                .collect::<Vec<_>>()
+        ),
+    );
+    m.insert("image".into(), json!({ "width": out.w, "height": out.h }));
+    m.insert(
+        "nodes_rendered".into(),
+        json!(snap.items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>()),
+    );
+    Ok(ToolOutput::json(Value::Object(m)).with_image(format!("{}-camera", p.object), out.to_png()))
 }
 
 fn render(ctx: &ToolContext, p: RenderParams) -> ToolResult<ToolOutput> {
+    if p.camera.is_some() || p.cameras.is_some() {
+        return render_cameras(ctx, &p);
+    }
+    if p.aspect.is_some() {
+        return Err(ToolError::invalid("aspect applies to camera renders only"));
+    }
     let opts = RenderOptions {
         views: p.views.clone().unwrap_or_else(|| View::ALL.to_vec()),
         cell: cell_size(p.cell_size)?,

@@ -380,6 +380,22 @@ pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
         log: log.clone(),
     });
 
+    // Web preview, started by the first `preview` call; a watched page counts as activity.
+    {
+        let st = Arc::downgrade(&state);
+        crate::preview::PreviewServer::new(
+            &engine,
+            tokio::runtime::Handle::current(),
+            shutdown.child_token(),
+        )
+        .on_activity(move || {
+            if let Some(s) = st.upgrade() {
+                s.touch();
+            }
+        })
+        .install();
+    }
+
     // Idle shutdown.
     if let Some(idle) = opts.idle_timeout {
         let st = state.clone();

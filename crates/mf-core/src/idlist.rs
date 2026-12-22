@@ -1,6 +1,9 @@
 //! Compact ID list encoding: `"6-9,12,15-20"` (§4.4).
 
+use crate::edge_selector::EdgeSelector;
 use crate::error::{ToolError, ToolResult};
+use crate::mesh::Mesh;
+use glam::Mat4;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -158,9 +161,40 @@ impl JsonSchema for EdgeRef {
     }
 }
 
-/// A list of edges: `[[1,2],[2,3]]`, `[5, 6]` (edge IDs), or `"5-9"` (edge IDs).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-pub struct EdgeList(pub Vec<EdgeRef>);
+/// A list of edges: `[[1,2],[2,3]]`, `[5, 6]` (edge IDs), `"5-9"` (edge IDs), or an
+/// edge selector object such as `{"sharper_than": 30}` (see [`EdgeSelector`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EdgeList {
+    Refs(Vec<EdgeRef>),
+    Select(Box<EdgeSelector>),
+}
+
+impl Default for EdgeList {
+    fn default() -> Self {
+        EdgeList::Refs(Vec::new())
+    }
+}
+
+impl EdgeList {
+    /// The edges as references: explicit ones as given, selectors evaluated on
+    /// `mesh` (`world` maps its local space to world space). Selectors that match
+    /// nothing are an error.
+    pub fn resolve(&self, mesh: &Mesh, world: Mat4) -> ToolResult<Vec<EdgeRef>> {
+        match self {
+            EdgeList::Refs(v) => Ok(v.clone()),
+            EdgeList::Select(s) => s.eval_nonempty(mesh, world),
+        }
+    }
+}
+
+impl Serialize for EdgeList {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            EdgeList::Refs(v) => v.serialize(s),
+            EdgeList::Select(sel) => sel.to_value().serialize(s),
+        }
+    }
+}
 
 impl<'de> Deserialize<'de> for EdgeList {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -171,16 +205,22 @@ impl<'de> Deserialize<'de> for EdgeList {
             One(EdgeRef),
             List(Vec<EdgeRef>),
         }
-        match Raw::deserialize(d).map_err(|_| {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.is_object() {
+            return EdgeSelector::from_value(&v)
+                .map(|s| EdgeList::Select(Box::new(s)))
+                .map_err(|e| de::Error::custom(e.message));
+        }
+        match Raw::deserialize(v).map_err(|_| {
             de::Error::custom(
-                "expected edges as [[a,b],...] vertex pairs, edge IDs, or an ID list string",
+                "expected edges as [[a,b],...] vertex pairs, edge IDs, an ID list string, or an edge selector object",
             )
         })? {
             Raw::Str(s) => IdList::parse(&s)
-                .map(|l| EdgeList(l.0.into_iter().map(EdgeRef::Id).collect()))
+                .map(|l| EdgeList::Refs(l.0.into_iter().map(EdgeRef::Id).collect()))
                 .map_err(|e| de::Error::custom(e.message)),
-            Raw::One(e) => Ok(EdgeList(vec![e])),
-            Raw::List(v) => Ok(EdgeList(v)),
+            Raw::One(e) => Ok(EdgeList::Refs(vec![e])),
+            Raw::List(v) => Ok(EdgeList::Refs(v)),
         }
     }
 }
@@ -190,14 +230,20 @@ impl JsonSchema for EdgeList {
         "EdgeList".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let desc = format!(
+            "Edges: an array of vertex pairs [[a,b],...], an array of edge IDs, an edge-ID list string \"5-9\", \
+or an edge selector object: {}",
+            crate::edge_selector::EDGE_SELECTOR_FORMS
+        );
         json_schema!({
-            "description": "Edges: an array of vertex pairs [[a,b],...] (preferred), an array of edge IDs, or an edge-ID list string \"5-9\"",
+            "description": desc,
             "anyOf": [
                 { "type": "array", "items": { "anyOf": [
                     { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
                     { "type": "integer", "minimum": 0 }
                 ] } },
-                { "type": "string" }
+                { "type": "string" },
+                { "type": "object" }
             ]
         })
     }
@@ -230,6 +276,17 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(c.0, vec![4]);
         let e: EdgeList = serde_json::from_str("[[1,2],5]").unwrap();
-        assert_eq!(e.0, vec![EdgeRef::Pair([1, 2]), EdgeRef::Id(5)]);
+        assert_eq!(
+            e,
+            EdgeList::Refs(vec![EdgeRef::Pair([1, 2]), EdgeRef::Id(5)])
+        );
+        let s: EdgeList = serde_json::from_str("{\"sharper_than\": 30}").unwrap();
+        assert!(matches!(s, EdgeList::Select(_)));
+        let bad: Result<EdgeList, _> = serde_json::from_str("{\"sharpest\": 30}");
+        assert!(
+            bad.unwrap_err()
+                .to_string()
+                .contains("unknown edge selector key")
+        );
     }
 }

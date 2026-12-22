@@ -10,7 +10,11 @@ pub mod nodes;
 pub mod paint;
 pub mod picking;
 pub mod pivots;
+pub mod placement;
+pub mod presets;
+pub mod preview;
 pub mod primitives;
+pub mod reference;
 pub mod render;
 pub mod scene;
 pub mod uv;
@@ -18,15 +22,23 @@ pub mod uv;
 /// All tool definitions, in catalog order.
 pub fn all_tools() -> Vec<ToolSpec> {
     let mut v = Vec::new();
-    v.extend(scene::tools());
+    // server_info, then guide, then the scene tools (docs group tools by category)
+    let mut scene = scene::tools();
+    let scene_rest = scene.split_off(1);
+    v.extend(scene);
+    v.extend(crate::guide::tools());
+    v.extend(scene_rest);
     v.extend(nodes::tools());
     v.extend(primitives::tools());
     v.extend(modeling::tools());
+    v.extend(placement::tools());
     v.extend(history::tools());
     v.extend(pivots::tools());
     v.extend(uv::tools());
     v.extend(paint::tools());
     v.extend(render::tools());
+    v.extend(reference::tools());
+    v.extend(preview::tools());
     v.extend(picking::tools());
     v.extend(export::tools());
     v

@@ -88,3 +88,46 @@ pub fn build_car(env: &Env) {
         );
     }
 }
+
+fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut r = dec.read_info().unwrap();
+    let mut buf = vec![0; r.output_buffer_size().unwrap()];
+    let info = r.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    let ch = info.color_type.samples();
+    let rgb: Vec<u8> = buf.chunks(ch).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    (info.width, info.height, rgb)
+}
+
+/// Compare a PNG with `tests/golden/<name>.png` (same tolerance as mf-render's goldens:
+/// at most 0.5 % of pixels may differ by more than 24 in a channel). Writes the golden
+/// when missing or with `MESHFORGE_BLESS=1`; look at it before keeping it.
+pub fn check_golden(name: &str, png: &[u8]) {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(format!("{name}.png"));
+    if std::env::var_os("MESHFORGE_BLESS").is_some() || !path.exists() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, png).unwrap();
+        eprintln!("wrote {}", path.display());
+        return;
+    }
+    let (w0, h0, a) = decode_png(&std::fs::read(&path).unwrap());
+    let (w1, h1, b) = decode_png(png);
+    assert_eq!((w0, h0), (w1, h1), "{name}: image size changed");
+    let bad = a
+        .chunks(3)
+        .zip(b.chunks(3))
+        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 24))
+        .count();
+    let limit = (w0 * h0) as usize / 200;
+    if bad > limit {
+        let out = std::env::temp_dir().join(format!("meshforge-golden-{name}.png"));
+        std::fs::write(&out, png).unwrap();
+        panic!(
+            "{name}: {bad} pixels differ (limit {limit}); new render written to {}",
+            out.display()
+        );
+    }
+}

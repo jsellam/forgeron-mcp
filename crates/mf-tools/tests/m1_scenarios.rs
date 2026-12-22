@@ -128,6 +128,11 @@ fn cart_with_instanced_wheels() {
     let prim = doc.meshes().nth(m0).unwrap().primitives().next().unwrap();
     let reader = prim.reader(|b| Some(&buffers[b.index()]));
     assert!(reader.read_normals().is_some());
+    // No normal map is exported, so tangents are opt-in.
+    for m in doc.meshes() {
+        let p = m.primitives().next().unwrap();
+        assert!(p.get(&gltf::Semantic::Tangents).is_none());
+    }
     std::fs::remove_dir_all(&env.dir).ok();
 }
 

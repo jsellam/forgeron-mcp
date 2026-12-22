@@ -17,13 +17,14 @@ use std::sync::Arc;
     name = "meshforge",
     version,
     about = "Agent-first, CPU-only 3D modeling server for game assets",
-    long_about = "Agent-first, CPU-only 3D modeling server for game assets.\n\n\
+    long_about = concat!("Agent-first, CPU-only 3D modeling server for game assets.\n\n\
 Any tool runs as a subcommand, sent to the project's daemon (started automatically):\n  \
 meshforge create_object house\n  \
 meshforge create_box house --size 4,3,4 --center 0,1.5,0\n  \
 meshforge extrude house --faces 5 --distance 1.5 --group roof\n  \
 meshforge render house -o house.png\n\n\
-Run `meshforge tools` for the list and `meshforge tools <tool>` for a tool's options.",
+Run `meshforge tools` for the list and `meshforge tools <tool>` for a tool's options.\nRead `meshforge guide` before modeling: how to build an asset that matches its reference.\n\n\
+Modeling rule: ", mf_tools::overlap_rule!()),
     allow_external_subcommands = true
 )]
 struct Cli {
@@ -83,6 +84,11 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
+    /// Print the modeling guide (docs/MODELING.md): the overview, one topic, or "all".
+    Guide {
+        /// Topic key (e.g. blockout, shaping, detail, checking), or "all". Omit for the overview and the list.
+        topic: Option<String>,
+    },
     #[command(external_subcommand)]
     Tool(Vec<String>),
 }
@@ -113,6 +119,19 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Tools { tool, json, .. } => cmd_tools(tool.as_deref(), json),
+        Command::Guide { topic } => match mf_tools::guide::text(topic.as_deref()) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {}", e.message);
+                if let Some(h) = e.hint {
+                    eprintln!("hint: {h}");
+                }
+                ExitCode::from(2)
+            }
+        },
         Command::Mcp { standalone } => {
             if standalone {
                 cmd_mcp_standalone(project)
@@ -580,7 +599,12 @@ fn cmd_mcp_standalone(dir: PathBuf) -> ExitCode {
         eprintln!("meshforge: skipped a scene file: {}", e.message);
     }
     let handler = mf_server::McpHandler::new(engine.clone(), Arc::new(mf_tools::registry()));
-    let res = rt(true).block_on(mf_server::mcp::serve_stdio(handler));
+    let runtime = rt(true);
+    let stop_preview = mf_server::preview::CancellationToken::new();
+    mf_server::preview::PreviewServer::new(&engine, runtime.handle().clone(), stop_preview.clone())
+        .install();
+    let res = runtime.block_on(mf_server::mcp::serve_stdio(handler));
+    stop_preview.cancel();
     store.flush(true);
     match res {
         Ok(()) => ExitCode::SUCCESS,

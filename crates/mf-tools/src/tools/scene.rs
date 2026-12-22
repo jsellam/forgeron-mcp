@@ -157,8 +157,19 @@ fn server_info(ctx: &ToolContext, _p: NoParams) -> ToolResult<ToolOutput> {
             "left_right": "role/view 'left' is the -X side, 'right' is the +X side",
             "rotations": "Euler angles in degrees, applied in XYZ order around the parent axes",
             "id_lists": "\"6-9,12\" strings or arrays of integers; outputs use the string form",
-            "edges": "vertex pairs [a,b] (order-independent) or edge IDs"
+            "edges": "vertex pairs [a,b] (order-independent), edge IDs, or edge selectors such as {\"sharper_than\":30}",
+            "camera": "yaw 0 looks from +Z (front), 90 from +X (right), -90 from -X; pitch > 0 looks from above",
+            "face_frame": "on a face, n points out, v is up (world +Y projected; -Z on top faces, +Z on bottom faces) and u = v x n points right, as in the orthographic views"
         },
+        "modeling_rules": [
+            "Read the modeling guide before modeling (guide {}; one topic per stage, e.g. guide {\"topic\":\"blockout\"}). \
+    Build each part from its silhouette (outline extrusion, extrude and scale, lathe, sweep); use primitives only for \
+    parts that are primitive, never stack boxes to approximate a shape.",
+            crate::overlap_rule!(),
+            "When working from a reference picture, check the model with compare_reference from the picture's point of view, \
+    and fix every visible difference: proportions, missing parts, and the details on each face the picture shows, \
+    including faces seen at an angle. validate_mesh lists z-fighting pairs."
+        ],
         "limits": {
             "name": "[a-zA-Z0-9_-]{1,64}",
             "undo_depth": ctx.engine.config().undo_limit,

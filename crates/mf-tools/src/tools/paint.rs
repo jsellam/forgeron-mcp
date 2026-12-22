@@ -8,7 +8,11 @@ use crate::registry::{Scope, ToolKind, ToolSpec};
 use glam::{Vec2, Vec3};
 use mf_core::selector::Selector;
 use mf_core::{ErrorCode, ToolError, ToolResult};
-use mf_scene::paint::{PALETTE_MAX, PaintKind, PaintMode, PaintOp, PaintSpace, Rgba, Texture};
+use mf_paint::Channel;
+use mf_scene::paint::{
+    AoOverride, EdgeOverride, Falloff, Finish, FinishOverride, PALETTE_MAX, PaintKind, PaintMode,
+    PaintOp, PaintSpace, PatternKind, Rgba, Texture, VariationOverride,
+};
 use mf_scene::{NodeId, Object};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -22,7 +26,7 @@ const TEXTURE_HINT: &str = "call set_paint_mode with mode=\"texture\"";
 #[serde(deny_unknown_fields)]
 pub struct SetPaintModeParams {
     pub object: String,
-    /// "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients and noise).
+    /// "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes).
     pub mode: PaintMode,
     /// Texture resolution: power of two, 64-4096 (default 512).
     #[serde(default)]
@@ -121,6 +125,161 @@ pub struct PaintNoiseParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct PaintRampParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    /// 2-8 colors, from the noise's low values to its high values.
+    pub colors: Vec<String>,
+    /// Feature size in meters.
+    pub scale: f32,
+    /// Feature size multiplier per axis [x, y, z] (e.g. [4, 1, 1] for grain along x; default [1, 1, 1]).
+    #[serde(default)]
+    pub stretch: Option<[f32; 3]>,
+    /// Domain warp, 0-1 (organic swirls; default 0).
+    #[serde(default)]
+    pub warp: Option<f32>,
+    #[serde(default)]
+    pub seed: u32,
+    /// "local" (default: the node's axes, the pattern follows the part) or "world".
+    #[serde(default = "local_space")]
+    pub space: PaintSpace,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaintPatternParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    /// "bricks", "tiles", "planks" or "cells" (Voronoi stones / scales).
+    pub pattern: PatternKind,
+    /// Cell size [length along `axis`, height] in meters (cells: spacing = size[0]).
+    pub size: [f32; 2],
+    /// 1-8 colors; each cell picks one along this ramp.
+    pub colors: Vec<String>,
+    /// Joint width in meters (default 0.02).
+    #[serde(default)]
+    pub gap: Option<f32>,
+    /// Joint color (default: the first color, darkened).
+    #[serde(default)]
+    pub gap_color: Option<String>,
+    /// Variation inside each cell, 0-1 (wood grain, speckles; default 0.15).
+    #[serde(default)]
+    pub grain: Option<f32>,
+    /// Row offset as a fraction of the cell length (bricks default 0.5, tiles 0; planks are staggered randomly).
+    #[serde(default)]
+    pub offset: Option<f32>,
+    /// Direction the cells are long along: "x", "y", "z" or a vector (default "x").
+    #[serde(default)]
+    pub axis: Option<AxisParam>,
+    #[serde(default)]
+    pub seed: u32,
+    /// "local" (default) or "world" (lines up across several nodes).
+    #[serde(default = "local_space")]
+    pub space: PaintSpace,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgesParam {
+    /// Lightening of convex edges, 0-1.
+    #[serde(default)]
+    pub highlight: Option<f32>,
+    /// Highlight color (default warm off-white "#FFF4E0").
+    #[serde(default)]
+    pub highlight_tint: Option<String>,
+    /// Band width in meters (default 0.03).
+    #[serde(default)]
+    pub width: Option<f32>,
+    /// Darkening of concave edges, 0-1.
+    #[serde(default)]
+    pub crease: Option<f32>,
+    /// Crease color, multiplied in (default "#4A4058").
+    #[serde(default)]
+    pub crease_tint: Option<String>,
+    /// Minimum angle between faces for an edge to count, degrees (default 30). Sharp edges always count; edges between two smooth faces never do.
+    #[serde(default)]
+    pub angle: Option<f32>,
+    /// Ragged band border, 0-1 (chipped paint, brush strokes; default 0.3).
+    #[serde(default)]
+    pub irregularity: Option<f32>,
+    /// "hard" (painted stroke, default) or "soft" (gradient).
+    #[serde(default)]
+    pub falloff: Option<Falloff>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AoParam {
+    /// Darkening of occluded areas, 0-1.
+    #[serde(default)]
+    pub strength: Option<f32>,
+    /// Occlusion distance in meters (default 0.5).
+    #[serde(default)]
+    pub radius: Option<f32>,
+    /// Shadow color, multiplied in (default cool "#5A5A78").
+    #[serde(default)]
+    pub tint: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VariationParam {
+    /// Hue drift amplitude in degrees, 0-180.
+    #[serde(default)]
+    pub hue: Option<f32>,
+    /// Brightness drift amplitude, 0-1.
+    #[serde(default)]
+    pub value: Option<f32>,
+    /// Feature size in meters (default 1).
+    #[serde(default)]
+    pub scale: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetFinishParams {
+    pub object: String,
+    /// With neither node nor selector: set the object defaults. With node (and/or selector): override those faces only.
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    #[serde(default)]
+    pub edges: Option<EdgesParam>,
+    #[serde(default)]
+    pub ao: Option<AoParam>,
+    #[serde(default)]
+    pub variation: Option<VariationParam>,
+    /// Back to the defaults first (object: all finishes off; faces: drop their overrides).
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaintMaterialParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub selector: Selector,
+    /// wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal or fabric.
+    pub preset: String,
+    /// Main color; the preset derives its shades from it (default: the preset's own).
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Multiplier of every size in the preset (planks, bricks, edge width, AO radius; default 1).
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ClearPaintParams {
     pub object: String,
     #[serde(default)]
@@ -146,6 +305,9 @@ pub struct BakeParams {
 #[serde(deny_unknown_fields)]
 pub struct RenderTextureParams {
     pub object: String,
+    /// "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode).
+    #[serde(default)]
+    pub channel: Channel,
     /// Outline UV islands (texture mode, default true).
     #[serde(default = "yes")]
     pub show_islands: bool,
@@ -166,7 +328,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Switch paint mode. \"palette\" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. \
 \"texture\": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and \
-paint_gradient / paint_noise become available; palette colors carry over. Back to palette, each face takes its color at its center. \
+paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. \
 Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\":1024}",
             set_paint_mode,
         ),
@@ -222,6 +384,50 @@ selection's extent along the axis). Example: paint_gradient {\"object\":\"house\
             "Texture mode: base color with 3D noise brightness variation (0-1) at a feature size `scale` in meters. \
 Example: paint_noise {\"object\":\"rock\",\"selector\":{\"all\":true},\"base\":\"#7A7268\",\"variation\":0.25,\"scale\":0.3,\"seed\":4}",
             paint_noise,
+        ),
+        ToolSpec::new(
+            "paint_ramp",
+            "paint",
+            Mutate,
+            Object,
+            "Texture mode: organic noise mapped through 2-8 colors (dark to light), feature size `scale` in meters; `stretch` \
+elongates it per axis, `warp` swirls it. Use hue-shifted colors (cool darks, warm lights) for a hand-painted look. \
+Example: paint_ramp {\"object\":\"rock\",\"selector\":{\"all\":true},\"colors\":[\"#4A4A5A\",\"#7A7268\",\"#A89C84\"],\"scale\":0.4,\"warp\":0.4}",
+            paint_ramp,
+        ),
+        ToolSpec::new(
+            "paint_pattern",
+            "paint",
+            Mutate,
+            Object,
+            "Texture mode: procedural pattern projected on each face: bricks, tiles, planks or cells (stones), cells of `size` \
+meters separated by `gap` joints, each cell a color from `colors`, with `grain` inside. Follows the node (space local) unless \
+space=\"world\". Example: paint_pattern {\"object\":\"crate\",\"selector\":{\"all\":true},\"pattern\":\"planks\",\"size\":[1.2,0.15],\
+\"colors\":[\"#7A4E28\",\"#8B5A2B\",\"#9C6A38\"],\"grain\":0.35}",
+            paint_pattern,
+        ),
+        ToolSpec::new(
+            "paint_material",
+            "paint",
+            Mutate,
+            Object,
+            "Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, \
+creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors \
+it, `scale` resizes it. The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
+set_finish. Example: paint_material {\"object\":\"crate\",\"selector\":{\"all\":true},\"preset\":\"wood_planks\",\"base\":\"#8B5A2B\"}",
+            paint_material,
+        ),
+        ToolSpec::new(
+            "set_finish",
+            "paint",
+            Mutate,
+            Object,
+            "Texture mode: hand-painted finishes baked over the paint: `edges` (light band on convex edges, dark line in creases, \
+ragged with irregularity), `ao` (darker recesses and contacts), `variation` (slow hue/value drift). Without node/selector it sets \
+the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps \
+overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\". \
+Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}",
+            set_finish,
         ),
         ToolSpec::new(
             "clear_paint",
@@ -370,6 +576,87 @@ fn assign(o: &mut Object, node: NodeId, faces: &BTreeSet<u32>, slot: Option<u16>
         .collect()
 }
 
+/// Give `faces` of `node` new operations built by `make` from each face's current op
+/// (`None` when unpainted). Equal results share one op. Returns `affected_instances`.
+fn retarget(
+    o: &mut Object,
+    node: NodeId,
+    faces: &BTreeSet<u32>,
+    make: impl Fn(Option<&PaintOp>) -> PaintOp,
+) -> ToolResult<Vec<String>> {
+    let mesh = o.require_mesh(node)?;
+    let mut by_slot: BTreeMap<Option<u16>, Vec<u32>> = BTreeMap::new();
+    for &f in faces {
+        if let Some(face) = mesh.face(f) {
+            by_slot.entry(face.paint).or_default().push(f);
+        }
+    }
+    let mut groups: Vec<(PaintOp, Vec<u32>)> = Vec::new();
+    for (slot, fs) in by_slot {
+        let op = make(slot.and_then(|s| o.state.paint.ops.get(s as usize)));
+        match groups.iter_mut().find(|(p, _)| *p == op) {
+            Some(g) => g.1.extend(fs),
+            None => groups.push((op, fs)),
+        }
+    }
+    for (op, fs) in groups {
+        let slot = push_op(o, op)?;
+        let m = o.mesh_mut(node);
+        for f in fs {
+            if let Some(face) = m.face_mut(f) {
+                face.paint = Some(slot);
+            }
+        }
+    }
+    Ok(assign(o, node, &BTreeSet::new(), None))
+}
+
+/// Paint `faces` with `op` (texture mode), each face keeping the finish override of
+/// the op it had.
+fn assign_op(
+    o: &mut Object,
+    node: NodeId,
+    faces: &BTreeSet<u32>,
+    op: PaintOp,
+) -> ToolResult<Vec<String>> {
+    retarget(o, node, faces, |old| PaintOp {
+        finish: old.map(|x| x.finish).unwrap_or_default(),
+        ..op.clone()
+    })
+}
+
+fn parse_colors(v: &[String], field: &str, min: usize) -> ToolResult<Vec<Rgba>> {
+    if v.len() < min || v.len() > 8 {
+        return Err(ToolError::invalid(format!(
+            "{field} needs {min} to 8 colors, got {}",
+            v.len()
+        )));
+    }
+    v.iter().map(|c| parse_color(c, field)).collect()
+}
+
+fn check_positive(v: f32, field: &str) -> ToolResult<f32> {
+    if !(v > 0.0 && v.is_finite()) {
+        return Err(ToolError::invalid(format!(
+            "{field} must be a positive size in meters"
+        )));
+    }
+    Ok(v)
+}
+
+fn check_unit(v: f32, field: &str) -> ToolResult<f32> {
+    if !(0.0..=1.0).contains(&v) {
+        return Err(ToolError::invalid(format!(
+            "{field} must be between 0 and 1"
+        )));
+    }
+    Ok(v)
+}
+
+fn local_space() -> PaintSpace {
+    PaintSpace::Local
+}
+
 fn finish(
     object: &str,
     node: &str,
@@ -421,7 +708,7 @@ fn paint_flat(
             })?,
             _ => unreachable!(),
         };
-        let (slot, extra) = match o.state.paint.mode {
+        let (inst, extra) = match o.state.paint.mode {
             PaintMode::Palette => {
                 let i = match palette_index {
                     Some(i) => i,
@@ -431,20 +718,21 @@ fn paint_flat(
                         .find_or_add(color)
                         .ok_or_else(|| palette_full(o))?,
                 };
-                (i, json!({ "color": color.hex(), "palette_index": i }))
+                (
+                    assign(o, id, &faces, Some(i)),
+                    json!({ "color": color.hex(), "palette_index": i }),
+                )
             }
             PaintMode::Texture => (
-                push_op(
+                assign_op(
                     o,
-                    PaintOp {
-                        node: Some(id),
-                        kind: PaintKind::Fill { color },
-                    },
+                    id,
+                    &faces,
+                    PaintOp::new(Some(id), PaintKind::Fill { color }),
                 )?,
                 json!({ "color": color.hex() }),
             ),
         };
-        let inst = assign(o, id, &faces, Some(slot));
         Ok((faces.len(), o.node_name(id).to_string(), inst, extra))
     })?;
     Ok(finish(object, &name, version, count, instances, extra))
@@ -481,7 +769,7 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
                     .paint
                     .palette
                     .iter()
-                    .map(|&c| PaintOp { node: None, kind: PaintKind::Fill { color: c } })
+                    .map(|&c| PaintOp::new(None, PaintKind::Fill { color: c }))
                     .collect();
                 o.state.paint.ops = ops;
                 o.state.paint.mode = PaintMode::Texture;
@@ -685,20 +973,21 @@ fn paint_gradient(ctx: &ToolContext, p: PaintGradientParams) -> ToolResult<ToolO
                 [lo, hi]
             }
         };
-        let slot = push_op(
+        let inst = assign_op(
             o,
-            PaintOp {
-                node: Some(id),
-                kind: PaintKind::Gradient {
+            id,
+            &faces,
+            PaintOp::new(
+                Some(id),
+                PaintKind::Gradient {
                     from,
                     to,
                     axis,
                     space: p.space,
                     range,
                 },
-            },
+            ),
         )?;
-        let inst = assign(o, id, &faces, Some(slot));
         Ok((faces.len(), o.node_name(id).to_string(), inst, range))
     })?;
     let r4 = |v: f32| (v as f64 * 1e4).round() / 1e4;
@@ -726,22 +1015,370 @@ fn paint_noise(ctx: &ToolContext, p: PaintNoiseParams) -> ToolResult<ToolOutput>
         require_texture(o, "paint_noise")?;
         let id = o.resolve_node(p.node.as_deref())?;
         let faces = select(o, id, &p.selector)?;
-        let slot = push_op(
+        let inst = assign_op(
             o,
-            PaintOp {
-                node: Some(id),
-                kind: PaintKind::Noise {
+            id,
+            &faces,
+            PaintOp::new(
+                Some(id),
+                PaintKind::Noise {
                     base,
                     variation: p.variation,
                     scale: p.scale,
                     seed: p.seed,
                 },
-            },
+            ),
         )?;
-        let inst = assign(o, id, &faces, Some(slot));
         Ok((faces.len(), o.node_name(id).to_string(), inst))
     })?;
     Ok(finish(&p.object, &name, version, count, inst, json!({})))
+}
+
+fn paint_ramp(ctx: &ToolContext, p: PaintRampParams) -> ToolResult<ToolOutput> {
+    let colors = parse_colors(&p.colors, "colors", 2)?;
+    let scale = check_positive(p.scale, "scale")?;
+    let stretch = Vec3::from_array(p.stretch.unwrap_or([1.0; 3]));
+    if !(stretch.min_element() > 0.0 && stretch.is_finite()) {
+        return Err(ToolError::invalid("stretch values must be positive"));
+    }
+    let warp = check_unit(p.warp.unwrap_or(0.0), "warp")?;
+    let kind = PaintKind::Ramp {
+        colors: colors.clone(),
+        scale,
+        stretch,
+        warp,
+        seed: p.seed,
+        space: p.space,
+    };
+    let ((count, name, inst), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+        require_texture(o, "paint_ramp")?;
+        let id = o.resolve_node(p.node.as_deref())?;
+        let faces = select(o, id, &p.selector)?;
+        let inst = assign_op(o, id, &faces, PaintOp::new(Some(id), kind))?;
+        Ok((faces.len(), o.node_name(id).to_string(), inst))
+    })?;
+    let hex: Vec<String> = colors.iter().map(|c| c.hex()).collect();
+    Ok(finish(
+        &p.object,
+        &name,
+        version,
+        count,
+        inst,
+        json!({ "colors": hex }),
+    ))
+}
+
+fn paint_pattern(ctx: &ToolContext, p: PaintPatternParams) -> ToolResult<ToolOutput> {
+    let colors = parse_colors(&p.colors, "colors", 1)?;
+    let size = Vec2::new(
+        check_positive(p.size[0], "size[0]")?,
+        check_positive(p.size[1], "size[1]")?,
+    );
+    let gap = p.gap.unwrap_or(0.02);
+    if !(gap >= 0.0 && gap.is_finite()) {
+        return Err(ToolError::invalid(
+            "gap must be 0 or a positive width in meters",
+        ));
+    }
+    let gap_color = match &p.gap_color {
+        Some(c) => parse_color(c, "gap_color")?,
+        None => mf_paint::color::shift(colors[0], 0.0, 0.45),
+    };
+    let grain = check_unit(p.grain.unwrap_or(0.15), "grain")?;
+    let offset = p.offset.map(|v| check_unit(v, "offset")).transpose()?;
+    let axis = match &p.axis {
+        Some(a) => axis_vec(a)?,
+        None => Vec3::X,
+    };
+    let kind = PaintKind::Pattern {
+        pattern: p.pattern,
+        size,
+        gap,
+        gap_color,
+        colors,
+        grain,
+        offset,
+        axis,
+        space: p.space,
+        seed: p.seed,
+    };
+    let ((count, name, inst), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+        require_texture(o, "paint_pattern")?;
+        let id = o.resolve_node(p.node.as_deref())?;
+        let faces = select(o, id, &p.selector)?;
+        let inst = assign_op(o, id, &faces, PaintOp::new(Some(id), kind))?;
+        Ok((faces.len(), o.node_name(id).to_string(), inst))
+    })?;
+    Ok(finish(
+        &p.object,
+        &name,
+        version,
+        count,
+        inst,
+        json!({ "pattern": p.pattern, "gap_color": gap_color.hex() }),
+    ))
+}
+
+fn check_range(
+    v: Option<f32>,
+    field: &str,
+    lo: f32,
+    hi: f32,
+    lo_open: bool,
+) -> ToolResult<Option<f32>> {
+    if let Some(x) = v {
+        let ok = x.is_finite() && (if lo_open { x > lo } else { x >= lo }) && x <= hi;
+        if !ok {
+            let open = if lo_open { "above" } else { "at least" };
+            return Err(ToolError::invalid(format!(
+                "{field} must be {open} {lo} and at most {hi}"
+            )));
+        }
+    }
+    Ok(v)
+}
+
+fn opt_color(v: &Option<String>, field: &str) -> ToolResult<Option<Rgba>> {
+    v.as_deref().map(|c| parse_color(c, field)).transpose()
+}
+
+impl SetFinishParams {
+    /// The validated override these parameters describe.
+    fn to_override(&self) -> ToolResult<FinishOverride> {
+        let mut o = FinishOverride::default();
+        if let Some(e) = &self.edges {
+            o.edges = EdgeOverride {
+                highlight: check_range(e.highlight, "edges.highlight", 0.0, 1.0, false)?,
+                highlight_tint: opt_color(&e.highlight_tint, "edges.highlight_tint")?,
+                width: check_range(e.width, "edges.width", 0.0, 1.0, true)?,
+                crease: check_range(e.crease, "edges.crease", 0.0, 1.0, false)?,
+                crease_tint: opt_color(&e.crease_tint, "edges.crease_tint")?,
+                angle: check_range(e.angle, "edges.angle", 0.0, 180.0, false)?,
+                irregularity: check_range(e.irregularity, "edges.irregularity", 0.0, 1.0, false)?,
+                falloff: e.falloff,
+            };
+        }
+        if let Some(a) = &self.ao {
+            o.ao = AoOverride {
+                strength: check_range(a.strength, "ao.strength", 0.0, 1.0, false)?,
+                radius: check_range(a.radius, "ao.radius", 0.0, 10.0, true)?,
+                tint: opt_color(&a.tint, "ao.tint")?,
+            };
+        }
+        if let Some(v) = &self.variation {
+            o.variation = VariationOverride {
+                hue: check_range(v.hue, "variation.hue", 0.0, 180.0, false)?,
+                value: check_range(v.value, "variation.value", 0.0, 1.0, false)?,
+                scale: check_range(v.scale, "variation.scale", 0.0, 1000.0, true)?,
+            };
+        }
+        Ok(o)
+    }
+}
+
+fn r3(v: f32) -> f64 {
+    (v as f64 * 1e3).round() / 1e3
+}
+
+/// A finish as tool JSON (colors as hex).
+pub(crate) fn finish_json(f: &Finish) -> Value {
+    json!({
+        "edges": {
+            "highlight": r3(f.edges.highlight), "highlight_tint": f.edges.highlight_tint.hex(),
+            "width": r3(f.edges.width), "crease": r3(f.edges.crease),
+            "crease_tint": f.edges.crease_tint.hex(), "angle": r3(f.edges.angle),
+            "irregularity": r3(f.edges.irregularity), "falloff": f.edges.falloff,
+        },
+        "ao": { "strength": r3(f.ao.strength), "radius": r3(f.ao.radius), "tint": f.ao.tint.hex() },
+        "variation": { "hue": r3(f.variation.hue), "value": r3(f.variation.value), "scale": r3(f.variation.scale) },
+    })
+}
+
+/// Only the set fields of an override, as tool JSON.
+pub(crate) fn override_json(o: &FinishOverride) -> Value {
+    let full = finish_json(&Finish::default().resolve(o));
+    let set: [(&str, &str, bool); 14] = [
+        ("edges", "highlight", o.edges.highlight.is_some()),
+        ("edges", "highlight_tint", o.edges.highlight_tint.is_some()),
+        ("edges", "width", o.edges.width.is_some()),
+        ("edges", "crease", o.edges.crease.is_some()),
+        ("edges", "crease_tint", o.edges.crease_tint.is_some()),
+        ("edges", "angle", o.edges.angle.is_some()),
+        ("edges", "irregularity", o.edges.irregularity.is_some()),
+        ("edges", "falloff", o.edges.falloff.is_some()),
+        ("ao", "strength", o.ao.strength.is_some()),
+        ("ao", "radius", o.ao.radius.is_some()),
+        ("ao", "tint", o.ao.tint.is_some()),
+        ("variation", "hue", o.variation.hue.is_some()),
+        ("variation", "value", o.variation.value.is_some()),
+        ("variation", "scale", o.variation.scale.is_some()),
+    ];
+    let mut out = Map::new();
+    for (sec, field, is_set) in set {
+        if is_set {
+            let e = out
+                .entry(sec.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            e[field] = full[sec][field].clone();
+        }
+    }
+    Value::Object(out)
+}
+
+/// The thin-band warning, if any node has one.
+pub(crate) fn thin_warning(nodes: &[String]) -> Option<String> {
+    (!nodes.is_empty()).then(|| {
+        format!(
+            "edge band under 1.5 texels on nodes: {}; raise the resolution (bake_texture) or widen edges.width",
+            nodes.join(", ")
+        )
+    })
+}
+
+/// Give `faces` (painted ones) of `node` their op with `ov` merged into its override
+/// (after clearing it when `reset`). Returns (faces changed, affected instances, first
+/// face's override).
+pub(crate) fn override_faces(
+    o: &mut Object,
+    node: NodeId,
+    faces: &BTreeSet<u32>,
+    ov: &FinishOverride,
+    reset: bool,
+) -> ToolResult<(usize, Vec<String>, FinishOverride)> {
+    let mesh = o.require_mesh(node)?;
+    let painted: BTreeSet<u32> = faces
+        .iter()
+        .copied()
+        .filter(|f| mesh.face(*f).is_some_and(|x| x.paint.is_some()))
+        .collect();
+    if painted.is_empty() {
+        return Err(ToolError::invalid(
+            "the selected faces are unpainted: paint them first (finishes apply over paint)",
+        ));
+    }
+    let inst = retarget(o, node, &painted, |old| {
+        let mut op = old.cloned().expect("painted faces have an op");
+        if reset {
+            op.finish = FinishOverride::default();
+        }
+        op.finish.merge(ov);
+        op
+    })?;
+    let first = *painted.iter().next().unwrap();
+    let mesh = o.require_mesh(node)?;
+    let slot = mesh.face(first).and_then(|f| f.paint).unwrap();
+    Ok((painted.len(), inst, o.state.paint.ops[slot as usize].finish))
+}
+
+/// A paint kind as tool JSON (ramps and patterns).
+fn kind_json(k: &PaintKind) -> Value {
+    let hexes = |c: &[Rgba]| c.iter().map(|x| x.hex()).collect::<Vec<_>>();
+    let v3 = |v: Vec3| [r3(v.x), r3(v.y), r3(v.z)];
+    match k {
+        PaintKind::Ramp {
+            colors,
+            scale,
+            stretch,
+            warp,
+            space,
+            ..
+        } => json!({
+            "tool": "paint_ramp", "colors": hexes(colors), "scale": r3(*scale),
+            "stretch": v3(*stretch), "warp": r3(*warp), "space": space,
+        }),
+        PaintKind::Pattern {
+            pattern,
+            size,
+            gap,
+            gap_color,
+            colors,
+            grain,
+            axis,
+            space,
+            ..
+        } => json!({
+            "tool": "paint_pattern", "pattern": pattern, "size": [r3(size.x), r3(size.y)],
+            "gap": r3(*gap), "gap_color": gap_color.hex(), "colors": hexes(colors),
+            "grain": r3(*grain), "axis": v3(*axis), "space": space,
+        }),
+        _ => json!({}),
+    }
+}
+
+fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolOutput> {
+    let base = opt_color(&p.base, "base")?;
+    let scale = check_positive(p.scale.unwrap_or(1.0), "scale")?;
+    let (kind, ov) = super::presets::expand(&p.preset, base, scale, p.seed)?;
+    let k = kind.clone();
+    let ((count, name, inst, thin), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+        require_texture(o, "paint_material")?;
+        let id = o.resolve_node(p.node.as_deref())?;
+        let faces = select(o, id, &p.selector)?;
+        let inst = retarget(o, id, &faces, |old| {
+            let mut finish = old.map(|x| x.finish).unwrap_or_default();
+            finish.merge(&ov);
+            PaintOp {
+                node: Some(id),
+                kind: k.clone(),
+                finish,
+            }
+        })?;
+        Ok((
+            faces.len(),
+            o.node_name(id).to_string(),
+            inst,
+            mf_paint::thin_edge_nodes(o),
+        ))
+    })?;
+    let mut extra = json!({
+        "preset": p.preset,
+        "operation": kind_json(&kind),
+        "finish": override_json(&ov),
+    });
+    if let Some(w) = thin_warning(&thin) {
+        extra["warnings"] = json!([w]);
+    }
+    Ok(finish(&p.object, &name, version, count, inst, extra))
+}
+
+fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
+    let ov = p.to_override()?;
+    let scoped = p.node.is_some() || p.selector.is_some();
+    let ((node, count, inst, resolved, thin), version) =
+        ctx.engine.mutate(ctx, &p.object, |o| {
+            require_texture(o, "set_finish")?;
+            if !scoped {
+                if p.reset {
+                    o.state.paint.finish = Finish::default();
+                }
+                o.state.paint.finish = o.state.paint.finish.resolve(&ov);
+                let f = o.state.paint.finish;
+                return Ok((None, None, Vec::new(), f, mf_paint::thin_edge_nodes(o)));
+            }
+            let id = o.resolve_node(p.node.as_deref())?;
+            let faces = select(o, id, p.selector.as_ref().unwrap_or(&Selector::All))?;
+            let (n, inst, fo) = override_faces(o, id, &faces, &ov, p.reset)?;
+            let f = o.state.paint.finish.resolve(&fo);
+            Ok((
+                Some(o.node_name(id).to_string()),
+                Some(n),
+                inst,
+                f,
+                mf_paint::thin_edge_nodes(o),
+            ))
+        })?;
+    let mut m = resp(&p.object, node.as_deref(), version);
+    if let Some(n) = count {
+        m.insert("faces".into(), json!(n));
+    }
+    m.insert("finish".into(), finish_json(&resolved));
+    if !inst.is_empty() {
+        m.insert("affected_instances".into(), json!(inst));
+    }
+    if let Some(w) = thin_warning(&thin) {
+        m.insert("warnings".into(), json!([w]));
+    }
+    Ok(ToolOutput::json(Value::Object(m)))
 }
 
 fn clear_paint(ctx: &ToolContext, p: ClearPaintParams) -> ToolResult<ToolOutput> {
@@ -805,6 +1442,9 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
         "coverage_pct".into(),
         json!((stats.texels_painted as f64 / total * 1000.0).round() / 10.0),
     );
+    if let Some(w) = thin_warning(&stats.thin_edge_nodes) {
+        m.insert("warnings".into(), json!([w]));
+    }
     if stats.faces_without_uvs > 0 {
         m.insert(
             "hint".into(),
@@ -818,9 +1458,16 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
 fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolOutput> {
     let (tex, mode, edges, version) = ctx.engine.read(&p.object, |o| {
         let mode = o.state.paint.mode;
-        let tex = match mode {
-            PaintMode::Palette => Arc::new(o.state.paint.palette_texture()),
-            PaintMode::Texture => mf_paint::baked(o),
+        if p.channel != Channel::Color {
+            require_texture(o, "render_texture with a mask channel")?;
+        }
+        let tex = match (mode, p.channel) {
+            (PaintMode::Palette, _) => Arc::new(o.state.paint.palette_texture()),
+            (PaintMode::Texture, Channel::Color) => mf_paint::baked(o),
+            (PaintMode::Texture, ch) => {
+                let pd = &o.state.paint;
+                Arc::new(mf_paint::bake_channel(o, pd.resolution, pd.padding, ch).0)
+            }
         };
         let edges = (mode == PaintMode::Texture && p.show_islands).then(|| island_edges(o));
         Ok((tex, mode, edges, o.version))
@@ -828,6 +1475,7 @@ fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolO
     let png = preview_image(&tex, edges.as_ref());
     let mut m = resp(&p.object, None, version);
     m.insert("mode".into(), json!(mode));
+    m.insert("channel".into(), json!(p.channel));
     m.insert(
         "texture".into(),
         json!({ "width": tex.width, "height": tex.height }),

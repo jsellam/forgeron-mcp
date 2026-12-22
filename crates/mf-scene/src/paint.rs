@@ -92,6 +92,163 @@ pub enum PaintKind {
         scale: f32,
         seed: u32,
     },
+    /// Noise (optionally domain-warped) mapped through color stops. `scale` is the
+    /// feature size in meters, `stretch` multiplies it per axis (in `space`).
+    Ramp {
+        colors: Vec<Rgba>,
+        scale: f32,
+        stretch: Vec3,
+        warp: f32,
+        seed: u32,
+        space: PaintSpace,
+    },
+    /// A procedural pattern projected on each face's dominant plane (in `space`):
+    /// cells of `size` meters separated by `gap` meters of `gap_color`, each cell
+    /// picking its color from the `colors` ramp, with `grain` (0-1) inner variation.
+    Pattern {
+        pattern: PatternKind,
+        size: Vec2,
+        gap: f32,
+        gap_color: Rgba,
+        colors: Vec<Rgba>,
+        grain: f32,
+        /// Row offset as a fraction of the cell length (bricks; default 0.5).
+        offset: Option<f32>,
+        /// Direction the cells are long along (unit).
+        axis: Vec3,
+        space: PaintSpace,
+        seed: u32,
+    },
+}
+
+/// Procedural patterns of [`PaintKind::Pattern`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternKind {
+    Bricks,
+    Tiles,
+    Planks,
+    Cells,
+}
+
+/// Edge band profile.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Falloff {
+    /// A painted stroke: full strength across the band, short fade at its border.
+    #[default]
+    Hard,
+    /// A gradient from the edge to the band's border.
+    Soft,
+}
+
+/// Defines a finish section and its sparse override: same fields, each optional.
+macro_rules! finish_section {
+    ($(#[$m:meta])* $name:ident / $over:ident { $($(#[$fm:meta])* $f:ident : $t:ty = $d:expr),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+        pub struct $name { $($(#[$fm])* pub $f: $t),* }
+
+        impl Default for $name {
+            fn default() -> Self { $name { $($f: $d),* } }
+        }
+
+        #[doc = concat!("Sparse override of [`", stringify!($name), "`]: unset fields follow the object defaults.")]
+        #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+        pub struct $over { $(pub $f: Option<$t>),* }
+
+        impl $over {
+            pub fn is_empty(&self) -> bool { true $(&& self.$f.is_none())* }
+            fn merge(&mut self, newer: &$over) { $(if newer.$f.is_some() { self.$f = newer.$f; })* }
+        }
+
+        impl $name {
+            fn resolve(&self, o: &$over) -> $name { $name { $($f: o.$f.unwrap_or(self.$f)),* } }
+        }
+    };
+}
+
+finish_section!(
+    /// Highlights on convex edges and dark lines in concave ones.
+    EdgeFinish / EdgeOverride {
+        /// 0-1.
+        highlight: f32 = 0.0,
+        highlight_tint: Rgba = Rgba([0xFF, 0xF4, 0xE0, 255]),
+        /// Band width in meters.
+        width: f32 = 0.03,
+        /// 0-1.
+        crease: f32 = 0.0,
+        crease_tint: Rgba = Rgba([0x4A, 0x40, 0x58, 255]),
+        /// Minimum dihedral angle (degrees) for an edge to count.
+        angle: f32 = 30.0,
+        /// 0-1: noise-modulated band width.
+        irregularity: f32 = 0.3,
+        falloff: Falloff = Falloff::Hard,
+    }
+);
+
+finish_section!(
+    /// Ambient occlusion.
+    AoFinish / AoOverride {
+        strength: f32 = 0.0,
+        /// Occlusion distance in meters.
+        radius: f32 = 0.5,
+        tint: Rgba = Rgba([0x5A, 0x5A, 0x78, 255]),
+    }
+);
+
+finish_section!(
+    /// Low-frequency world-space color drift.
+    VariationFinish / VariationOverride {
+        /// Hue drift amplitude in degrees.
+        hue: f32 = 0.0,
+        /// Value drift amplitude, 0-1.
+        value: f32 = 0.0,
+        /// Feature size in meters.
+        scale: f32 = 1.0,
+    }
+);
+
+/// Geometry-driven effects applied over paint operations when baking.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Finish {
+    pub edges: EdgeFinish,
+    pub ao: AoFinish,
+    pub variation: VariationFinish,
+}
+
+/// Sparse override of [`Finish`], carried by a paint operation.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct FinishOverride {
+    pub edges: EdgeOverride,
+    pub ao: AoOverride,
+    pub variation: VariationOverride,
+}
+
+impl Finish {
+    /// These defaults with the override's set fields applied.
+    pub fn resolve(&self, o: &FinishOverride) -> Finish {
+        Finish {
+            edges: self.edges.resolve(&o.edges),
+            ao: self.ao.resolve(&o.ao),
+            variation: self.variation.resolve(&o.variation),
+        }
+    }
+}
+
+impl FinishOverride {
+    /// Apply `newer`'s set fields over these.
+    pub fn merge(&mut self, newer: &FinishOverride) {
+        self.edges.merge(&newer.edges);
+        self.ao.merge(&newer.ao);
+        self.variation.merge(&newer.variation);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty() && self.ao.is_empty() && self.variation.is_empty()
+    }
 }
 
 /// A texture-mode paint operation. Faces refer to it by index through `Face::paint`
@@ -102,6 +259,19 @@ pub struct PaintOp {
     /// Node whose world transform defines world space (gradient, noise).
     pub node: Option<NodeId>,
     pub kind: PaintKind,
+    /// Finish fields that differ from the object defaults for the faces using this op.
+    pub finish: FinishOverride,
+}
+
+impl PaintOp {
+    /// An operation with no finish override.
+    pub fn new(node: Option<NodeId>, kind: PaintKind) -> PaintOp {
+        PaintOp {
+            node,
+            kind,
+            finish: FinishOverride::default(),
+        }
+    }
 }
 
 /// Paint data of one object.
@@ -116,6 +286,8 @@ pub struct PaintData {
     pub resolution: u32,
     /// Dilation of island borders when baking, in pixels.
     pub padding: u32,
+    /// Finish defaults of the object (texture mode).
+    pub finish: Finish,
 }
 
 impl Default for PaintData {
@@ -126,6 +298,7 @@ impl Default for PaintData {
             ops: Vec::new(),
             resolution: 512,
             padding: 4,
+            finish: Finish::default(),
         }
     }
 }
@@ -239,6 +412,24 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_resolve_and_merge() {
+        let base = Finish::default();
+        let mut o = FinishOverride::default();
+        assert!(o.is_empty());
+        assert_eq!(base.resolve(&o), base);
+        o.edges.highlight = Some(0.6);
+        let r = base.resolve(&o);
+        assert_eq!(r.edges.highlight, 0.6);
+        assert_eq!(r.edges.width, 0.03); // unset field follows defaults
+        let mut newer = FinishOverride::default();
+        newer.edges.width = Some(0.05);
+        o.merge(&newer);
+        assert_eq!(o.edges.highlight, Some(0.6));
+        assert_eq!(o.edges.width, Some(0.05));
+        assert!(!o.is_empty());
+    }
 
     #[test]
     fn palette_uvs_sample_their_own_cell() {

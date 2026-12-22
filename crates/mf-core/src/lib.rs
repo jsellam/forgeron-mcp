@@ -2,6 +2,7 @@
 //!
 //! This crate is free of I/O and async code.
 
+pub mod edge_selector;
 pub mod error;
 pub mod idlist;
 pub mod math;
@@ -10,9 +11,11 @@ pub mod normals;
 pub mod ops;
 pub mod primitives;
 pub mod selector;
+pub mod shapes;
 pub mod topology;
 pub mod triangulate;
 
+pub use edge_selector::EdgeSelector;
 pub use error::{ErrorCode, ToolError, ToolResult};
 pub use idlist::{EdgeList, EdgeRef, IdList, format_ids};
 pub use mesh::{Edge, EdgeId, Face, FaceId, IdCounters, Mesh, OpReport, UvStatus, VertId};

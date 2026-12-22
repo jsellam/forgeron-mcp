@@ -84,6 +84,17 @@ fn set_checked(n: &mut Node, m: Mat4) -> ToolResult<()> {
     Ok(())
 }
 
+/// What [`Object::join_nodes`] did.
+#[derive(Debug, Clone, Default)]
+pub struct JoinReport {
+    /// Each joined node (in order) and the target faces its geometry became.
+    pub faces: Vec<(String, Vec<mf_core::FaceId>)>,
+    /// Children of joined nodes that were not joined, now children of the target.
+    pub reparented: Vec<String>,
+    /// Nodes removed by the join.
+    pub removed: Vec<String>,
+}
+
 /// Everything history snapshots: nodes, meshes, paint. Cloning is cheap
 /// (meshes are shared behind `Arc` and copied on write).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +135,10 @@ pub struct Object {
     /// Baked texture for the current version (texture mode), computed lazily.
     #[serde(skip)]
     pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::Texture>)>>>,
+    /// Ambient occlusion per texel, keyed by a hash of what it depends on (geometry,
+    /// UVs, transforms, resolution, AO radii), so repainting does not recompute it.
+    #[serde(skip)]
+    pub ao_cache: Arc<std::sync::Mutex<Option<(u64, Arc<Vec<f32>>)>>>,
 }
 
 impl Object {
@@ -148,6 +163,7 @@ impl Object {
             owner: None,
             owner_seen: None,
             bake_cache: Default::default(),
+            ao_cache: Default::default(),
         })
     }
 
@@ -560,6 +576,161 @@ impl Object {
             }
         }
         Ok(users.into_iter().filter(|&u| u != node).collect())
+    }
+
+    /// Join `sources` into `target`: their geometry is copied into the target's mesh
+    /// at the same place in the world (UVs, paint, smooth flags, groups, sharp edges and
+    /// seams kept; mirrored copies are rewound so they still face outward), then the
+    /// source nodes are removed. Children of a source that are not joined move under the
+    /// target, keeping their world placement. Paint operations tied to a source node now
+    /// use the target's frame. With `name_groups`, each source's faces also form a group
+    /// named after the source node.
+    pub fn join_nodes(
+        &mut self,
+        target: NodeId,
+        sources: &[NodeId],
+        name_groups: bool,
+    ) -> ToolResult<JoinReport> {
+        let mut order: Vec<NodeId> = Vec::new();
+        for &s in sources {
+            if !order.contains(&s) {
+                order.push(s);
+            }
+        }
+        for &s in &order {
+            if s == target {
+                return Err(ToolError::invalid(format!(
+                    "node '{}' cannot be joined into itself",
+                    self.node_name(s)
+                ))
+                .hint("leave the target out of the nodes to join"));
+            }
+            if s == self.root() {
+                return Err(
+                    ToolError::invalid("the root node cannot be joined into another node")
+                        .hint("make the root the target instead"),
+                );
+            }
+            if self.is_ancestor(s, target) {
+                return Err(ToolError::invalid(format!(
+                    "node '{}' is an ancestor of the target '{}'",
+                    self.node_name(s),
+                    self.node_name(target)
+                ))
+                .hint("join into the ancestor instead (target = the ancestor), or exclude it"));
+            }
+        }
+        let joined: std::collections::BTreeSet<NodeId> = order.iter().copied().collect();
+        if self.node(target).mesh.is_some() {
+            self.make_unique(target)?;
+        }
+        let to_target = self.world_matrix(target).inverse();
+        if !to_target.is_finite() {
+            return Err(ToolError::new(
+                ErrorCode::GeometryError,
+                format!(
+                    "node '{}' has a degenerate transform",
+                    self.node_name(target)
+                ),
+            )
+            .hint("give the target a non-zero scale"));
+        }
+        let mut report = JoinReport::default();
+        for &s in &order {
+            let name = self.node_name(s).to_string();
+            let Some(mid) = self.node(s).mesh else {
+                report.faces.push((name, Vec::new()));
+                continue;
+            };
+            let src: Arc<Mesh> = self.state.meshes[&mid].clone();
+            let m = to_target * self.world_matrix(s);
+            if !m.is_finite() {
+                return Err(ToolError::new(
+                    ErrorCode::GeometryError,
+                    format!("node '{name}' has a degenerate transform"),
+                ));
+            }
+            let flip = m.determinant() < 0.0;
+            let dst = self.mesh_mut(target);
+            let mut vmap: std::collections::HashMap<mf_core::VertId, mf_core::VertId> =
+                std::collections::HashMap::new();
+            let mut fmap: BTreeMap<mf_core::FaceId, mf_core::FaceId> = BTreeMap::new();
+            for (f, face) in src.faces() {
+                let mut verts = Vec::with_capacity(face.verts.len());
+                for v in &face.verts {
+                    let nv = match vmap.get(v) {
+                        Some(&nv) => nv,
+                        None => {
+                            let p = src.pos(*v)?;
+                            let nv = dst.add_vertex(m.transform_point3(p));
+                            vmap.insert(*v, nv);
+                            nv
+                        }
+                    };
+                    verts.push(nv);
+                }
+                let mut uvs = face.uvs.clone();
+                if flip {
+                    verts.reverse();
+                    if let Some(u) = uvs.as_mut() {
+                        u.reverse();
+                    }
+                }
+                let nf = dst.add_face(mf_core::Face {
+                    verts,
+                    uvs,
+                    smooth: face.smooth,
+                    paint: face.paint,
+                })?;
+                fmap.insert(f, nf);
+            }
+            for (_, e) in src.edges() {
+                if !(e.seam || e.sharp) {
+                    continue;
+                }
+                let (Some(&a), Some(&b)) = (vmap.get(&e.v[0]), vmap.get(&e.v[1])) else {
+                    continue;
+                };
+                if let Some(id) = dst.edge_id(a, b)
+                    && let Some(de) = dst.edge_mut(id)
+                {
+                    de.seam |= e.seam;
+                    de.sharp |= e.sharp;
+                }
+            }
+            for (g, set) in &src.groups {
+                let mapped: Vec<_> = set.iter().filter_map(|f| fmap.get(f).copied()).collect();
+                if !mapped.is_empty() {
+                    dst.add_to_group(g, mapped);
+                }
+            }
+            let new_faces: Vec<_> = fmap.values().copied().collect();
+            if name_groups && !new_faces.is_empty() {
+                dst.add_to_group(&name, new_faces.iter().copied());
+            }
+            report.faces.push((name, new_faces));
+        }
+        for &s in &order {
+            for c in self.node(s).children.clone() {
+                if !joined.contains(&c) {
+                    self.reparent(c, target, true)?;
+                    report.reparented.push(self.node_name(c).to_string());
+                }
+            }
+        }
+        for &s in &order {
+            if self.state.nodes.contains_key(&s) {
+                report.removed.push(self.node_name(s).to_string());
+                self.remove_node(s, false)?;
+            }
+        }
+        for op in &mut self.state.paint.ops {
+            if op.node.is_some_and(|n| joined.contains(&n)) {
+                op.node = Some(target);
+            }
+        }
+        self.gc_meshes();
+        Ok(report)
     }
 
     /// World-space bounds of a node subtree (visible nodes with meshes).

@@ -1,0 +1,303 @@
+# Modeling with MeshForge
+
+How to build an asset that matches its reference and works in a game. This guide is for the
+agents that drive MeshForge, and for the people who review their work. It applies to any kind
+of asset: props, furniture, buildings, vehicles, characters, creatures, terrain pieces.
+
+Read it from an agent with the `guide` tool (`guide {}` lists the topics, `guide {"topic":"blockout"}`
+returns one), or from a terminal with `meshforge guide` and `meshforge guide <topic>`. The
+parameters of each tool are in `docs/TOOLS.md` (`meshforge tools <tool>`).
+
+## Principles: what a good model needs
+
+1. **Silhouette first.** A model is judged first by its outline from the viewer's point of view.
+   Build every major part from its outline (traced, revolved or swept), not by stacking boxes
+   until the volume looks roughly right.
+2. **Big, medium, small.** Primary forms (silhouette and proportions), then secondary forms
+   (plates, panels, bevels, layering, folds), then tertiary details (fasteners, vents, lights,
+   markings). Finish one level on the whole model before starting the next: details on wrong
+   proportions are wasted work.
+3. **Primitives only for primitive parts.** A box is right for a brick, a crate or a screen; a
+   cylinder is right for a pipe or a bolt. A torso, a shoe, a car hood, a wing, a cliff or a
+   sofa cushion is not a box: if the real part tapers, curves, has notches or angled sides, shape
+   the mesh (outline extrusion, extrude and scale, loop cuts, moving vertices).
+4. **Look after every step.** Render from the reference's point of view, list what differs, fix
+   it, render again. Never chain many edits without looking.
+5. **One rigid part, one node.** Name it for what it is (`door_left`, `wheel_front_right`,
+   `forearm_l`), put its pivot where it moves, keep symmetric parts symmetric.
+6. **Spend polygons where they show.** On the silhouette and on curved surfaces the camera sees;
+   not on flat faces, hidden faces or interiors.
+
+## Workflow: the steps, in order
+
+0. `server_info` once: conventions are meters, +Y up, the asset's front faces +Z, Euler degrees
+   in XYZ order, left = -X side, right = +X side.
+1. **Study the reference** (topic `reference`): the camera, a parts list, proportions in one unit,
+   the color zones. Write them down before modeling.
+2. **Set up the hierarchy:** `create_object`, then one node per rigid part with `add_node`
+   (or `parent` on the first create call), positioned at its joint.
+3. **Block out the primary forms** (topic `blockout`), every part, roughly but with the right
+   outline. `checkpoint {"name":"blockout"}`.
+4. **Match the silhouette** (topic `checking`): `compare_reference` with the reference's camera
+   until the outline and proportions agree. Fix proportions now, while parts are simple.
+5. **Shape** (topic `shaping`): refine each part's outline in two views, add edge loops where
+   the outline bends, chamfer the edges. `checkpoint {"name":"shaped"}`.
+6. **Secondary and tertiary forms** (topic `detail`), part by part, densest where the reference
+   is densest. `checkpoint {"name":"detailed"}`.
+7. **Paint** (topic `paint`): color zones first, then finishes.
+8. **Verify and export** (topic `export`): `validate_mesh {"all_nodes":true}`, pivots with
+   `preview_pose`, then `export_glb`.
+
+Use `checkpoint` before any risky edit and `rollback` instead of repairing a bad result by hand.
+
+## Reference: reading a picture before modeling
+
+**Find the camera.** Most references are perspective pictures, often from a low angle for heroic
+subjects or a three-quarter view for products. With `compare_reference`:
+
+- yaw: 0 looks at the front (+Z), 90 at the right side (+X), -90 at the left side; a
+  three-quarter view showing the asset's front and its right side is about 30-45;
+- pitch: positive looks from above, **negative looks from below** (a heroic low angle is about
+  -10 to -25); the `low` preset is only slightly above (8 degrees);
+- fov: 30-40 for a normal picture; 45-60 when near parts look much bigger than far ones (strong
+  perspective, close camera).
+
+Start from the closest preset, then change one value at a time (yaw by 10, pitch by 5, fov by
+10) until the block-out lines up with the picture. Write down the camera and reuse it for every
+comparison.
+
+**Correct for perspective.** In a strong-perspective picture the parts nearest to the camera look
+too big (the feet in a low angle, the near wing in a three-quarter view). Measure sizes on the
+parts at mid-depth, and use symmetry: the far side has the same size as the near side.
+
+**Measure in one unit.** Pick a module visible in the picture (head height, wheel diameter, door
+height, seat height) and express every part in it, then convert to meters with the asset's real
+size. Example for a character 2.4 m tall with a head 0.3 m high: "torso 2 heads high, 2.6 wide;
+upper arm 1.6 heads; shoulder pads 1.4 heads wide". Write the table; model to the table.
+
+**Make a parts list.** For each part: name, parent, outline from the front and from the side in a
+few words ("trapezoid, wider at the top, top edge slanted back"), symmetric or not, whether it
+moves (pivot), color zones. Ten to forty parts is usual; a part shown in the picture and missing
+from the list will be missing from the model.
+
+**Note the style.** Proportions (chunky, slender, exaggerated hands and feet), how big the
+chamfers are, how dense the panels and details are, whether shapes are hard-edged or soft.
+These define the style more than any texture.
+
+**Hidden sides.** Infer them from symmetry and function (a back pack has straps, a vehicle has
+a rear). Keep them plausible and simpler than the visible sides.
+
+## Blockout: building primary forms from silhouettes
+
+Choose the technique by the part's shape. In order of preference:
+
+**1. Outline extrusion: for any part with a characteristic profile** (a shoe or a car body
+seen from the side, a wing or a leaf from above, a gable wall, a sword blade, an armor plate, a
+chair side, a bracket). Trace the outline in the view where it is most recognizable, extrude it
+by the part's thickness, then close the open side.
+
+1. `add_vertices` with the outline points in a plane of the node (6 to 20 points; one point per
+   corner of the outline, more along curves).
+2. `add_face` with the vertex IDs in counter-clockwise order **seen from the side the face must
+   face**. Concave outlines (L shapes, notches) are fine.
+3. `extrude` that face with a **positive** distance (the thickness). The face moves along its
+   normal and side faces are created. A negative distance turns the part inside out.
+4. `extrude` leaves the original side open: close it with `add_face` on the original outline
+   vertices **in reverse order**. `validate_mesh` must then report `closed: true` and
+   `inside_out: false`.
+
+```
+add_vertices {"object":"glider","node":"wing_l","parent":"glider","positions":[[0.1,0,0.6],[1.8,0,0.2],[1.8,0,-0.15],[0.1,0,-0.5]]}
+  -> vertices_created "0-3"   (outline in the XZ plane, counter-clockwise seen from above)
+add_face {"object":"glider","node":"wing_l","vertices":[0,1,2,3]}      -> face 0, facing +Y
+extrude {"object":"glider","node":"wing_l","selector":{"faces":"0"},"distance":0.06}
+add_face {"object":"glider","node":"wing_l","vertices":[3,2,1,0]}      -> closes the bottom
+```
+
+Then shape the third dimension: `scale` the far end to taper the part, `loop_cut` across the
+sides and `move` vertices to curve it (topic `shaping`).
+
+**2. Extrude and scale: for limbs, branches, necks, tails, legs of furniture, horns.** Start
+from a box or a face, `extrude` the end face in steps (one step per joint or bend of the
+silhouette), and after each step `scale` and `rotate` the new end face (`selector` = the `top`
+faces the extrude returned) to follow the outline. This is classic box modeling: the part
+stays one connected mesh with edge loops where the shape changes.
+
+**3. Box with segments, then move vertex rows: for chunky masses** (a torso, a hull, a
+rock, a building mass). `create_box` with `segments` placed where the outline changes, then fit
+the outline in the front view and the side view by moving rows of vertices:
+`get_geometry` (positions) or `render_ids` to find them, `move` / `scale` with `vertices` or with
+a `position` selector (faces whose center lies in a range along an axis, e.g.
+`{"position":{"axis":"y","min":1.2}}` for everything above 1.2 m). `taper`, `shear` and `bevel`
+on `create_box` cover simple wedges and plinths in one call.
+
+**4. lathe: anything round in cross-section** (bottles, barrels, vases, domes, turrets, wheels
+with hubs, lamp bases, columns). Draw the profile as `[radius, y]` points from bottom to top;
+a point with radius 0 closes the shape on the axis. Use 8-16 `segments` for low poly.
+
+**5. sweep: anything long with a constant or tapering section** (handles, rails, frames, pipes,
+cables, arches, trims, belts, straps). Profile `{"rect":[w,h]}` or `{"circle":{...}}`, a path of
+points or an `arc`, `scales` to taper along the path, `closed` for loops.
+
+**6. Primitives, only when the part is that primitive:** `create_box`, `create_cylinder`,
+`create_cone`, `create_sphere`, `create_torus`, `create_tube`.
+
+**Symmetry.** For one symmetric part (a torso, a car body, a face), model the +X half, delete
+the faces lying on x = 0 and `mirror {"axis":"x"}`. For a left/right pair of separate parts (arms,
+wheels, wings), build the +X one, then `instance_node` with `transform.scale` `[-1,1,1]` and the
+mirrored position; it shares the mesh, renders and exports correctly. Call `make_unique` only if
+the two sides must differ.
+
+**Block-out is done when** every part of the parts list exists with its outline (not just its
+bounding box), the proportions match the table, and `compare_reference` shows no large red or
+blue region (see `checking`).
+
+## Shaping: refining forms at vertex level
+
+- **Add edges where the outline bends.** `loop_cut` across a ring of quads (`edge` as a vertex
+  pair from `get_geometry` or `render_ids`); `cuts` > 1 for curves. Then move the new loop.
+- **Taper and bulge with slices.** `scale` the faces of one slice (a `position` selector, pivot
+  `selection_center`) to narrow a waist, widen shoulders, swell a barrel or pinch an end.
+- **Angle the planes.** Real objects rarely have all faces axis-aligned: `rotate` an end face,
+  `move` the top vertices back so a front face leans, `shear` a box. Slanted planes catch light
+  differently and make the form read.
+- **Fit two views.** Fit the outline in the front view, then in the side view, then check the
+  three-quarter camera. An outline matched in one view only is not matched.
+- **Chamfer the hard edges.** `bevel` with an edge selector, e.g. `{"sharper_than":30}`, width
+  about 2-5 % of the part's size (more for a chunky stylized look). Unchamfered 90-degree edges
+  look like placeholders; chamfers catch highlights.
+- **Smooth organic parts.** `set_shading {"mode":"smooth"}` with `mark_sharp` on the edges that
+  must stay crisp, rather than many more polygons.
+- **Weld and clean.** `merge_vertices` after building pieces that should be one; `delete`
+  faces that end up inside the mesh.
+
+Look at the part after each few edits: `render` with `node`, `overlays` `{"edges":true}`, and
+`region` to zoom in.
+
+## Detail: secondary and tertiary forms
+
+Secondary forms make the difference between a block-out and a finished asset. Copy the
+reference's rhythm: where it has panels, plates and breaks, the model needs them too, and a
+large flat face with nothing on it reads as unfinished.
+
+- **Panel lines and recesses:** `inset` a face with a small `thickness` and a negative `depth`.
+- **Raised plates and steps:** `inset` then `extrude` the inner faces outward (or `inset` with a
+  positive `depth`).
+- **Layered shells** (armor plates, roof edges, cushions on a frame, bumpers): a separate node
+  slightly bigger than the part under it, sitting 1-3 mm out from it, never in the same plane.
+- **Vents, grilles, slats, teeth, windows in a row:** one, then `array` (linear `offset` or
+  `radial`), or `place_on_face` with `{"row":n}` or `{"grid":[nu,nv]}`.
+- **Fasteners, studs, knobs, feet:** `place_on_face` with `pattern` `corners` or
+  `{"perimeter":spacing}` and a `margin`; `segments: 6` gives a hexagonal head.
+- **Trims, piping, edging, cables:** `sweep` along the edge or the route.
+- **Lights, screens, glass:** inset the face, put the inner faces in a group (`group` on
+  `inset`) and paint it later.
+- **Markings and insignias:** paint (texture mode) or thin parts 1-2 mm proud of the surface.
+
+Keep detail proportionate: a fastener or vent should be readable at the camera's distance.
+Use `render` with a `camera` and `zoom` to check the detail at the size the player will see it.
+
+## Parts: hierarchy, pivots and overlaps
+
+- **Hierarchy follows the joints:** a character's `hand_l` under `forearm_l` under
+  `upper_arm_l` under `torso`; a car's `wheel_*` under `body`; a cabinet's `door_*` under
+  `carcass`. Name nodes `<part>_<side>` with `l` / `r` or `left` / `right`, consistently.
+- **Pivots** go where the part rotates: `set_pivot` with `{"edge":[a,b]}` and `align_to` for a
+  hinge, `{"face":id}` with `{"face_normal":id}` for an axle, a point for a ball joint. Check with
+  `preview_pose` (a door at 70 degrees, an arm raised).
+- **Overlaps:** parts may interpenetrate (a shoulder into a torso, a post into the ground) but
+  must never share a plane. Offset faces that sit on or into another part by at least 1-2 mm
+  (about 1 % of the part's size); `validate_mesh` lists `z_fighting` pairs.
+- **Instances** (`instance_node`) for repeated identical parts: wheels, chair legs, windows,
+  bolts. Editing one edits all.
+
+## Checking: the feedback loop
+
+Run it after every stage of the workflow, and whenever a part is finished.
+
+1. `compare_reference {"reference":"...","camera":{...}}` with the camera found in `reference`.
+   Read the third panel and the `silhouette` report: `iou` (overlap of the two outlines after
+   aligning their bounding boxes), `missing_in_model` (red: parts too small or absent) and
+   `extra_in_model` (blue: parts too big or not in the picture). Aim for an IoU above 0.8 with
+   no large region before adding details. A uniform band all around usually means a camera
+   mismatch (fov or pitch), not a modeling error.
+2. **Write the differences as a numbered list**, in this order: silhouette and proportions,
+   missing parts, part shapes, secondary forms, colors. Fix them in that order, then compare
+   again.
+3. `render` the orthographic views (`views` front, left, top) to check proportions and symmetry
+   without perspective, and a `camera` from the back to check the hidden sides.
+4. `validate_mesh {"all_nodes":true}`: no non-manifold edges, no inside-out parts, no
+   z-fighting; open boundaries only where intended (and never visible).
+5. `describe` for the face counts per node against the budget.
+
+A model is finished when a person comparing it with the reference recognizes every part, the
+outline matches from the reference's camera, and the remaining differences are deliberate.
+
+## Topology: polygons and budget
+
+- **Budget** (unless the user gives one): small prop 50-500 faces, furniture or medium prop
+  300-2 000, building or vehicle 1 000-8 000, hero character or mech 3 000-15 000. Spend it on
+  the silhouette and the curved surfaces the camera sees.
+- **Quads and planar polygons.** Keep faces planar (`validate_mesh` lists `non_planar_faces`);
+  n-gons are fine on flat caps. Engines triangulate at export.
+- **No hidden geometry.** Delete faces fully inside other parts or against the ground when
+  the budget matters.
+- **Segments:** 6-8 sides for small cylinders, 12-16 for large visible ones, 24+ only for hero
+  round shapes. Do not `subdivide` whole meshes to add detail; add edges where they change the
+  shape.
+- **Flat shading** for hard-surface low poly, **smooth shading with sharp edges** for organic
+  shapes.
+
+## Paint: color zones and finishes
+
+- **Palette mode** (default): one flat color per face, no UVs. A color boundary needs an edge:
+  model the boundary with `inset`, `loop_cut` or a separate part, then `paint_faces` /
+  `paint_group`. Put faces in groups while modeling (`group` on create, extrude and inset
+  calls) so painting is one call per zone.
+- **Texture mode** for gradients, patterns, markings, wear: `unwrap` (`auto`, or `box` for boxy
+  assets), `set_paint_mode {"mode":"texture"}`, then `paint_ramp`, `paint_pattern`,
+  `paint_gradient`, `paint_material` (presets such as `painted_metal`, `wood_planks`,
+  `stone_bricks`, `fabric`).
+- **Finishes make forms readable:** `set_finish` with `edges` (light band on convex edges, dark
+  line in creases) and `ao` (darker recesses). Check them with `render_texture` channels
+  `edges` and `ao`.
+- **Match the reference's value pattern** (where it is light, mid and dark) before matching
+  exact hues. Lights and screens: saturated, bright colors on their own group.
+
+## Export: final checks
+
+1. `validate_mesh {"all_nodes":true}` is clean.
+2. `preview_pose` on every moving part.
+3. `describe` for counts; `uv_stats` in texture mode (no overlaps, low distortion).
+4. `export_glb {"path":"exports/<name>.glb"}`.
+5. `preview` opens the live viewer for the person reviewing the asset.
+
+## CLI: using MeshForge from a terminal
+
+- Each tool is a subcommand: `meshforge <tool> <object> --param value`. Arrays are
+  comma-separated (`--size 4,3,4`), selectors and other objects are JSON
+  (`--selector '{"group":"roof"}'`), `--faces 12-16` and `--group roof` are shortcuts.
+  `meshforge call <tool> --json '{...}'` takes the exact JSON of the MCP tool.
+- Images go to `.meshforge/renders/` or to `-o file.png`; `--json` prints the exact result.
+- `meshforge run build.mf` runs one command per line (no `meshforge` prefix, `#` comments):
+  use it to replay a sequence of calls.
+- `meshforge tools <tool>` shows a tool's options; `meshforge guide <topic>` shows this guide.
+- **Do not compute geometry in external scripts.** If you are writing math to place vertices,
+  the shape most likely fits outline extrusion, `lathe`, `sweep`, `array`, `mirror`,
+  `instance_node` or `place_on_face`. If a needed operation truly does not exist, say so to
+  the user instead of working around it.
+
+## Mistakes: what to avoid
+
+- **Stacking primitives** to approximate a shape that has its own outline. The result reads as
+  a pile of blocks, not as the object.
+- **Stopping at the primary forms.** No panels, no chamfers, no layering: the asset looks like a
+  block-out even when its proportions are right.
+- **Detailing before the silhouette matches.** Fix outline and proportions first.
+- **Matching a single view.** An outline right from the front and wrong from the side.
+- **Copying perspective as proportions.** The nearest parts of a low or close picture look
+  larger than they are.
+- **Uniform detail.** The same density everywhere; follow the reference's rhythm instead.
+- **Coplanar overlaps** (z-fighting), **inside-out parts** (extrude with a negative distance,
+  faces wound clockwise), **open sides** left by `extrude` on a lone face.
+- **Not looking.** Long sequences of edits without `render` or `compare_reference`.

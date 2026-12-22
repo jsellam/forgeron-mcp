@@ -78,6 +78,11 @@ pub fn tools_markdown(reg: &Registry) -> String {
 mutating ones accept `expected_version` (CONFLICT if the object changed). From the CLI, each tool is a subcommand: \
 `meshforge <tool> <object> --param value` (see the README).\n\n",
     );
+    out.push_str(concat!(
+        "**Modeling rule.** ",
+        crate::overlap_rule!(),
+        "\n\n"
+    ));
     let mut category = "";
     out.push_str("## Contents\n");
     let mut lines: Vec<String> = Vec::new();

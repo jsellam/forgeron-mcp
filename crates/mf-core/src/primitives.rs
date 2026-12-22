@@ -11,14 +11,14 @@ use std::f32::consts::TAU;
 pub type Roles = BTreeMap<&'static str, Vec<FaceId>>;
 
 /// Adds vertices with exact-position welding (deterministic).
-struct Builder<'a> {
+pub(crate) struct Builder<'a> {
     mesh: &'a mut Mesh,
     xf: Mat4,
     map: HashMap<[i64; 3], VertId>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(mesh: &'a mut Mesh, xf: Mat4) -> Self {
+    pub(crate) fn new(mesh: &'a mut Mesh, xf: Mat4) -> Self {
         Builder {
             mesh,
             xf,
@@ -27,7 +27,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Add (or reuse) a vertex at local primitive position `p`.
-    fn vert(&mut self, p: Vec3) -> VertId {
+    pub(crate) fn vert(&mut self, p: Vec3) -> VertId {
         let key = [p.x, p.y, p.z].map(|c| (c as f64 * 1e6).round() as i64);
         if let Some(&v) = self.map.get(&key) {
             return v;
@@ -37,7 +37,7 @@ impl<'a> Builder<'a> {
         v
     }
 
-    fn face(&mut self, verts: Vec<VertId>) -> ToolResult<FaceId> {
+    pub(crate) fn face(&mut self, verts: Vec<VertId>) -> ToolResult<FaceId> {
         self.mesh.add_face(Face::new(verts))
     }
 
@@ -66,7 +66,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-fn positive(name: &str, v: f32) -> ToolResult<()> {
+pub(crate) fn positive(name: &str, v: f32) -> ToolResult<()> {
     if !(v.is_finite() && v > 0.0) {
         return Err(ToolError::invalid(format!(
             "{name} must be a positive number (got {v})"
@@ -75,7 +75,7 @@ fn positive(name: &str, v: f32) -> ToolResult<()> {
     Ok(())
 }
 
-fn count(name: &str, v: u32, min: u32, max: u32) -> ToolResult<()> {
+pub(crate) fn count(name: &str, v: u32, min: u32, max: u32) -> ToolResult<()> {
     if v < min || v > max {
         return Err(ToolError::invalid(format!(
             "{name} must be between {min} and {max} (got {v})"
@@ -144,7 +144,7 @@ fn ring(b: &mut Builder, r: f32, y: f32, segments: u32) -> Vec<VertId> {
 }
 
 /// Cylinder / cone / frustum along Y, centered at the origin before placement.
-fn create_frustum(
+pub(crate) fn create_frustum(
     mesh: &mut Mesh,
     xf: Mat4,
     r_bottom: f32,

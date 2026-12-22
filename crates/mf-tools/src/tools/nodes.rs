@@ -133,6 +133,29 @@ pub struct SetTransformParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct JoinNodesParams {
+    pub object: String,
+    /// Node that receives the geometry; it keeps its name, transform and pivot.
+    pub target: String,
+    /// Nodes to join into the target (default: the target's descendants).
+    #[serde(default)]
+    pub nodes: Option<Vec<String>>,
+    /// Also join the descendants of the listed nodes (default true).
+    #[serde(default = "yes")]
+    pub descendants: bool,
+    /// Nodes to leave out, with their subtrees: they stay separate nodes (moved under the target if their parent is joined).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Also join hidden nodes (default false: hidden nodes stay separate).
+    #[serde(default)]
+    pub include_hidden: bool,
+    /// Put the faces of each joined node in a group named after it, so they stay selectable (default true).
+    #[serde(default = "yes")]
+    pub name_groups: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VisibilityParams {
     pub object: String,
     pub node: String,
@@ -199,9 +222,25 @@ Example: make_unique {\"object\":\"cart\",\"node\":\"wheel_rr\"}",
             "nodes",
             Mutate,
             Object,
-            "Set a node's local transform (relative to its parent); omitted fields are unchanged. Rotation: Euler degrees, XYZ order. \
-Example: set_transform {\"object\":\"car\",\"node\":\"door_left\",\"rotation_deg\":[0,-30,0]}",
+            concat!(
+                "Set a node's local transform (relative to its parent); omitted fields are unchanged. Rotation: Euler degrees, XYZ order. ",
+                crate::overlap_hint!(),
+                " Example: set_transform {\"object\":\"car\",\"node\":\"door_left\",\"rotation_deg\":[0,-30,0]}"
+            ),
             set_transform,
+        ),
+        ToolSpec::new(
+            "join_nodes",
+            "nodes",
+            Mutate,
+            Object,
+            "Join nodes into one: their geometry moves into `target`'s mesh at the same place in the world (UVs, paint, \
+smooth shading, groups, sharp edges and seams kept; mirrored instances are rewound to face outward), then the joined nodes \
+are removed. Each mesh is one draw call once exported, so join the parts that never move on their own (a plate, its \
+bolts and lights) into the node of the joint that carries them. Children that are not joined move under the target. \
+Each joined node's faces form a group named after it. Procedural paint in local space (patterns, ramps) follows the \
+target's axes afterwards. Example: join_nodes {\"object\":\"robot\",\"target\":\"forearm\",\"exclude\":[\"hand\"]}",
+            join_nodes,
         ),
         ToolSpec::new(
             "set_visibility",
@@ -335,6 +374,73 @@ fn set_transform(ctx: &ToolContext, p: SetTransformParams) -> ToolResult<ToolOut
     })?;
     let mut m = resp(&p.object, Some(&name), v);
     m.insert("transform".into(), t);
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
+    let ((rep, target_faces), v) = ctx.engine.mutate(ctx, &p.object, |o| {
+        let target = o.resolve_node(Some(&p.target))?;
+        let mut excluded = std::collections::BTreeSet::new();
+        for name in &p.exclude {
+            let id = o.resolve_node(Some(name))?;
+            excluded.extend(o.subtree(id));
+        }
+        let mut cands: Vec<mf_scene::NodeId> = Vec::new();
+        match &p.nodes {
+            Some(names) => {
+                if names.is_empty() {
+                    return Err(ToolError::invalid("nodes is empty").hint(
+                        "list the nodes to join, or omit nodes to join the target's descendants",
+                    ));
+                }
+                for name in names {
+                    let id = o.resolve_node(Some(name))?;
+                    if p.descendants {
+                        cands.extend(o.subtree(id));
+                    } else {
+                        cands.push(id);
+                    }
+                }
+            }
+            None => {
+                if !p.descendants {
+                    return Err(ToolError::invalid("nothing to join").hint(
+                        "list nodes, or leave descendants=true to join the target's descendants",
+                    ));
+                }
+                cands.extend(o.subtree(target).into_iter().skip(1));
+            }
+        }
+        let mut sources = Vec::new();
+        for id in cands {
+            if id == target || excluded.contains(&id) || sources.contains(&id) {
+                continue;
+            }
+            if !p.include_hidden && !o.effective_visible(id) {
+                continue;
+            }
+            sources.push(id);
+        }
+        if sources.is_empty() {
+            return Err(ToolError::invalid("no node left to join")
+                .hint("check nodes / exclude, or set include_hidden=true for hidden nodes"));
+        }
+        let rep = o.join_nodes(target, &sources, p.name_groups)?;
+        let faces = o.node_mesh(target).map(|m| m.face_count()).unwrap_or(0);
+        Ok((rep, faces))
+    })?;
+    let mut m = resp(&p.object, Some(&p.target), v);
+    let per_node: serde_json::Map<String, Value> = rep
+        .faces
+        .iter()
+        .map(|(n, f)| (n.clone(), ids(f.iter().copied())))
+        .collect();
+    let added: usize = rep.faces.iter().map(|(_, f)| f.len()).sum();
+    m.insert("joined".into(), json!(rep.removed));
+    m.insert("faces_by_node".into(), Value::Object(per_node));
+    m.insert("faces_added".into(), json!(added));
+    m.insert("target_faces".into(), json!(target_faces));
+    m.insert("reparented".into(), json!(rep.reparented));
     Ok(ToolOutput::json(Value::Object(m)))
 }
 

@@ -11,9 +11,15 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub const INSTRUCTIONS: &str = "MeshForge builds low-poly 3D game assets. Units are meters, +Y is up, assets face +Z. \
-Typical flow: create_object -> create_box/cylinder/... -> extrude/inset/bevel -> render (look at the image) -> fix -> export_glb. \
-Every response returns the IDs it created and the object version. Call server_info for conventions.";
+pub const INSTRUCTIONS: &str = concat!(
+    "MeshForge builds low-poly 3D game assets. Units are meters, +Y is up, assets face +Z. \
+Before modeling, read the guide tool (guide {}), then the topic of each stage. The method: study the reference, \
+block out every part from its silhouette (outline extrusion, extrude and scale, lathe, sweep; primitives only for \
+parts that are primitive), compare_reference from the picture's camera, shape at vertex level, add secondary details, \
+paint, validate_mesh, export_glb. Look at a render after every few edits. \
+Every response returns the IDs it created and the object version. Call server_info for conventions. ",
+    mf_tools::overlap_rule!()
+);
 
 /// MCP handler over an engine and a registry.
 #[derive(Clone)]

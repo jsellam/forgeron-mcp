@@ -38,7 +38,10 @@ fn paint_car(env: &Env) {
 /// texture sampled at the triangle's UV centroid) equals the color MeshForge renders.
 fn assert_glb_matches_render(env: &Env, object: &str) -> Value {
     let path = format!("exports/{object}.glb");
-    let r = env.call("export_glb", json!({"object": object, "path": path}));
+    let r = env.call(
+        "export_glb",
+        json!({"object": object, "path": path, "tangents": true}),
+    );
     let bytes = std::fs::read(r.json["path"].as_str().unwrap()).unwrap();
     let (doc, buffers, images) = gltf::import_slice(&bytes).expect("valid glb");
     assert_eq!(doc.materials().count(), 1);

@@ -38,4 +38,49 @@ fn server_info_reports_conventions() {
         .call(&ToolContext::new(&e), "server_info", json!({}))
         .unwrap();
     assert_eq!(out.json["conventions"]["up"], "+Y");
+    let rules = out.json["modeling_rules"].as_array().unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("z-fighting"))
+    );
+}
+
+#[test]
+fn geometry_placing_tools_carry_the_overlap_rule() {
+    let reg = registry();
+    for name in [
+        "create_box",
+        "create_plane",
+        "create_cylinder",
+        "create_cone",
+        "create_sphere",
+        "add_vertices",
+        "move",
+        "set_transform",
+        "create_torus",
+        "create_tube",
+        "lathe",
+        "sweep",
+    ] {
+        let spec = reg.tools().iter().find(|t| t.name == name).unwrap();
+        assert!(
+            spec.description.contains("z-fighting"),
+            "{name} lacks the overlap rule"
+        );
+    }
+}
+
+#[test]
+fn preview_needs_a_host_process() {
+    let e = engine();
+    let err = registry()
+        .call(&ToolContext::new(&e), "preview", json!({"open": false}))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(err.hint.unwrap().contains("meshforge preview"));
+    let err = registry()
+        .call(&ToolContext::new(&e), "preview", json!({"object": "nope"}))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
 }
