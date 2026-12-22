@@ -9,6 +9,7 @@ build = "build.rs"
 [dependencies]
 mf-core.workspace = true
 glam.workspace = true
+rayon.workspace = true
 
 [build-dependencies]
 cc = "1"

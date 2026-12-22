@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
 
-> Status: milestone M13: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), daemon, CLI, multiple agents.
+> Status: milestone M14: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), daemon, CLI, multiple agents.
 
 ## Quick start (Claude Code, about 2 minutes)
 
@@ -159,6 +159,8 @@ unwrap     {"object":"rock","method":"auto"}             automatic charts (xatla
 render     {"object":"house","overlays":{"checker":true}}   square, same-size cells = low distortion
 render_uvs {"object":"house","face_ids":true}
 ```
+
+Islands are packed by their real shape. Once the object is painted, `pack_uvs {"object":"house","detail":1}` gives the texels of plain islands to the drawn ones.
 
 Every UV tool returns statistics: islands, area/angle distortion (1 = none), packing efficiency, overlapping islands, out-of-bounds corners.
 

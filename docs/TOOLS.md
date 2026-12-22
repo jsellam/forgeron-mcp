@@ -901,7 +901,7 @@ No parameters.
 
 ### pack_uvs
 
-*mutates*. Pack the UV islands of all nodes into [0,1] without overlaps, with one texel density for the whole object, or more on the nodes given in `weights` (instances share their mesh's islands). margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint gives the largest that does). Example: pack_uvs {"object":"car","margin_px":8,"resolution":1024}
+*mutates*. Pack the UV islands of all nodes into [0,1] without overlaps, by their real shape, with one texel density for the whole object, or more on the nodes given in `weights` (instances share their mesh's islands). Once painted, `detail` moves texels from plain islands to drawn ones. margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint gives the largest that does). Example: pack_uvs {"object":"car","margin_px":8,"resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -912,6 +912,7 @@ No parameters.
 | `texel_density` | number |  |  | Fixed texel density in pixels per meter; default: the largest that fits. |
 | `allow_rotation` | boolean |  | `true` | Rotate islands for a tighter fit (default true). |
 | `weights` | object |  | `{}` | Texel density per node relative to the others (default 1), e.g. {"dial": 3}: three times more pixels per meter where drawings need them. Applies to this packing only: unwrap packs evenly again. |
+| `detail` | number |  | `0.0` | Texture mode, once painted: take texels from plain islands and give them to those with drawings, facets and fine gradients. 0 = even density (default), 1 = plain islands get about a third of the density. Combines with `weights`; applies to this packing only. |
 
 ### uv_stats
 

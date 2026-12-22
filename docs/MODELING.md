@@ -321,6 +321,10 @@ outline matches from the reference's camera, and the remaining differences are d
   shape inside another with `clip`, draw a symmetric pair with `mirror` (`flip: false` on light
   reflections). Give the node more pixels first: `pack_uvs {"weights":{"head":3}}`, after the last
   `unwrap`. Calling it again with the same `name` replaces the drawing (another expression, another number).
+- **Share the texels out, last:** once painted, `pack_uvs {"detail":1}` shrinks the plain islands in favor of
+  the drawn ones; add `weights` for the parts seen up close. For a symmetric asset, model, unwrap, paint and pack one half,
+  then `mirror` it (or `join_nodes` a mirrored instance): both halves keep the same texels, twice as many. Packing again
+  afterwards would separate them.
 - **Finishes make forms readable:** `set_finish` with `edges` (light band on convex edges, dark
   line in creases) and `ao` (darker recesses). Check them with `render_texture` channels
   `edges` and `ao`.

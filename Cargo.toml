@@ -44,6 +44,10 @@ inherits = "release"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Every unwrap packs: too slow unoptimized.
+[profile.dev.package.mf-uv]
+opt-level = 2
+
 [workspace.lints.clippy]
 # ToolError carries a message, a hint and details for agents; errors are not on hot paths.
 result_large_err = "allow"

@@ -6,6 +6,7 @@
 pub mod charts;
 pub mod lscm;
 pub mod pack;
+pub mod place;
 pub mod project;
 pub mod stats;
 pub mod xatlas;
@@ -201,6 +202,7 @@ mod tests {
                 mesh,
                 scale: 1.0,
                 weight: 1.0,
+                face_weights: Default::default(),
             }],
             &PackOptions::default(),
         )
@@ -277,11 +279,13 @@ mod tests {
                     mesh: &mut a,
                     scale: 1.0,
                     weight: 1.0,
+                    face_weights: Default::default(),
                 },
                 PackInput {
                     mesh: &mut b,
                     scale: 2.0,
                     weight: 1.0,
+                    face_weights: Default::default(),
                 },
             ],
             &PackOptions::default(),
@@ -301,6 +305,7 @@ mod tests {
                 mesh: &mut a,
                 scale: 1.0,
                 weight: 1.0,
+                face_weights: Default::default(),
             }],
             &PackOptions {
                 texel_density: Some(5000.0),

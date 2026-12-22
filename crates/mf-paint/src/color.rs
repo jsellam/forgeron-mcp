@@ -25,6 +25,44 @@ pub fn multiply(a: Rgba, b: Rgba) -> Rgba {
     }))
 }
 
+fn linear(v: u8) -> f32 {
+    let v = v as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Mean of sRGB colors in linear light, weighted by their alpha; `None` for no color.
+pub fn average(colors: &[[u8; 4]]) -> Option<[u8; 4]> {
+    let first = colors.first()?;
+    if colors.iter().all(|c| c == first) {
+        return Some(*first);
+    }
+    let alpha: f32 = colors.iter().map(|c| c[3] as f32).sum();
+    if alpha <= 0.0 {
+        return Some(*first);
+    }
+    let mut out: [u8; 4] = std::array::from_fn(|k| {
+        let v = colors
+            .iter()
+            .map(|c| linear(c[k]) * c[3] as f32)
+            .sum::<f32>()
+            / alpha;
+        byte(
+            255.0
+                * if v <= 0.003_130_8 {
+                    v * 12.92
+                } else {
+                    1.055 * v.powf(1.0 / 2.4) - 0.055
+                },
+        )
+    });
+    out[3] = byte(alpha / colors.len() as f32);
+    Some(out)
+}
+
 /// Rotate the hue by `hue_deg` and multiply the HSV value by `value`; alpha kept.
 pub fn shift(c: Rgba, hue_deg: f32, value: f32) -> Rgba {
     let [r, g, b, a] = c.0.map(|x| x as f32 / 255.0);

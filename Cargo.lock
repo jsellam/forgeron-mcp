@@ -1122,6 +1122,7 @@ dependencies = [
  "cc",
  "glam",
  "mf-core",
+ "rayon",
 ]
 
 [[package]]

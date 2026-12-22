@@ -8,6 +8,7 @@ use crate::registry::{Scope, ToolKind, ToolSpec};
 use glam::{Mat4, Vec3};
 use mf_core::selector::Selector;
 use mf_core::{ErrorCode, FaceId, Mesh, ToolError, ToolResult};
+use mf_scene::paint::PaintMode;
 use mf_scene::{MeshId, NodeId, Object};
 use mf_uv::{Method, PackInput, PackOptions, UvStats};
 use schemars::JsonSchema;
@@ -121,7 +122,13 @@ pub struct PackParams {
     /// Texel density per node relative to the others (default 1), e.g. {"dial": 3}: three times more pixels per meter where drawings need them. Applies to this packing only: unwrap packs evenly again.
     #[serde(default)]
     pub weights: BTreeMap<String, f32>,
+    /// Texture mode, once painted: take texels from plain islands and give them to those with drawings, facets and fine gradients. 0 = even density (default), 1 = plain islands get about a third of the density. Combines with `weights`; applies to this packing only.
+    #[serde(default)]
+    pub detail: f32,
 }
+
+/// Density a plain island loses at `detail` 1.
+const PLAIN_CUT: f32 = 0.65;
 
 fn four() -> u32 {
     4
@@ -205,8 +212,8 @@ Example: unwrap {\"object\":\"house\",\"method\":\"box\"}",
             "uv",
             Mutate,
             Object,
-            "Pack the UV islands of all nodes into [0,1] without overlaps, with one texel density for the whole object, or more on the nodes given in `weights` (instances \
-share their mesh's islands). margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint \
+            "Pack the UV islands of all nodes into [0,1] without overlaps, by their real shape, with one texel density for the whole object, or more on the nodes given in `weights` (instances \
+share their mesh's islands). Once painted, `detail` moves texels from plain islands to drawn ones. margin_px and texel_density refer to `resolution`. TOO_LARGE if a fixed texel_density does not fit (the hint \
 gives the largest that does). Example: pack_uvs {\"object\":\"car\",\"margin_px\":8,\"resolution\":1024}",
             pack_uvs,
         ),
@@ -287,6 +294,7 @@ fn pack_object(
     only: Option<&BTreeSet<MeshId>>,
     opts: &PackOptions,
     weights: &BTreeMap<MeshId, f32>,
+    detail: &BTreeMap<MeshId, BTreeMap<FaceId, f32>>,
 ) -> ToolResult<mf_uv::PackResult> {
     let scales: BTreeMap<MeshId, f32> = o
         .state
@@ -303,6 +311,7 @@ fn pack_object(
             mesh: Arc::make_mut(arc),
             scale: scales[mid],
             weight: weights.get(mid).copied().unwrap_or(1.0),
+            face_weights: detail.get(mid).cloned().unwrap_or_default(),
         });
     }
     mf_uv::pack(&mut inputs, opts)
@@ -447,7 +456,13 @@ fn unwrap(ctx: &ToolContext, p: UnwrapParams) -> ToolResult<ToolOutput> {
             );
         }
         let packed = if opts.pack.unwrap_or(true) {
-            Some(pack_object(o, None, &pack_opts, &BTreeMap::new())?)
+            Some(pack_object(
+                o,
+                None,
+                &pack_opts,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )?)
         } else {
             None
         };
@@ -470,6 +485,9 @@ fn unwrap(ctx: &ToolContext, p: UnwrapParams) -> ToolResult<ToolOutput> {
 }
 
 fn pack_uvs(ctx: &ToolContext, p: PackParams) -> ToolResult<ToolOutput> {
+    if !(0.0..=1.0).contains(&p.detail) {
+        return Err(ToolError::invalid("detail must be between 0 and 1"));
+    }
     let opts = PackOptions {
         margin_px: p.margin_px,
         resolution: p.resolution,
@@ -499,7 +517,22 @@ fn pack_uvs(ctx: &ToolContext, p: PackParams) -> ToolResult<ToolOutput> {
             o.require_mesh(id)?;
             weights.insert(o.node(id).mesh.unwrap(), w);
         }
-        let pr = pack_object(o, only.as_ref(), &opts, &weights)?;
+        let mut detail = BTreeMap::new();
+        if p.detail > 0.0 {
+            if o.state.paint.mode != PaintMode::Texture {
+                return Err(ToolError::invalid(
+                    "`detail` measures the painted texture, and this object is in palette mode",
+                )
+                .hint("call set_paint_mode {\"mode\":\"texture\"} and paint first, or leave `detail` out"));
+            }
+            // An even layout first, to compare the islands at one density.
+            pack_object(o, only.as_ref(), &opts, &BTreeMap::new(), &BTreeMap::new())?;
+            detail = mf_paint::detail::face_detail(o, p.resolution.clamp(64, 1024));
+            for d in detail.values_mut().flat_map(|m| m.values_mut()) {
+                *d = 1.0 - p.detail * PLAIN_CUT * (1.0 - *d);
+            }
+        }
+        let pr = pack_object(o, only.as_ref(), &opts, &weights, &detail)?;
         let all = meshes_of(o, o.root(), false);
         Ok((pr, object_stats(o, &all)))
     })?;

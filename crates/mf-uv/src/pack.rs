@@ -2,14 +2,17 @@
 //!
 //! Every island is first rescaled so that its UV area equals its surface area (in world
 //! meters, using each mesh's world scale), so the whole atlas has one texel density, times
-//! the weight of each mesh.
-//! Islands are rotated to their minimal bounding rectangle (if allowed), then shelf-packed;
-//! the largest scale that fits is found by bisection, or `texel_density` fixes it.
+//! the weight of each mesh and of each face group (`face_weights`).
+//! Islands are rotated to their minimal bounding rectangle (if allowed) and shelf-packed;
+//! this fast layout is the floor. They are then placed by their real shape (`place`), which
+//! fills the hollows, at the largest scale found by bisection. `texel_density` fixes the scale.
 
+use crate::place::{Placement, Shape, place};
 use crate::project::signed_area;
 use glam::{Mat2, Vec2};
 use mf_core::selector::uv_islands;
 use mf_core::{ErrorCode, FaceId, Mesh, ToolError, ToolResult};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PackOptions {
@@ -38,6 +41,8 @@ pub struct PackInput<'a> {
     pub scale: f32,
     /// Texel density of this mesh relative to the others (1 = same).
     pub weight: f32,
+    /// Further weight per face; an island takes the one of its first face (default 1).
+    pub face_weights: BTreeMap<FaceId, f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +52,13 @@ pub struct PackResult {
     pub px_per_m: f32,
 }
 
+/// Cells per side of the placement grid, at most: finer ones cost time for little gain.
+const GRID: u32 = 512;
+/// Above this many islands, each one is a few cells wide and the shelves do as well.
+const MAX_SHAPED: usize = 3000;
+/// Up to this many islands, eighth turns are tried as well as quarter turns.
+const MAX_EIGHTHS: usize = 300;
+
 struct Island {
     mesh: usize,
     faces: Vec<FaceId>,
@@ -55,6 +67,8 @@ struct Island {
     rot: Mat2,
     min: Vec2,
     size: Vec2,
+    /// Area at scale 1.
+    area: f32,
 }
 
 fn hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
@@ -143,7 +157,9 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
                 a2 += signed_area(uv).abs();
                 a3 += mesh.face_area(face) * inp.scale * inp.scale;
             }
+            let own = inp.face_weights.get(&faces[0]).copied().unwrap_or(1.0);
             let k = inp.weight
+                * own
                 * if a2 > 1e-14 && a3 > 1e-14 {
                     (a3 / a2).sqrt()
                 } else {
@@ -181,6 +197,7 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
                 rot,
                 min: lo,
                 size: (hi - lo).max(Vec2::splat(1e-6)),
+                area: a2 * k * k,
             });
         }
     }
@@ -208,7 +225,20 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
         .iter()
         .map(|i| i.size.max_element())
         .fold(0.0f32, f32::max);
-    let (scale, offsets) = match opts.texel_density {
+    let shaped = Shaped::new(inputs, &islands, opts, m);
+    let place_at = |s: f32| -> Option<Vec<Placement>> {
+        try_scale(s)
+            .map(|o| from_shelves(&islands, &o, s))
+            .or_else(|| shaped.as_ref()?.place(s))
+    };
+    // The best layout: shelves first, then shapes above the scale the shelves reach.
+    let largest = || {
+        let shelves =
+            bisect(&try_scale, max_side, m).map(|(s, o)| (s, from_shelves(&islands, &o, s)));
+        let floor = shelves.as_ref().map_or(0.0, |b| b.0);
+        shaped.as_ref().and_then(|sh| sh.largest(floor)).or(shelves)
+    };
+    let (scale, placed) = match opts.texel_density {
         Some(td) => {
             if !(td.is_finite() && td > 0.0) {
                 return Err(ToolError::invalid(
@@ -216,10 +246,9 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
                 ));
             }
             let s = td / opts.resolution as f32;
-            match try_scale(s) {
-                Some(o) => (s, o),
+            match place_at(s) {
+                Some(p) => (s, p),
                 None => {
-                    let fit = bisect(&try_scale, max_side, m);
                     return Err(ToolError::new(
                         ErrorCode::TooLarge,
                         format!(
@@ -229,14 +258,15 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
                     )
                     .hint(format!(
                         "use texel_density <= {:.0}, or a larger resolution",
-                        fit.map(|f| f.0 * opts.resolution as f32)
+                        largest()
+                            .map(|f| f.0 * opts.resolution as f32)
                             .unwrap_or(0.0)
                             .floor()
                     )));
                 }
             }
         }
-        None => bisect(&try_scale, max_side, m).ok_or_else(|| {
+        None => largest().ok_or_else(|| {
             ToolError::new(
                 ErrorCode::TooLarge,
                 format!(
@@ -248,13 +278,13 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
             .hint("lower margin_px or raise resolution")
         })?,
     };
-    for (i, isl) in islands.iter().enumerate() {
+    for (isl, at) in islands.iter().zip(&placed) {
         let mesh = &mut *inputs[isl.mesh].mesh;
         for &f in &isl.faces {
             let face = mesh.face_mut(f).unwrap();
             if let Some(uv) = face.uvs.as_mut() {
                 for p in uv.iter_mut() {
-                    *p = offsets[i] + (isl.rot * (*p * isl.k) - isl.min) * scale;
+                    *p = at.rot * (*p * isl.k) * scale + at.offset;
                 }
             }
         }
@@ -263,6 +293,103 @@ pub fn pack(inputs: &mut [PackInput], opts: &PackOptions) -> ToolResult<PackResu
         islands: islands.len(),
         px_per_m: scale * opts.resolution as f32,
     })
+}
+
+fn from_shelves(islands: &[Island], offsets: &[Vec2], scale: f32) -> Vec<Placement> {
+    islands
+        .iter()
+        .zip(offsets)
+        .map(|(i, o)| Placement {
+            rot: i.rot,
+            offset: *o - i.min * scale,
+        })
+        .collect()
+}
+
+/// The islands ready to be placed by shape.
+struct Shaped {
+    shapes: Vec<Shape>,
+    order: Vec<usize>,
+    turns: Vec<Mat2>,
+    margin: f32,
+    side: usize,
+    /// Scale at which the islands would cover the whole square.
+    full: f32,
+}
+
+impl Shaped {
+    fn new(inputs: &[PackInput], islands: &[Island], opts: &PackOptions, m: f32) -> Option<Self> {
+        let area: f32 = islands.iter().map(|i| i.area).sum();
+        if islands.len() > MAX_SHAPED || !(area.is_finite() && area > 1e-12) {
+            return None;
+        }
+        let shapes = islands
+            .iter()
+            .map(|i| Shape {
+                polys: i
+                    .faces
+                    .iter()
+                    .filter_map(|&f| inputs[i.mesh].mesh.face(f)?.uvs.as_ref())
+                    .map(|uv| uv.iter().map(|p| *p * i.k).collect())
+                    .collect(),
+                rot: i.rot,
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..islands.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (ia, ib) = (&islands[a], &islands[b]);
+            ib.area
+                .total_cmp(&ia.area)
+                .then((ia.mesh, ia.faces[0]).cmp(&(ib.mesh, ib.faces[0])))
+        });
+        let turns: &[f32] = match (opts.allow_rotation, islands.len() <= MAX_EIGHTHS) {
+            (false, _) => &[0.0],
+            (true, false) => &[0.0, 0.25, 0.5, 0.75],
+            (true, true) => &[0.0, 0.25, 0.5, 0.75, 0.125, 0.375, 0.625, 0.875],
+        };
+        Some(Shaped {
+            shapes,
+            order,
+            turns: turns
+                .iter()
+                .map(|t| Mat2::from_angle(t * std::f32::consts::TAU))
+                .collect(),
+            margin: m,
+            side: opts.resolution.min(GRID) as usize,
+            full: (1.0 / area).sqrt(),
+        })
+    }
+
+    fn place(&self, scale: f32) -> Option<Vec<Placement>> {
+        place(
+            &self.shapes,
+            &self.order,
+            scale,
+            self.margin,
+            self.side,
+            &self.turns,
+        )
+    }
+
+    /// Largest scale found above `floor`.
+    fn largest(&self, floor: f32) -> Option<(f32, Vec<Placement>)> {
+        let (mut lo, mut hi) = (floor, self.full);
+        let mut best = None;
+        for _ in 0..7 {
+            if hi <= lo * 1.005 {
+                break;
+            }
+            let mid = 0.5 * (lo + hi);
+            match self.place(mid) {
+                Some(p) => {
+                    best = Some((mid, p));
+                    lo = mid;
+                }
+                None => hi = mid,
+            }
+        }
+        best
+    }
 }
 
 /// Largest scale for which `try_scale` succeeds.
