@@ -886,7 +886,8 @@ Example: get_geometry {\"object\":\"house\",\"selector\":{\"group\":\"roof\"},\"
             Object,
             "Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out, \
 and z_fighting: coplanar faces facing the same way that overlap, inside the node or against the object's other visible nodes (they flicker in engines; \
-move one part 1-2 mm). With all_nodes=true, checks every visible mesh node in one call. \
+move one part 1-2 mm). Also counts the disconnected pieces (shells) and warns about those planted into another one of the same color \
+(sunk_shells): limbs that should be one skin with the body. With all_nodes=true, checks every visible mesh node in one call. \
 Example: validate_mesh {\"object\":\"house\",\"node\":\"roof\"}",
             validate_mesh,
         ),
@@ -1701,6 +1702,77 @@ fn z_fighting_json(o: &Object, only: Option<mf_scene::NodeId>) -> (Vec<Value>, u
     (list, total)
 }
 
+/// Maximum planted pieces listed.
+const SUNK_CAP: usize = 32;
+
+/// The disconnected pieces of a mesh.
+pub(super) struct Pieces {
+    pub count: usize,
+    /// Pieces planted into another one of the same material: `(faces, into, buried)`.
+    pub sunk: Vec<(Vec<u32>, Vec<u32>, f32)>,
+}
+
+/// Pieces of a mesh; the same paint stands for the same material, so that a button on a
+/// coat is not reported.
+pub(super) fn pieces(o: &Object, mesh: mf_scene::MeshId) -> Pieces {
+    let m = o.mesh(mesh);
+    let shells = ops::shells(m);
+    let paint = &o.state.paint;
+    let main_paint: Vec<Option<u16>> = shells
+        .iter()
+        .map(|s| {
+            let mut n: BTreeMap<Option<u16>, usize> = BTreeMap::new();
+            for &f in s {
+                *n.entry(m.face(f).unwrap().paint).or_default() += 1;
+            }
+            n.into_iter().max_by_key(|x| x.1).and_then(|x| x.0)
+        })
+        .collect();
+    let kind = |slot: Option<u16>| paint.ops.get(usize::from(slot?)).map(|op| &op.kind);
+    let same = |a: usize, b: usize| {
+        let (a, b) = (main_paint[a], main_paint[b]);
+        a == b || (paint.mode == mf_scene::PaintMode::Texture && kind(a) == kind(b))
+    };
+    let sunk = ops::sunk_shells(m, &shells, same)
+        .into_iter()
+        .map(|s| (shells[s.shell].clone(), shells[s.into].clone(), s.buried))
+        .collect();
+    Pieces {
+        count: shells.len(),
+        sunk,
+    }
+}
+
+impl Pieces {
+    fn json(&self) -> Value {
+        let list: Vec<Value> = self
+            .sunk
+            .iter()
+            .take(SUNK_CAP)
+            .map(|(f, into, buried)| {
+                json!({
+                    "faces": ids(f.iter().copied()),
+                    "into": ids(into.iter().copied()),
+                    "buried": mf_core::math::round4(*buried),
+                })
+            })
+            .collect();
+        json!(list)
+    }
+
+    fn warning(&self) -> Option<String> {
+        (!self.sunk.is_empty()).then(|| {
+            format!(
+                "{} of {} separate pieces are planted into another one of the same color. If they are one material (fingers in a \
+palm, a neck in a head), make them one skin: delete the piece and grow it from the other's faces with extrude_steps, or join \
+the two with bridge. Fine as they are for distinct things (planks, hair locks, bolts)",
+                self.sunk.len(),
+                self.count
+            )
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateParams {
@@ -1726,7 +1798,12 @@ fn validate_mesh(ctx: &ToolContext, p: ValidateParams) -> ToolResult<ToolOutput>
             let mut nodes = Map::new();
             let mut valid = true;
             let mut issues = Vec::new();
+            let mut warnings = Vec::new();
             for (id, mesh, _) in visible_meshes(o) {
+                let pieces = pieces(o, o.node(id).mesh.unwrap());
+                if let Some(w) = pieces.warning() {
+                    warnings.push(format!("{}: {w}", o.node_name(id)));
+                }
                 let r = ops::validate(mesh);
                 valid &= r.valid;
                 for i in &r.issues {
@@ -1736,7 +1813,13 @@ fn validate_mesh(ctx: &ToolContext, p: ValidateParams) -> ToolResult<ToolOutput>
                 }
                 nodes.insert(
                     o.node_name(id).to_string(),
-                    json!({ "valid": r.valid, "closed": r.closed, "issues": r.issues }),
+                    json!({
+                        "valid": r.valid,
+                        "closed": r.closed,
+                        "issues": r.issues,
+                        "shells": pieces.count,
+                        "sunk_shells": pieces.sunk.len(),
+                    }),
                 );
             }
             let mut body = Map::new();
@@ -1752,6 +1835,9 @@ fn validate_mesh(ctx: &ToolContext, p: ValidateParams) -> ToolResult<ToolOutput>
                 body.insert("z_fighting_count".into(), json!(total));
             }
             body.insert("issues".into(), json!(issues));
+            if !warnings.is_empty() {
+                body.insert("warnings".into(), json!(warnings));
+            }
             body.insert("nodes".into(), Value::Object(nodes));
             Ok((body, o.version))
         })?;
@@ -1759,14 +1845,20 @@ fn validate_mesh(ctx: &ToolContext, p: ValidateParams) -> ToolResult<ToolOutput>
         m.extend(body);
         return Ok(ToolOutput::json(Value::Object(m)));
     }
-    let ((r, zf), v, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |o, id, mesh| {
-        let r = ops::validate(mesh);
-        let zf = p.z_fighting.then(|| z_fighting_json(o, Some(id)));
-        Ok((r, zf))
-    })?;
+    let ((r, zf, pieces), v, node) =
+        read_mesh(ctx, &p.object, p.node.as_deref(), |o, id, mesh| {
+            let r = ops::validate(mesh);
+            let zf = p.z_fighting.then(|| z_fighting_json(o, Some(id)));
+            Ok((r, zf, pieces(o, o.node(id).mesh.unwrap())))
+        })?;
     let mut m = resp(&p.object, Some(&node), v);
     if let Value::Object(body) = serde_json::to_value(&r).unwrap() {
         m.extend(body);
+    }
+    m.insert("shells".into(), json!(pieces.count));
+    m.insert("sunk_shells".into(), pieces.json());
+    if let Some(w) = pieces.warning() {
+        m.insert("warnings".into(), json!([w]));
     }
     if let Some((list, total)) = zf {
         if total > 0

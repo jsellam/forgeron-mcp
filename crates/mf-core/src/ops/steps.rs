@@ -134,6 +134,16 @@ pub fn extrude_steps(
     for &f in region {
         mesh.get_face(f)?;
     }
+    let patches = patches(mesh, region);
+    if patches > 1 {
+        return Err(ToolError::new(
+            ErrorCode::GeometryError,
+            format!("the selected faces form {patches} separate patches: a limb grows from one"),
+        )
+        .hint(
+            "narrow the selector (add a position range or a group), or make one call per patch",
+        ));
+    }
     let mut frame = Frame::new(mesh, region)?;
     let mut res = StepsResult::default();
     for (i, s) in steps.iter().enumerate() {
@@ -211,6 +221,23 @@ pub fn extrude_steps(
         .filter(|&f| mesh.has_face(f))
         .collect();
     Ok(res)
+}
+
+/// Number of parts of a region that share no vertex.
+fn patches(mesh: &Mesh, region: &BTreeSet<FaceId>) -> usize {
+    let mut groups: Vec<BTreeSet<VertId>> = Vec::new();
+    for &f in region {
+        let mut g: BTreeSet<VertId> = mesh.face(f).unwrap().verts.iter().copied().collect();
+        groups.retain(|o| {
+            let joined = !o.is_disjoint(&g);
+            if joined {
+                g.extend(o);
+            }
+            !joined
+        });
+        groups.push(g);
+    }
+    groups.len()
 }
 
 /// Edges around a region.

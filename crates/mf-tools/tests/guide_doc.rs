@@ -80,6 +80,8 @@ fn guide_names_existing_tools_and_parameters() {
         "inside_out",
         "non_planar_faces",
         "z_fighting",
+        "shells",
+        "warnings",
         "iou",
         "alternatives",
         "missing_in_model",

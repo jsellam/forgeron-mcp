@@ -4,7 +4,9 @@
 
 Every tool takes a JSON object. Object-scoped tools also accept `agent_id` (ownership, see `claim_object`); mutating ones accept `expected_version` (CONFLICT if the object changed). From the CLI, each tool is a subcommand: `meshforge <tool> <object> --param value` (see the README).
 
-**Modeling rule.** Parts that overlap must never share a plane: when a part sits on or into another (trim on a body, a rail ending inside a post, a bolt on a plate), make its faces stick out or sit back by at least 1-2 mm (about 1% of the part size). Coplanar overlapping faces flicker in game engines (z-fighting).
+**Modeling rules.** One material, one skin: what is continuous in reality is one connected mesh. Start it from a single box with `segments`, move its rows of vertices to the silhouette, and grow neck, arms, legs, fingers, ears or branches out of its faces with extrude_steps; do not push separate tubes or boxes into it. Separate pieces are for separate things (a button, a wheel, a strap, a lantern) and for rigid parts that move on their own.
+
+Parts that overlap must never share a plane: when a part sits on or into another (trim on a body, a rail ending inside a post, a bolt on a plate), make its faces stick out or sit back by at least 1-2 mm (about 1% of the part size). Coplanar overlapping faces flicker in game engines (z-fighting).
 
 ## Contents
 
@@ -49,7 +51,7 @@ No parameters.
 
 ### create_object
 
-*mutates*. Create an empty object (a root asset) with a root node of the same name. Add geometry with create_* tools. Returns {object, version}. Example: create_object {"object":"house"}
+*mutates*. Create an empty object (a root asset) with a root node of the same name. Add geometry with create_* tools. Returns {object, version, advice}: how to start the model. Example: create_object {"object":"house"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -90,7 +92,7 @@ No parameters.
 
 ### describe
 
-*read*. Describe an object: node tree with transforms, world pivots and bounds, mesh sharing (instances), groups with face counts, seam/sharp counts, UV status, paint mode, checkpoints. Use detail="full" for per-mesh counts. Example: describe {"object":"car","node":"door_left"}
+*read*. Describe an object: node tree with transforms, world pivots and bounds, mesh sharing (instances), groups with face counts, seam/sharp counts, UV status, paint mode, checkpoints. A mesh in several disconnected pieces shows `shells`, and `sunk_shells` for those planted into another piece of the same color (validate_mesh lists them). Use detail="full" for per-mesh counts. Example: describe {"object":"car","node":"door_left"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -711,7 +713,7 @@ No parameters.
 
 ### validate_mesh
 
-*read*. Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out, and z_fighting: coplanar faces facing the same way that overlap, inside the node or against the object's other visible nodes (they flicker in engines; move one part 1-2 mm). With all_nodes=true, checks every visible mesh node in one call. Example: validate_mesh {"object":"house","node":"roof"}
+*read*. Check a mesh: non-manifold edges, open boundaries, flipped neighbours, degenerate faces, non-planar n-gons, isolated vertices, inside-out, and z_fighting: coplanar faces facing the same way that overlap, inside the node or against the object's other visible nodes (they flicker in engines; move one part 1-2 mm). Also counts the disconnected pieces (shells) and warns about those planted into another one of the same color (sunk_shells): limbs that should be one skin with the body. With all_nodes=true, checks every visible mesh node in one call. Example: validate_mesh {"object":"house","node":"roof"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

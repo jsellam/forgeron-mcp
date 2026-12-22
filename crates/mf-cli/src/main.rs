@@ -24,7 +24,7 @@ meshforge create_box house --size 4,3,4 --center 0,1.5,0\n  \
 meshforge extrude house --faces 5 --distance 1.5 --group roof\n  \
 meshforge render house -o house.png\n\n\
 Run `meshforge tools` for the list and `meshforge tools <tool>` for a tool's options.\nRead `meshforge guide` before modeling: how to build an asset that matches its reference.\n\n\
-Modeling rule: ", mf_tools::overlap_rule!()),
+Modeling rules:\n", mf_tools::one_skin_rule!(), "\n", mf_tools::overlap_rule!()),
     allow_external_subcommands = true
 )]
 struct Cli {

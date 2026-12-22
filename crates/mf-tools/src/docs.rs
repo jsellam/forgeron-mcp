@@ -79,7 +79,9 @@ mutating ones accept `expected_version` (CONFLICT if the object changed). From t
 `meshforge <tool> <object> --param value` (see the README).\n\n",
     );
     out.push_str(concat!(
-        "**Modeling rule.** ",
+        "**Modeling rules.** ",
+        crate::one_skin_rule!(),
+        "\n\n",
         crate::overlap_rule!(),
         "\n\n"
     ));

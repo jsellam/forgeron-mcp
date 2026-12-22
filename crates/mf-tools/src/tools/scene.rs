@@ -89,7 +89,7 @@ Example: server_info {}",
             Mutate,
             Server,
             "Create an empty object (a root asset) with a root node of the same name. Add geometry with create_* tools. \
-Returns {object, version}. Example: create_object {\"object\":\"house\"}",
+Returns {object, version, advice}: how to start the model. Example: create_object {\"object\":\"house\"}",
             create_object,
         ),
         ToolSpec::new(
@@ -131,7 +131,8 @@ Example: claim_object {\"object\":\"car\",\"agent_id\":\"agent-a\"}",
             Read,
             Object,
             "Describe an object: node tree with transforms, world pivots and bounds, mesh sharing (instances), groups with face counts, \
-seam/sharp counts, UV status, paint mode, checkpoints. Use detail=\"full\" for per-mesh counts. \
+seam/sharp counts, UV status, paint mode, checkpoints. A mesh in several disconnected pieces shows `shells`, and `sunk_shells` for \
+those planted into another piece of the same color (validate_mesh lists them). Use detail=\"full\" for per-mesh counts. \
 Example: describe {\"object\":\"car\",\"node\":\"door_left\"}",
             describe,
         ),
@@ -165,6 +166,7 @@ fn server_info(ctx: &ToolContext, _p: NoParams) -> ToolResult<ToolOutput> {
             "Read the modeling guide before modeling (guide {}; one topic per stage, e.g. guide {\"topic\":\"blockout\"}). \
     Build each part from its silhouette (outline extrusion, extrude and scale, lathe, sweep); use primitives only for \
     parts that are primitive, never stack boxes to approximate a shape.",
+            crate::one_skin_rule!(),
             crate::overlap_rule!(),
             "When working from a reference picture, check the model with compare_reference from the picture's point of view, \
     and fix every visible difference: proportions, missing parts, and the details on each face the picture shows, \
@@ -215,9 +217,15 @@ fn list_objects(ctx: &ToolContext, _p: NoParams) -> ToolResult<ToolOutput> {
 fn create_object(ctx: &ToolContext, p: ObjectParam) -> ToolResult<ToolOutput> {
     ctx.engine.create_object(&p.object)?;
     let v = ctx.engine.read(&p.object, |o| Ok(o.version))?;
-    Ok(ToolOutput::json(
-        json!({ "object": p.object, "root_node": p.object, "version": v }),
-    ))
+    Ok(ToolOutput::json(json!({
+        "object": p.object,
+        "root_node": p.object,
+        "version": v,
+        "advice": concat!(
+            crate::one_skin_rule!(),
+            " List the parts first, each with the skin it belongs to. Worked example: guide {\"topic\":\"skin\"}."
+        ),
+    })))
 }
 
 fn delete_object(ctx: &ToolContext, p: ObjectParam) -> ToolResult<ToolOutput> {
@@ -303,6 +311,13 @@ pub fn node_json(o: &Object, id: NodeId, detail: Detail) -> Value {
             "faces": mesh.face_count(),
             "uv": mesh.uv_status(),
         });
+        let pieces = super::modeling::pieces(o, mid);
+        if pieces.count > 1 {
+            mv["shells"] = json!(pieces.count);
+        }
+        if !pieces.sunk.is_empty() {
+            mv["sunk_shells"] = json!(pieces.sunk.len());
+        }
         let users = o.mesh_users(mid);
         if users.len() > 1 {
             let others: Vec<&str> = users

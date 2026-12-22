@@ -19,6 +19,18 @@ macro_rules! overlap_hint {
     };
 }
 
+/// How to start a model, shown to agents by `create_object`, the MCP instructions, `server_info`,
+/// the CLI help and the docs.
+#[macro_export]
+macro_rules! one_skin_rule {
+    () => {
+        "One material, one skin: what is continuous in reality is one connected mesh. Start it from a single box \
+with `segments`, move its rows of vertices to the silhouette, and grow neck, arms, legs, fingers, ears or branches \
+out of its faces with extrude_steps; do not push separate tubes or boxes into it. Separate pieces are for separate \
+things (a button, a wheel, a strap, a lantern) and for rigid parts that move on their own."
+    };
+}
+
 pub mod context;
 pub mod docs;
 pub mod engine;

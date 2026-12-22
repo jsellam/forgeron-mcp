@@ -13,19 +13,25 @@ parameters of each tool are in `docs/TOOLS.md` (`meshforge tools <tool>`).
 1. **Silhouette first.** A model is judged first by its outline from the viewer's point of view.
    Build every major part from its outline (traced, revolved or swept), not by stacking boxes
    until the volume looks roughly right.
-2. **Big, medium, small.** Primary forms (silhouette and proportions), then secondary forms
+2. **One material, one skin.** What is continuous in reality is one connected mesh: a body with its
+   neck, arms and fingers, a tree with its branches, a pot with its spout. Start from one box with
+   segments and grow the limbs out of its faces, as low-poly artists do (topic `skin`). A separate
+   piece is a decision, for one of these reasons: another material or object (a button, a strap, a
+   lantern), a rigid part that moves on its own (a wheel, a door), or loose layers (hair locks, planks).
+3. **Big, medium, small.** Primary forms (silhouette and proportions), then secondary forms
    (plates, panels, bevels, layering, folds), then tertiary details (fasteners, vents, lights,
    markings). Finish one level on the whole model before starting the next: details on wrong
    proportions are wasted work.
-3. **Primitives only for primitive parts.** A box is right for a brick, a crate or a screen; a
+4. **Primitives only for primitive parts.** A box is right for a brick, a crate or a screen; a
    cylinder is right for a pipe or a bolt. A torso, a shoe, a car hood, a wing, a cliff or a
    sofa cushion is not a box: if the real part tapers, curves, has notches or angled sides, shape
    the mesh (outline extrusion, extrude and scale, loop cuts, moving vertices).
-4. **Look after every step.** Render from the reference's point of view, list what differs, fix
+5. **Look after every step.** Render from the reference's point of view, list what differs, fix
    it, render again. Never chain many edits without looking.
-5. **One rigid part, one node.** Name it for what it is (`door_left`, `wheel_front_right`,
+6. **One moving part, one node.** A part gets its own node because it moves, is repeated or is
+   another object, not because it has a name: a nose is not a node. Name it for what it is (`door_left`, `wheel_front_right`,
    `forearm_l`), put its pivot where it moves, keep symmetric parts symmetric.
-6. **Spend polygons where they show.** On the silhouette and on curved surfaces the camera sees;
+7. **Spend polygons where they show.** On the silhouette and on curved surfaces the camera sees;
    not on flat faces, hidden faces or interiors.
 
 ## Workflow: the steps, in order
@@ -34,10 +40,10 @@ parameters of each tool are in `docs/TOOLS.md` (`meshforge tools <tool>`).
    in XYZ order, left = -X side, right = +X side.
 1. **Study the reference** (topic `reference`): the camera, a parts list, proportions in one unit,
    the color zones. Write them down before modeling.
-2. **Set up the hierarchy:** `create_object`, then one node per rigid part with `add_node`
+2. **Set up the hierarchy:** `create_object`, then one node per moving part with `add_node`
    (or `parent` on the first create call), positioned at its joint.
-3. **Block out the primary forms** (topic `blockout`), every part, roughly but with the right
-   outline. `checkpoint {"name":"blockout"}`.
+3. **Block out the primary forms** (topics `skin` and `blockout`), skin by skin, roughly but with
+   the right outline. `checkpoint {"name":"blockout"}`.
 4. **Match the silhouette** (topic `checking`): `compare_reference` with the reference's camera
    until the outline and proportions agree. Fix proportions now, while parts are simple.
 5. **Shape** (topic `shaping`): refine each part's outline in two views, add edge loops where
@@ -87,8 +93,9 @@ upper arm 1.6 heads; shoulder pads 1.4 heads wide". Write the table; model to th
 
 **Make a parts list.** For each part: name, parent, outline from the front and from the side in a
 few words ("trapezoid, wider at the top, top edge slanted back"), symmetric or not, whether it
-moves (pivot), color zones. Ten to forty parts is usual; a part shown in the picture and missing
-from the list will be missing from the model.
+moves (pivot), color zones, and **which skin it belongs to** (the body, or its own and why). Ten to forty parts is usual; a part shown in the picture and missing
+from the list will be missing from the model. Many parts do not mean many pieces: head, neck, torso,
+arms and hands are five parts of one skin.
 
 **Note the style.** Proportions (chunky, slender, exaggerated hands and feet), how big the
 chamfers are, how dense the panels and details are, whether shapes are hard-edged or soft.
@@ -96,6 +103,39 @@ These define the style more than any texture.
 
 **Hidden sides.** Infer them from symmetry and function (a back pack has straps, a vehicle has
 a rear). Keep them plausible and simpler than the visible sides.
+
+## Skin: growing an asset from one box
+
+For bodies, creatures, plants, hands, shoes, handles: anything made of one continuous material.
+
+1. **One box for the largest mass**, with `segments` so that every limb has its own patch of 2x2
+   faces to start from (a limb with a round section needs more than four corners).
+2. **Fit that mass** to the silhouette: `scale` or `move` rows of faces with a `position` selector.
+3. **Grow the limbs** with `extrude_steps`, the biggest first, one step per joint or change of width. Start with
+   `inset` between neighbours; `flat`, `round` and `aim` in the first step give a clean start.
+   Put each limb in a `group`, to find its faces again for the next limb or for painting.
+4. **Work on one half** of a symmetric body: grow the +X side, then delete the other side and `mirror`.
+5. **Check:** `validate_mesh` counts the `shells`; a body is 1.
+
+A small figure, whole, from one box. Head, arm, leg and foot are one call each:
+
+```
+create_object {"object":"figure"}
+create_box {"object":"figure","size":[0.34,0.42,0.2],"center":[0,0.62,0],"segments":[4,3,2]}
+scale {"object":"figure","selector":{"all_of":[{"position":{"axis":"y","min":0.54,"max":0.7}},{"not":{"normal":{"direction":[0,1,0]}}}]},"factor":[0.86,1,0.9]}
+extrude_steps {"object":"figure","selector":{"all_of":[{"normal":{"direction":[0,1,0]}},{"position":{"axis":"x","min":-0.09,"max":0.09}}]},"group":"head","steps":[{"inset":0.02,"extrude":0.02,"round":1,"scale":0.75},{"extrude":0.03},{"extrude":0.03,"scale":1.9},{"extrude":0.07,"scale":1.25},{"extrude":0.09},{"extrude":0.06,"scale":0.8},{"extrude":0.025,"scale":0.6}]}
+extrude_steps {"object":"figure","selector":{"all_of":[{"normal":{"direction":[1,0,0]}},{"position":{"axis":"y","min":0.7,"max":0.83}}]},"group":"arm","steps":[{"extrude":0.05,"flat":1,"round":1,"scale":[0.65,0.8],"aim":[0.75,-0.65,0]},{"extrude":0.12,"scale":0.85,"aim":[0.5,-0.85,0]},{"extrude":0.11,"scale":0.75},{"extrude":0.03,"scale":[1.5,1.2]},{"extrude":0.05},{"extrude":0.02,"scale":0.6}]}
+extrude_steps {"object":"figure","selector":{"all_of":[{"normal":{"direction":[0,-1,0]}},{"position":{"axis":"y","max":0.42}},{"position":{"axis":"x","min":0}}]},"group":"leg","steps":[{"inset":0.008,"extrude":0.05,"round":1},{"extrude":0.14,"scale":0.8},{"extrude":0.13,"scale":0.85},{"extrude":0.03},{"extrude":0.06,"scale":1.1}]}
+extrude_steps {"object":"figure","selector":{"all_of":[{"group":"leg"},{"normal":{"direction":[0,0,1],"max_angle_deg":50}},{"position":{"axis":"y","max":0.05}}]},"group":"leg","steps":[{"extrude":0.06,"flat":1,"aim":[0,0,1]},{"extrude":0.03,"scale":[0.8,0.6]}]}
+delete {"object":"figure","faces":{"position":{"axis":"x","max":0}}}
+mirror {"object":"figure","axis":"x"}
+set_smoothing_groups {"object":"figure","angle":50}
+validate_mesh {"object":"figure"}
+```
+
+Then refine: `loop_cut` where a joint bends, fingers from the end of the arm (give the palm 2x2 faces per
+finger), nose and ears from faces of the head. Clothes that hug the body are the same skin in
+another color; a cape, a belt or a hat is its own piece.
 
 ## Blockout: building primary forms from silhouettes
 
@@ -129,9 +169,7 @@ box modeling in one call: the part stays one connected mesh with edge loops wher
 extrude_steps {"object":"plant","selector":{"group":"bud"},"steps":[{"inset":0.004,"extrude":0.05,"round":0.8},{"extrude":0.04,"tilt":[0,20],"scale":0.9,"repeat":4}],"point":true}
 ```
 
-**One material, one skin.** What is continuous in reality is continuous in the mesh: fingers grow out
-of the palm, an ear or a nose out of the head, a spout out of the pot. Do not push a separate tube into
-the part. Give the starting part enough `segments` to have 2x2 faces where each limb starts; begin with an
+Topic `skin` builds a whole figure this way. Give the starting part enough `segments` to have 2x2 faces where each limb starts; begin with an
 `inset` when limbs are neighbours; on a curved surface, give the first step `"flat":1` and an `aim`; branch off from the side faces (`rings`) for a thumb or a twig.
 Separate shells are for separate things: buttons, straps, rivets, a lantern on its hook.
 
@@ -226,7 +264,7 @@ Use `render` with a `camera` and `zoom` to check the detail at the size the play
   hinge, `{"face":id}` with `{"face_normal":id}` for an axle, a point for a ball joint. Check with
   `preview_pose` (a door at 70 degrees, an arm raised).
 - **Overlaps:** parts may interpenetrate (a shoulder into a torso, a post into the ground) but
-  must never share a plane. Offset faces that sit on or into another part by at least 1-2 mm
+  must never share a plane. This is for separate nodes and objects; inside one material, use one skin. Offset faces that sit on or into another part by at least 1-2 mm
   (about 1 % of the part's size); `validate_mesh` lists `z_fighting` pairs.
 - **Instances** (`instance_node`) for repeated identical parts: wheels, chair legs, windows,
   bolts. Editing one edits all.
@@ -291,7 +329,8 @@ outline matches from the reference's camera, and the remaining differences are d
 
 ## Export: final checks
 
-1. `validate_mesh {"all_nodes":true}` is clean.
+1. `validate_mesh {"all_nodes":true}` is clean, and each of its `warnings` about planted pieces is either
+   fixed or a deliberate choice.
 2. `preview_pose` on every moving part.
 3. `describe` for counts; `uv_stats` in texture mode (no overlaps, low distortion).
 4. `export_glb {"path":"exports/<name>.glb"}`.
