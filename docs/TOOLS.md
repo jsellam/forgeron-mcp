@@ -13,7 +13,7 @@ Every tool takes a JSON object. Object-scoped tools also accept `agent_id` (owne
 - **server**: [`batch`](#batch)
 - **nodes**: [`add_node`](#add_node), [`instance_node`](#instance_node), [`make_unique`](#make_unique), [`remove_node`](#remove_node), [`rename_node`](#rename_node), [`reparent_node`](#reparent_node), [`set_transform`](#set_transform), [`join_nodes`](#join_nodes), [`set_visibility`](#set_visibility)
 - **primitives**: [`create_box`](#create_box), [`create_plane`](#create_plane), [`create_cylinder`](#create_cylinder), [`create_cone`](#create_cone), [`create_sphere`](#create_sphere), [`create_torus`](#create_torus), [`create_tube`](#create_tube), [`extrude_outline`](#extrude_outline), [`lathe`](#lathe), [`sweep`](#sweep)
-- **modeling**: [`extrude`](#extrude), [`inset`](#inset), [`bevel`](#bevel), [`bridge`](#bridge), [`loop_cut`](#loop_cut), [`subdivide`](#subdivide), [`move`](#move), [`rotate`](#rotate), [`scale`](#scale), [`array`](#array), [`mirror`](#mirror), [`delete`](#delete), [`merge_vertices`](#merge_vertices), [`add_vertices`](#add_vertices), [`add_face`](#add_face), [`flip_normals`](#flip_normals), [`set_shading`](#set_shading), [`set_smoothing_groups`](#set_smoothing_groups), [`list_smoothing_groups`](#list_smoothing_groups), [`mark_sharp`](#mark_sharp), [`clear_sharp`](#clear_sharp), [`set_group`](#set_group), [`remove_from_group`](#remove_from_group), [`delete_group`](#delete_group), [`list_groups`](#list_groups), [`get_geometry`](#get_geometry), [`validate_mesh`](#validate_mesh)
+- **modeling**: [`extrude`](#extrude), [`extrude_steps`](#extrude_steps), [`inset`](#inset), [`bevel`](#bevel), [`bridge`](#bridge), [`loop_cut`](#loop_cut), [`subdivide`](#subdivide), [`move`](#move), [`rotate`](#rotate), [`scale`](#scale), [`array`](#array), [`mirror`](#mirror), [`delete`](#delete), [`merge_vertices`](#merge_vertices), [`add_vertices`](#add_vertices), [`add_face`](#add_face), [`flip_normals`](#flip_normals), [`set_shading`](#set_shading), [`set_smoothing_groups`](#set_smoothing_groups), [`list_smoothing_groups`](#list_smoothing_groups), [`mark_sharp`](#mark_sharp), [`clear_sharp`](#clear_sharp), [`set_group`](#set_group), [`remove_from_group`](#remove_from_group), [`delete_group`](#delete_group), [`list_groups`](#list_groups), [`get_geometry`](#get_geometry), [`validate_mesh`](#validate_mesh)
 - **selection**: [`select_faces`](#select_faces)
 - **placement**: [`face_frame`](#face_frame), [`place_on_face`](#place_on_face)
 - **history**: [`checkpoint`](#checkpoint), [`rollback`](#rollback), [`undo`](#undo), [`redo`](#redo), [`list_checkpoints`](#list_checkpoints), [`delete_checkpoint`](#delete_checkpoint)
@@ -401,6 +401,19 @@ No parameters.
 | `mode` | "region" \| "individual" |  |  |  |
 | `direction` | "normal" \| [number; 3] |  |  | "normal" (default) or a local-space vector [x,y,z]. |
 | `group` | string |  |  | Add the new side faces to this group. |
+
+### extrude_steps
+
+*mutates*. Grow a limb out of a face in one call: a list of steps, each one extruding, scaling, bending or rounding the end where the previous one left it. The result stays one skin with the part it starts from: fingers out of a palm, arms, necks, horns, branches, spouts, handles. `tilt` bends the way (right, up of the face), `aim` points it in a direction, `repeat` makes curves, `point` closes the tip. Neighbouring limbs start with an `inset` so that they do not share edges. Returns top (the end), sides and rings (side faces per step, to branch off again). Example: extrude_steps {"object":"tree","selector":"4","steps":[{"inset":0.02,"extrude":0.4,"scale":0.8},{"extrude":0.2,"tilt":[0,15],"scale":0.85,"repeat":3}],"point":true}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  | Node (default: root). |
+| `selector` | object \| string \| [integer] \| integer | yes |  | Starting face, or neighbouring faces moved as one section. |
+| `steps` | [object] | yes |  | Steps in order (1-64). |
+| `point` | boolean |  | `false` | Close the end on a single point: horns, claws, hair locks (default false). |
+| `group` | string |  |  | Add the new side faces and the end to this group. |
 
 ### inset
 

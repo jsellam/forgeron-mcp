@@ -162,3 +162,9 @@ Design: `docs/superpowers/specs/2026-12-15-reference-fidelity-design.md`.
 - **D112. Antialiasing.** Coverage comes from signed distances over one texel, measured per face, so drawings are as sharp as the texture allows at any resolution. `paint_decal` returns the size in texels and warns under 2.
 - **D113. Density weights.** `pack_uvs` takes `weights` per node. They are not stored: `unwrap` packs evenly again.
 - **D114. Format version 4, with conversion.** Decals change the layout of `.mfo` files. Unlike D53 and D78, version 3 files are converted when loaded, checkpoints included (`mf-scene::v3` spells out the old layout, postcard not being self-describing), and saved as version 4 at their next change. Older builds refuse version 4 files.
+
+## M12: limbs in one skin
+
+- **D115. `extrude_steps`.** One call grows a limb from a face region; each step works in the frame of the current end (right, up, normal, starting as in `face_frame`), which the tilts, twists and aims carry along, so a curl is the same three numbers wherever the hand points. A step without `extrude` or `inset` reshapes the end only. Steps are a plain list with `repeat`, not a curve: agents reason joint by joint. A section that crosses the previous one is reported (`warnings`), not refused.
+- **D116. `round`.** A limb grown from a box face has a square section, which is why separate cylinders were tempting. `round` moves the section toward the ellipse inscribed in its bounds, keeping the vertex count, so the limb stays welded to its base. It needs more than four corners, hence the advice to start from 2x2 faces.
+- **D117. `flat`.** Faces picked on a rounded body are not coplanar, and every later section would copy that bulge. `flat` presses the section onto the plane across its normal; it is a field of the step rather than automatic because a gradual flattening (0.5, then 1) is sometimes wanted.

@@ -11,6 +11,7 @@ pub mod frame;
 pub mod mirror;
 pub mod overlap;
 pub mod smoothing;
+pub mod steps;
 pub mod validate;
 
 pub use array::duplicate_faces;
@@ -23,4 +24,5 @@ pub use frame::{Anchor, FaceFrame, Pattern, face_frame, pattern_points};
 pub use mirror::{MirrorResult, mirror, mirror_plane};
 pub use overlap::{Overlap, coplanar_overlaps};
 pub use smoothing::{SmoothingGroups, smooth_by_angle, smooth_by_groups, smoothing_groups};
+pub use steps::{Step, StepsResult, extrude_steps};
 pub use validate::{ValidationReport, validate};

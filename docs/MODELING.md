@@ -121,10 +121,19 @@ Then shape the third dimension: `scale` the far end to taper the part, `loop_cut
 sides and `move` vertices to curve it (topic `shaping`).
 
 **2. Extrude and scale: for limbs, branches, necks, tails, legs of furniture, horns.** Start
-from a box or a face, `extrude` the end face in steps (one step per joint or bend of the
-silhouette), and after each step `scale` and `rotate` the new end face (`selector` = the `top`
-faces the extrude returned) to follow the outline. This is classic box modeling: the part
-stays one connected mesh with edge loops where the shape changes.
+from a face and give `extrude_steps` one step per joint or bend of the silhouette: `extrude` a
+length, `scale` the end, `tilt` it toward the next direction, `round` the section. This is classic
+box modeling in one call: the part stays one connected mesh with edge loops where the shape changes.
+
+```
+extrude_steps {"object":"plant","selector":{"group":"bud"},"steps":[{"inset":0.004,"extrude":0.05,"round":0.8},{"extrude":0.04,"tilt":[0,20],"scale":0.9,"repeat":4}],"point":true}
+```
+
+**One material, one skin.** What is continuous in reality is continuous in the mesh: fingers grow out
+of the palm, an ear or a nose out of the head, a spout out of the pot. Do not push a separate tube into
+the part. Give the starting part enough `segments` to have 2x2 faces where each limb starts; begin with an
+`inset` when limbs are neighbours; on a curved surface, give the first step `"flat":1` and an `aim`; branch off from the side faces (`rings`) for a thumb or a twig.
+Separate shells are for separate things: buttons, straps, rivets, a lantern on its hook.
 
 **3. Box with segments, then move vertex rows: for chunky masses** (a torso, a hull, a
 rock, a building mass). `create_box` with `segments` placed where the outline changes, then fit
@@ -316,4 +325,6 @@ outline matches from the reference's camera, and the remaining differences are d
 - **Uniform detail.** The same density everywhere; follow the reference's rhythm instead.
 - **Coplanar overlaps** (z-fighting), **inside-out parts** (extrude with a negative distance,
   faces wound clockwise), **open sides** left by `extrude` on a lone face.
+- **Planting tubes.** Limbs pushed into a body as separate shells, instead of `extrude_steps` from its
+  faces: seams in the shading, hidden faces, and joints that open when the part bends.
 - **Not looking.** Long sequences of edits without `render` or `compare_reference`.

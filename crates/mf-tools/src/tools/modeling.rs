@@ -4,7 +4,7 @@ use super::common::*;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 use mf_core::math::{euler_xyz_deg, round_vec};
 use mf_core::ops::{self, Direction};
 use mf_core::{
@@ -164,6 +164,70 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub direction: Option<DirectionParam>,
     /// Add the new side faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum StepScale {
+    /// Same factor both ways.
+    Uniform(f32),
+    /// [right, up].
+    PerAxis([f32; 2]),
+}
+
+/// One step, in the frame of the current end face: right and up as when looking at it. Fields apply in this order; omitted ones do nothing.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepParam {
+    /// Shrink into the face by this width first, leaving a flat rim (meters).
+    #[serde(default)]
+    pub inset: Option<f32>,
+    /// Move out along the face's current normal, creating sides (meters, negative = inward). Without it the step only reshapes the end.
+    #[serde(default)]
+    pub extrude: Option<f32>,
+    /// Flatten the section, 0-1: 1 makes a clean, planar end when the starting faces are curved (a rounded palm, a head, a shoulder).
+    #[serde(default)]
+    pub flat: Option<f32>,
+    /// Round the section, 0-1: pulls it toward the ellipse that fits in it (needs more than 4 corners: select 2x2 faces or more).
+    #[serde(default)]
+    pub round: Option<f32>,
+    /// Slide the end [right, up] (meters).
+    #[serde(default)]
+    pub offset: Option<[f32; 2]>,
+    /// Scale the end: a factor or [right, up].
+    #[serde(default)]
+    pub scale: Option<StepScale>,
+    /// Bend: turn the end toward its [right, up], in degrees. The next steps go that way.
+    #[serde(default)]
+    pub tilt: Option<[f32; 2]>,
+    /// Turn the end around its normal, counter-clockwise, in degrees.
+    #[serde(default)]
+    pub twist: Option<f32>,
+    /// Turn the end to face this direction (vector in the node's local space).
+    #[serde(default)]
+    pub aim: Option<[f32; 3]>,
+    /// Do this step this many times (1-64, default 1): curves, segments.
+    #[serde(default)]
+    pub repeat: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtrudeStepsParams {
+    pub object: String,
+    /// Node (default: root).
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Starting face, or neighbouring faces moved as one section.
+    pub selector: Selector,
+    /// Steps in order (1-64).
+    pub steps: Vec<StepParam>,
+    /// Close the end on a single point: horns, claws, hair locks (default false).
+    #[serde(default)]
+    pub point: bool,
+    /// Add the new side faces and the end to this group.
     #[serde(default)]
     pub group: Option<String>,
 }
@@ -573,6 +637,19 @@ individual extrudes each face. Returns top (moved faces) and sides. Example: ext
             extrude,
         ),
         ToolSpec::new(
+            "extrude_steps",
+            "modeling",
+            Mutate,
+            Object,
+            "Grow a limb out of a face in one call: a list of steps, each one extruding, scaling, bending or rounding the end where the \
+previous one left it. The result stays one skin with the part it starts from: fingers out of a palm, arms, necks, horns, branches, spouts, \
+handles. `tilt` bends the way (right, up of the face), `aim` points it in a direction, `repeat` makes curves, `point` closes the tip. \
+Neighbouring limbs start with an `inset` so that they do not share edges. Returns top (the end), sides and rings (side faces per step, to \
+branch off again). Example: extrude_steps {\"object\":\"tree\",\"selector\":\"4\",\"steps\":[{\"inset\":0.02,\"extrude\":0.4,\"scale\":0.8},\
+{\"extrude\":0.2,\"tilt\":[0,15],\"scale\":0.85,\"repeat\":3}],\"point\":true}",
+            extrude_steps,
+        ),
+        ToolSpec::new(
             "inset",
             "modeling",
             Mutate,
@@ -852,6 +929,109 @@ fn extrude(ctx: &ToolContext, p: ExtrudeParams) -> ToolResult<ToolOutput> {
         &out,
         json!({ "faces": { "top": ids(out.r.top.iter().copied()), "sides": ids(out.r.sides.iter().copied()) } }),
     ))
+}
+
+/// Most sections one `extrude_steps` call may create.
+const MAX_SECTIONS: usize = 256;
+
+fn build_steps(params: &[StepParam]) -> ToolResult<Vec<ops::Step>> {
+    if !(1..=64).contains(&params.len()) {
+        return Err(ToolError::invalid(format!(
+            "give 1 to 64 steps, got {}",
+            params.len()
+        )));
+    }
+    let mut out = Vec::new();
+    for (i, s) in params.iter().enumerate() {
+        let bad = |what: &str| ToolError::invalid(format!("step {i}: {what}"));
+        let pair = |v: Option<[f32; 2]>, name: &str| -> ToolResult<Vec2> {
+            let v = Vec2::from(v.unwrap_or_default());
+            if v.is_finite() {
+                Ok(v)
+            } else {
+                Err(bad(&format!("{name} must be finite")))
+            }
+        };
+        let inset = s.inset.unwrap_or(0.0);
+        if !(inset >= 0.0 && inset.is_finite()) {
+            return Err(bad("inset must be 0 or more"));
+        }
+        let extrude = s.extrude.unwrap_or(0.0);
+        let twist = s.twist.unwrap_or(0.0);
+        if !extrude.is_finite() || !twist.is_finite() {
+            return Err(bad("extrude and twist must be finite"));
+        }
+        let scale = match s.scale {
+            None => Vec2::ONE,
+            Some(StepScale::Uniform(k)) => Vec2::splat(k),
+            Some(StepScale::PerAxis(k)) => Vec2::from(k),
+        };
+        if !(scale.is_finite() && scale.min_element() > 0.0) {
+            return Err(bad("scale must be positive").hint("use `point` to close the end"));
+        }
+        let (flat, round) = (s.flat.unwrap_or(0.0), s.round.unwrap_or(0.0));
+        if ![flat, round].iter().all(|k| (0.0..=1.0).contains(k)) {
+            return Err(bad("flat and round must be between 0 and 1"));
+        }
+        let aim = s.aim.map(|a| vec3(a, "aim")).transpose()?;
+        if aim.is_some_and(|a| a.length_squared() < 1e-12) {
+            return Err(bad("aim must not be zero"));
+        }
+        let repeat = s.repeat.unwrap_or(1);
+        if !(1..=64).contains(&repeat) {
+            return Err(bad("repeat must be between 1 and 64"));
+        }
+        let tilt = pair(s.tilt, "tilt")?;
+        let step = ops::Step {
+            inset,
+            extrude,
+            offset: pair(s.offset, "offset")?,
+            scale,
+            flat,
+            round,
+            tilt: Vec2::new(tilt.x.to_radians(), tilt.y.to_radians()),
+            twist: twist.to_radians(),
+            aim,
+        };
+        if step == ops::Step::default() {
+            return Err(bad("nothing to do").hint(
+                "give at least one of extrude, inset, scale, tilt, twist, aim, offset, flat or round",
+            ));
+        }
+        out.extend(std::iter::repeat_n(step, repeat as usize));
+    }
+    if out.len() > MAX_SECTIONS {
+        return Err(ToolError::invalid(format!(
+            "{} sections with the repeats: at most {MAX_SECTIONS}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn extrude_steps(ctx: &ToolContext, p: ExtrudeStepsParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    let steps = build_steps(&p.steps)?;
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let faces = p.selector.eval_nonempty(mesh, world)?;
+        let r = ops::extrude_steps(mesh, &faces, &steps, p.point)?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, r.rings.iter().flatten().chain(&r.top).copied());
+        }
+        Ok(r)
+    })?;
+    let rings: Vec<Value> = out.r.rings.iter().map(|r| ids(r.iter().copied())).collect();
+    let mut extra = json!({
+        "faces": { "top": ids(out.r.top.iter().copied()), "sides": ids(out.r.rings.iter().flatten().copied()) },
+        "rings": rings,
+    });
+    if !out.r.folded.is_empty() {
+        extra["warnings"] = json!([format!(
+            "the surface folds over itself at section(s) {} (counting repeats, from 0): bend less, extrude further or scale down first",
+            format_ids(out.r.folded.iter().map(|&i| i as u32))
+        )]);
+    }
+    Ok(finish(&p.object, &out, extra))
 }
 
 fn inset(ctx: &ToolContext, p: InsetParams) -> ToolResult<ToolOutput> {
