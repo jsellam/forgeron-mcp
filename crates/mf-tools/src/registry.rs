@@ -85,6 +85,21 @@ impl ToolSpec {
     pub fn is_mutating(&self) -> bool {
         self.kind == ToolKind::Mutate
     }
+
+    /// Whether the tool has no effect at all: not on the scene, nor outside it (files, the
+    /// browser). MCP clients may run such tools without asking.
+    pub fn is_read_only(&self) -> bool {
+        !self.is_mutating() && !matches!(self.name, "export_glb" | "export_scene_glb" | "preview")
+    }
+
+    /// Whether the tool can destroy something `undo` does not bring back: an object with its
+    /// history, or a file it overwrites.
+    pub fn is_destructive(&self) -> bool {
+        matches!(
+            self.name,
+            "delete_object" | "delete_checkpoint" | "export_glb" | "export_scene_glb"
+        )
+    }
 }
 
 fn schema_settings() -> schemars::generate::SchemaSettings {
@@ -116,12 +131,12 @@ fn build_schema<P: JsonSchema>(kind: ToolKind, scope: Scope) -> Value {
     if scope == Scope::Object {
         props.insert(
             "agent_id".into(),
-            json!({ "type": "string", "description": "Optional caller identity. Required for mutations on an object claimed with claim_object." }),
+            json!({ "type": "string", "description": "Caller identity, for claimed objects." }),
         );
         if kind == ToolKind::Mutate {
             props.insert(
                 "expected_version".into(),
-                json!({ "type": "integer", "minimum": 0, "description": "Optional optimistic-concurrency check: fail with CONFLICT if the object's current version differs." }),
+                json!({ "type": "integer", "minimum": 0, "description": "Fail with CONFLICT if the object is at another version." }),
             );
         }
     }

@@ -5,10 +5,12 @@ use mf_tools::{Engine, Registry, ToolContext, ToolOutput};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub const INSTRUCTIONS: &str = concat!(
@@ -21,12 +23,76 @@ Every response returns the IDs it created and the object version. Call server_in
     mf_tools::overlap_rule!()
 );
 
+/// Which tools a session lists, to keep the catalog small for clients that load all of it.
+#[derive(Debug, Clone, Default)]
+pub struct ToolFilter {
+    /// Names listed; `None` lists everything.
+    names: Option<Arc<HashSet<String>>>,
+}
+
+/// Categories a session always lists: without them an agent can neither start nor look.
+const CORE: [&str; 3] = ["server", "scene", "render"];
+
+impl ToolFilter {
+    /// Parse a comma-separated list of categories and tool names.
+    pub fn parse(list: &str, registry: &Registry) -> Result<ToolFilter, String> {
+        let mut names: HashSet<String> = HashSet::new();
+        let mut add = |word: &str| {
+            let before = names.len();
+            names.extend(
+                registry
+                    .tools()
+                    .iter()
+                    .filter(|t| t.category == word || t.name == word)
+                    .map(|t| t.name.to_string()),
+            );
+            names.len() > before
+                || registry
+                    .tools()
+                    .iter()
+                    .any(|t| t.category == word || t.name == word)
+        };
+        for c in CORE {
+            add(c);
+        }
+        for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            if !add(word) {
+                let mut known: Vec<&str> = registry.tools().iter().map(|t| t.category).collect();
+                known.dedup();
+                return Err(format!(
+                    "unknown tool or category '{word}'; categories: {}",
+                    known.join(", ")
+                ));
+            }
+        }
+        Ok(ToolFilter {
+            names: Some(Arc::new(names)),
+        })
+    }
+
+    pub fn allows(&self, name: &str) -> bool {
+        self.names.as_ref().is_none_or(|n| n.contains(name))
+    }
+
+    /// The server instructions, saying what is not listed.
+    pub fn instructions(&self) -> String {
+        match &self.names {
+            None => INSTRUCTIONS.to_string(),
+            Some(_) => format!(
+                "{INSTRUCTIONS} This session lists only part of the tools (option --tools); server_info names all of them, \
+and `batch` can run those that are not listed."
+            ),
+        }
+    }
+}
+
 /// MCP handler over an engine and a registry.
 #[derive(Clone)]
 pub struct McpHandler {
     pub engine: Arc<Engine>,
     pub registry: Arc<Registry>,
     tools: Arc<Vec<Tool>>,
+    filter: ToolFilter,
 }
 
 impl McpHandler {
@@ -36,14 +102,26 @@ impl McpHandler {
             .iter()
             .map(|t| {
                 let schema = t.input_schema.as_object().cloned().unwrap_or_default();
-                Tool::new(t.name, t.description, Arc::new(schema))
+                // Tells clients which calls need no confirmation.
+                let hints = ToolAnnotations::new()
+                    .read_only(t.is_read_only())
+                    .destructive(t.is_destructive())
+                    .open_world(false);
+                Tool::new(t.name, t.description, Arc::new(schema)).with_annotations(hints)
             })
             .collect();
         McpHandler {
             engine,
             registry,
             tools: Arc::new(tools),
+            filter: ToolFilter::default(),
         }
+    }
+
+    /// List only some tools.
+    pub fn with_filter(mut self, filter: ToolFilter) -> Self {
+        self.filter = filter;
+        self
     }
 
     /// Run a tool call and convert it to MCP content (blocking work off the async runtime).
@@ -88,7 +166,7 @@ impl ServerHandler for McpHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("meshforge", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.filter.instructions())
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -100,7 +178,9 @@ impl ServerHandler for McpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items((*self.tools).clone()))
+        let mut tools = (*self.tools).clone();
+        tools.retain(|t| self.filter.allows(&t.name));
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(

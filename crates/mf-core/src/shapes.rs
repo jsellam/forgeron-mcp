@@ -652,6 +652,132 @@ fn default_up(pts: &[Vec3]) -> Vec3 {
     }
 }
 
+/// The plane an outline is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutlinePlane {
+    /// Points are [x, y]; the front faces +Z.
+    #[default]
+    Xy,
+    /// Points are [z, y] (a side view); the front faces +X.
+    Zy,
+    /// Points are [x, z] (a top view); the front faces +Y.
+    Xz,
+}
+
+/// Whether segments `ab` and `cd` cross or touch.
+fn segments_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).perp_dot(r - p);
+    let on = |p: Vec2, q: Vec2, r: Vec2| {
+        side(p, q, r) == 0.0 && r.cmpge(p.min(q)).all() && r.cmple(p.max(q)).all()
+    };
+    let (d1, d2) = (side(c, d, a), side(c, d, b));
+    let (d3, d4) = (side(a, b, c), side(a, b, d));
+    (d1 * d2 < 0.0 && d3 * d4 < 0.0) || on(c, d, a) || on(c, d, b) || on(a, b, c) || on(a, b, d)
+}
+
+/// Extrude a closed 2D outline into a solid of thickness `depth`, centered on its plane.
+/// The outline may be concave and drawn in either direction. `taper` scales the front face
+/// around the center of the outline's bounds. Roles: front, back, sides (one face per
+/// outline edge, in order) and `bevel` when beveled.
+pub fn extrude_outline(
+    mesh: &mut Mesh,
+    xf: Mat4,
+    outline: &[[f32; 2]],
+    plane: OutlinePlane,
+    depth: f32,
+    taper: f32,
+    bevel: f32,
+    bevel_segments: u32,
+) -> ToolResult<Roles> {
+    positive("depth", depth)?;
+    check_bevel(bevel, bevel_segments)?;
+    if !(taper.is_finite() && (0.01..=100.0).contains(&taper)) {
+        return Err(ToolError::invalid("taper must be between 0.01 and 100"));
+    }
+    let mut pts: Vec<Vec2> = outline.iter().map(|&p| Vec2::from(p)).collect();
+    if pts.iter().any(|p| !p.is_finite()) {
+        return Err(ToolError::invalid("outline must contain finite numbers"));
+    }
+    if pts.len() > 3 && pts[0].distance(pts[pts.len() - 1]) < 1e-6 {
+        pts.pop(); // closed explicitly
+    }
+    let n = pts.len();
+    if !(3..=256).contains(&n) {
+        return Err(ToolError::invalid(
+            "outline needs 3 to 256 different points",
+        ));
+    }
+    for i in 0..n {
+        if pts[i].distance(pts[(i + 1) % n]) < 1e-6 {
+            return Err(ToolError::invalid(format!(
+                "outline points {i} and {} coincide",
+                (i + 1) % n
+            )));
+        }
+        for j in i + 2..n {
+            if (j + 1) % n != i && segments_touch(pts[i], pts[i + 1], pts[j], pts[(j + 1) % n]) {
+                return Err(ToolError::invalid(format!(
+                    "the outline crosses itself: edge {i} meets edge {j} (edge i goes from point i to the next)"
+                )));
+            }
+        }
+    }
+    let area: f32 = (0..n)
+        .map(|i| pts[i].perp_dot(pts[(i + 1) % n]))
+        .sum::<f32>()
+        * 0.5;
+    if area.abs() < 1e-10 {
+        return Err(ToolError::invalid("outline has no area"));
+    }
+    // (z, y) and (x, z) are left-handed seen from the front.
+    let (u, v, normal, flip) = match plane {
+        OutlinePlane::Xy => (Vec3::X, Vec3::Y, Vec3::Z, false),
+        OutlinePlane::Zy => (Vec3::Z, Vec3::Y, Vec3::X, true),
+        OutlinePlane::Xz => (Vec3::X, Vec3::Z, Vec3::Y, true),
+    };
+    let ccw = (area > 0.0) != flip;
+    let (lo, hi) = pts
+        .iter()
+        .fold((pts[0], pts[0]), |(l, h), p| (l.min(*p), h.max(*p)));
+    let c = (lo + hi) * 0.5;
+    let from = mesh.counters().vertices;
+    let mut b = Builder::new(mesh, Mat4::IDENTITY);
+    let mut ring = |scale: f32, w: f32| -> Vec<VertId> {
+        pts.iter()
+            .map(|p| {
+                let q = c + (*p - c) * scale;
+                b.vert(u * q.x + v * q.y + normal * w)
+            })
+            .collect()
+    };
+    let back = ring(1.0, -depth * 0.5);
+    let front = ring(taper, depth * 0.5);
+    let wind = |mut f: Vec<VertId>| {
+        if !ccw {
+            f.reverse();
+        }
+        f
+    };
+    let mut roles = Roles::new();
+    roles.insert("front", vec![b.face(wind(front.clone()))?]);
+    let mut rev = back.clone();
+    rev.reverse();
+    roles.insert("back", vec![b.face(wind(rev))?]);
+    let sides = (0..n)
+        .map(|i| {
+            let k = (i + 1) % n;
+            b.face(wind(vec![back[i], back[k], front[k], front[i]]))
+        })
+        .collect::<ToolResult<Vec<_>>>()?;
+    roles.insert("sides", sides);
+    if bevel > 0.0 {
+        let created = bevel_outline(mesh, &roles, bevel, bevel_segments, "outline")?;
+        roles.insert("bevel", created);
+    }
+    place_new(mesh, from, xf);
+    Ok(roles)
+}
+
 /// A rectangle profile `[w, h]` centered on the path.
 pub fn rect_profile(w: f32, h: f32) -> Vec<[f32; 2]> {
     let (x, y) = (w * 0.5, h * 0.5);
@@ -687,6 +813,57 @@ mod tests {
         assert!(signed_volume(m, &faces) > 0.0, "inside out");
         let rep = crate::ops::validate(m);
         assert!(rep.valid, "{rep:?}");
+    }
+
+    /// Angles between the bevel faces and an axis, in degrees.
+    fn bevel_angles(m: &Mesh, roles: &Roles, axis: Vec3) -> Vec<f32> {
+        roles["bevel"]
+            .iter()
+            .map(|&f| {
+                let n = m.face_normal(m.face(f).unwrap());
+                n.dot(axis).abs().clamp(0.0, 1.0).acos().to_degrees()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chamfers_are_even_whatever_the_corner_angles() {
+        // obtuse corners: every chamfer of a many-sided cylinder is at 45 degrees
+        for sides in [6, 16, 48] {
+            let mut m = Mesh::new();
+            let r = create_cylinder_beveled(&mut m, Mat4::IDENTITY, 0.5, 1.0, sides, true, 0.02, 1)
+                .unwrap();
+            for a in bevel_angles(&m, &r, Vec3::Y) {
+                assert!((a - 45.0).abs() < 0.5, "{sides} sides: {a}");
+            }
+        }
+        // right, reflex and nearly straight corners of an outline
+        let outline = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [0.95, 2.0],
+            [0.92, 3.0],
+            [0.0, 3.0],
+        ];
+        let mut m = Mesh::new();
+        let r = extrude_outline(
+            &mut m,
+            Mat4::IDENTITY,
+            &outline,
+            OutlinePlane::Xy,
+            0.5,
+            1.0,
+            0.05,
+            1,
+        )
+        .unwrap();
+        for a in bevel_angles(&m, &r, Vec3::Z) {
+            assert!((a - 45.0).abs() < 1.0, "{a}");
+        }
+        let v = crate::ops::validate(&m);
+        assert!(v.closed && v.issues.is_empty() && !v.inside_out, "{v:?}");
     }
 
     #[test]

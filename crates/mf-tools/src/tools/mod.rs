@@ -2,6 +2,7 @@
 
 use crate::registry::{Registry, ToolSpec};
 
+pub mod batch;
 pub mod common;
 pub mod export;
 pub mod history;
@@ -28,6 +29,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
     v.extend(scene);
     v.extend(crate::guide::tools());
     v.extend(scene_rest);
+    v.extend(batch::tools());
     v.extend(nodes::tools());
     v.extend(primitives::tools());
     v.extend(modeling::tools());

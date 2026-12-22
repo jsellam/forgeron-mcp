@@ -113,7 +113,7 @@ fn render_ids(ctx: &ToolContext, p: RenderIdsParams) -> ToolResult<ToolOutput> {
         let id = o.resolve_node(p.node.as_deref())?;
         Ok(snapshot(o, id, false, &BTreeMap::new()))
     })?;
-    let out = render_snapshot(&snap, &opts, false)?;
+    let out = render_snapshot(&snap, &opts, super::render::FaceColors::Paint)?;
     let mut views = Vec::new();
     for info in &out.views {
         let mut visible = Map::new();

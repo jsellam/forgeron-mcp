@@ -1,7 +1,10 @@
 //! Comparing the model with a reference picture.
 
 use super::common::*;
-use super::render::{CameraParam, CameraPreset, camera_json, camera_of, snapshot, with_items};
+use super::render::{
+    CameraParam, CameraPreset, FaceColors, SceneSnapshot, camera_json, camera_of, snapshot,
+    with_items,
+};
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -28,6 +31,9 @@ pub struct CompareParams {
     /// Camera matching the reference's point of view (default "three_quarter"); see render.camera.
     #[serde(default)]
     pub camera: Option<CameraParam>,
+    /// Find the camera: search the yaw, pitch and field of view whose silhouette matches the reference best (needs a plain background and at least a rough block-out). With `camera`, only search close to it.
+    #[serde(default)]
+    pub fit_camera: bool,
     /// Long side of each panel in pixels (128-2048, default 768).
     #[serde(default)]
     pub size: Option<u32>,
@@ -57,7 +63,7 @@ pub fn tools() -> Vec<ToolSpec> {
         Object,
         "Put a reference picture (PNG/JPEG) next to a perspective render of the object with the same aspect ratio. \
 Pick the camera that matches the reference's point of view (yaw: 0 = front, 90 = right side, -90 = left side; pitch > 0 = from above) and adjust \
-until the two line up. When the reference has a plain background, a third panel compares silhouettes after aligning their bounding boxes: \
+until the two line up, or let fit_camera find it from the silhouettes and reuse the `camera` it returns. When the reference has a plain background, a third panel compares silhouettes after aligning their bounding boxes: \
 red = in the reference but missing from the model, blue = extra in the model; `silhouette` reports IoU, both aspect ratios and the regions \
 that differ most. Then list the differences you see (missing parts, proportions, colors, details on each visible face) and fix them one by one. \
 Example: compare_reference {\"object\":\"chair\",\"reference\":\"refs/chair.jpg\",\"camera\":{\"yaw_deg\":-30,\"pitch_deg\":20}}",
@@ -85,7 +91,6 @@ fn resolve_input(ctx: &ToolContext, path: &str) -> ToolResult<std::path::PathBuf
     Ok(abs)
 }
 
-/// Foreground mask of a reference with a plain background.
 /// Foreground mask of a reference with a plain background. With `shadows`,
 /// pixels that are the background color uniformly darkened (down to 50%) count
 /// as background: soft drop shadows under the subject.
@@ -216,6 +221,72 @@ fn silhouette(ref_mask: &[bool], model: &Canvas, w: u32, h: u32) -> Option<Silho
     })
 }
 
+fn tenth(x: f32) -> f32 {
+    (x * 10.0).round() / 10.0
+}
+
+/// `tenth`, without the noise of single precision in JSON.
+fn tenth_json(x: f32) -> f64 {
+    (x as f64 * 10.0).round() / 10.0
+}
+
+/// The snapshot's triangles in world space, for the camera search.
+fn solid_of(snap: &SceneSnapshot) -> ToolResult<(mf_render::fit::Solid, (glam::Vec3, glam::Vec3))> {
+    let mut s = mf_render::fit::Solid::default();
+    for (_, mesh, world) in &snap.items {
+        let mut index = BTreeMap::new();
+        for (v, p) in mesh.vertices() {
+            index.insert(v, s.points.len() as u32);
+            s.points.push(world.transform_point3(p));
+        }
+        for (_, f) in mesh.faces() {
+            for t in mf_core::triangulate::triangulate(&mesh.face_points(f)) {
+                s.tris.push([0, 1, 2].map(|k| index[&f.verts[t[k]]]));
+            }
+        }
+    }
+    let bounds = snap.bounds.filter(|_| !s.tris.is_empty()).ok_or_else(|| {
+        ToolError::invalid(format!("object '{}' has no visible geometry", snap.object)).hint(
+            "block the object out first: fit_camera compares its silhouette with the reference's",
+        )
+    })?;
+    Ok((s, bounds))
+}
+
+fn fit_json(fits: &[mf_render::fit::Fit], near: bool) -> Value {
+    let one = |f: &mf_render::fit::Fit| {
+        json!({
+            "yaw_deg": tenth_json(f.camera.yaw_deg),
+            "pitch_deg": tenth_json(f.camera.pitch_deg),
+            "fov_deg": tenth_json(f.camera.fov_deg),
+            "iou": round4(f.iou),
+        })
+    };
+    let best = fits[0].iou;
+    // Other points of view that explain the outline almost as well.
+    let others: Vec<Value> = fits[1..]
+        .iter()
+        .filter(|f| f.iou > best - 0.06)
+        .map(one)
+        .collect();
+    let note = if best < 0.75 {
+        "weak match: the model's proportions are still too far from the reference for a reliable camera; fix the block-out, then fit again"
+    } else if !others.is_empty() {
+        "several points of view give almost the same outline: look at the picture (which side is visible) and pass the right one as `camera`"
+    } else {
+        "reuse this camera for the next comparisons, so that only the model changes"
+    };
+    let mut v = one(&fits[0]);
+    v["searched"] = json!(if near {
+        "around camera"
+    } else {
+        "all directions"
+    });
+    v["alternatives"] = json!(others);
+    v["note"] = json!(note);
+    v
+}
+
 fn compare_reference(ctx: &ToolContext, p: CompareParams) -> ToolResult<ToolOutput> {
     let path = resolve_input(ctx, &p.reference)?;
     let bytes = std::fs::read(&path)
@@ -235,7 +306,7 @@ fn compare_reference(ctx: &ToolContext, p: CompareParams) -> ToolResult<ToolOutp
         (((size as f32 * a).round() as u32).max(16), size)
     };
     let reference = src.resize(w, h);
-    let cam = camera_of(
+    let mut cam = camera_of(
         p.camera
             .as_ref()
             .unwrap_or(&CameraParam::Preset(CameraPreset::ThreeQuarter)),
@@ -251,21 +322,39 @@ fn compare_reference(ctx: &ToolContext, p: CompareParams) -> ToolResult<ToolOutp
         let id = o.resolve_node(p.node.as_deref())?;
         Ok(snapshot(o, id, false, &BTreeMap::new()))
     })?;
-    let r = with_items(&snap, false, |items, pivots, bounds| {
-        mf_render::render_camera_canvas(items, pivots, bounds, &cam, w, h, &opts)
-    })?;
-    let bg = p
-        .silhouette
+    let bg = (p.silhouette || p.fit_camera)
         .then(|| image::plain_background(&reference, 24))
         .flatten();
-    let sil = bg.and_then(|bg| {
-        silhouette(
-            &reference_mask(&reference, bg, p.ignore_shadows),
-            &r.canvas,
-            w,
-            h,
-        )
-    });
+    let mask = bg.map(|bg| reference_mask(&reference, bg, p.ignore_shadows));
+    let mut fit_info = None;
+    if p.fit_camera {
+        let mask = mask.as_ref().ok_or_else(|| {
+            ToolError::invalid(
+                "fit_camera needs a reference with a plain background (uniform border) to extract its silhouette",
+            )
+            .hint("find the camera by hand: start from the closest preset and change one angle at a time")
+        })?;
+        let (solid, bounds) = solid_of(&snap)?;
+        let fits =
+            mf_render::fit::fit_camera(&solid, bounds, mask, (w, h), cam, p.camera.is_some());
+        let best = fits.first().ok_or_else(|| {
+            ToolError::invalid("no foreground found in the reference: nothing to fit")
+        })?;
+        cam = mf_render::Camera {
+            yaw_deg: tenth(best.camera.yaw_deg),
+            pitch_deg: tenth(best.camera.pitch_deg),
+            fov_deg: tenth(best.camera.fov_deg),
+            ..best.camera
+        };
+        fit_info = Some(fit_json(&fits, p.camera.is_some()));
+    }
+    let r = with_items(&snap, FaceColors::Paint, |items, pivots, bounds| {
+        mf_render::render_camera_canvas(items, pivots, bounds, &cam, w, h, &opts)
+    })?;
+    let sil = mask
+        .as_ref()
+        .filter(|_| p.silhouette)
+        .and_then(|m| silhouette(m, &r.canvas, w, h));
 
     let panels = 2 + sil.is_some() as u32;
     let cap = mf_render::CAPTION_HEIGHT;
@@ -304,6 +393,9 @@ fn compare_reference(ctx: &ToolContext, p: CompareParams) -> ToolResult<ToolOutp
         json!({ "path": path.display().to_string(), "width": src.w, "height": src.h }),
     );
     m.insert("camera".into(), camera_json(&cam, &r.setup));
+    if let Some(f) = fit_info {
+        m.insert("camera_fit".into(), f);
+    }
     match (&sil, p.silhouette, bg) {
         (Some(s), _, _) => {
             m.insert("silhouette".into(), s.json.clone());

@@ -10,9 +10,10 @@ Every tool takes a JSON object. Object-scoped tools also accept `agent_id` (owne
 
 - **server**: [`server_info`](#server_info), [`guide`](#guide)
 - **scene**: [`list_objects`](#list_objects), [`create_object`](#create_object), [`delete_object`](#delete_object), [`rename_object`](#rename_object), [`claim_object`](#claim_object), [`release_object`](#release_object), [`describe`](#describe)
+- **server**: [`batch`](#batch)
 - **nodes**: [`add_node`](#add_node), [`instance_node`](#instance_node), [`make_unique`](#make_unique), [`remove_node`](#remove_node), [`rename_node`](#rename_node), [`reparent_node`](#reparent_node), [`set_transform`](#set_transform), [`join_nodes`](#join_nodes), [`set_visibility`](#set_visibility)
-- **primitives**: [`create_box`](#create_box), [`create_plane`](#create_plane), [`create_cylinder`](#create_cylinder), [`create_cone`](#create_cone), [`create_sphere`](#create_sphere), [`create_torus`](#create_torus), [`create_tube`](#create_tube), [`lathe`](#lathe), [`sweep`](#sweep)
-- **modeling**: [`extrude`](#extrude), [`inset`](#inset), [`bevel`](#bevel), [`loop_cut`](#loop_cut), [`subdivide`](#subdivide), [`move`](#move), [`rotate`](#rotate), [`scale`](#scale), [`array`](#array), [`mirror`](#mirror), [`delete`](#delete), [`merge_vertices`](#merge_vertices), [`add_vertices`](#add_vertices), [`add_face`](#add_face), [`flip_normals`](#flip_normals), [`set_shading`](#set_shading), [`mark_sharp`](#mark_sharp), [`clear_sharp`](#clear_sharp), [`set_group`](#set_group), [`remove_from_group`](#remove_from_group), [`delete_group`](#delete_group), [`list_groups`](#list_groups), [`get_geometry`](#get_geometry), [`validate_mesh`](#validate_mesh)
+- **primitives**: [`create_box`](#create_box), [`create_plane`](#create_plane), [`create_cylinder`](#create_cylinder), [`create_cone`](#create_cone), [`create_sphere`](#create_sphere), [`create_torus`](#create_torus), [`create_tube`](#create_tube), [`extrude_outline`](#extrude_outline), [`lathe`](#lathe), [`sweep`](#sweep)
+- **modeling**: [`extrude`](#extrude), [`inset`](#inset), [`bevel`](#bevel), [`bridge`](#bridge), [`loop_cut`](#loop_cut), [`subdivide`](#subdivide), [`move`](#move), [`rotate`](#rotate), [`scale`](#scale), [`array`](#array), [`mirror`](#mirror), [`delete`](#delete), [`merge_vertices`](#merge_vertices), [`add_vertices`](#add_vertices), [`add_face`](#add_face), [`flip_normals`](#flip_normals), [`set_shading`](#set_shading), [`set_smoothing_groups`](#set_smoothing_groups), [`list_smoothing_groups`](#list_smoothing_groups), [`mark_sharp`](#mark_sharp), [`clear_sharp`](#clear_sharp), [`set_group`](#set_group), [`remove_from_group`](#remove_from_group), [`delete_group`](#delete_group), [`list_groups`](#list_groups), [`get_geometry`](#get_geometry), [`validate_mesh`](#validate_mesh)
 - **selection**: [`select_faces`](#select_faces)
 - **placement**: [`face_frame`](#face_frame), [`place_on_face`](#place_on_face)
 - **history**: [`checkpoint`](#checkpoint), [`rollback`](#rollback), [`undo`](#undo), [`redo`](#redo), [`list_checkpoints`](#list_checkpoints), [`delete_checkpoint`](#delete_checkpoint)
@@ -96,6 +97,17 @@ No parameters.
 | `object` | string | yes |  | Object name. |
 | `node` | string |  |  | Describe only this node's subtree (default: the whole object). |
 | `detail` | "summary" \| "full" |  |  | "summary" (default) or "full" (adds per-mesh counts and local transforms). |
+
+## Server
+
+### batch
+
+*mutates*. Run several tool calls on one object as a single edit: all of them succeed (one version, one undo step) or nothing changes. Much faster than separate calls when the next steps are known. An argument "$N.path" is replaced by a value from the result of call N (from 0), for example "$0.faces.top". Takes any tool that works on an object, except history, ownership, object management and export. End with a render to see the result. Example: batch {"object":"crate","calls":[{"tool":"create_box","args":{"size":[1,1,1]}},{"tool":"inset","args":{"selector":"$0.faces.top","thickness":0.1,"depth":-0.05}},{"tool":"render"}]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `calls` | [object] | yes |  | Calls to run in order (1-100). |
 
 ## Nodes
 
@@ -320,6 +332,25 @@ No parameters.
 | `group` | string |  |  | Add the created faces to this group. |
 | `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
 
+### extrude_outline
+
+*mutates*. Build a closed solid from its silhouette: draw the outline in one view, give it a thickness. The first choice for any part with a characteristic profile (car body, shoe, wing, gable, blade, armor plate, bracket). Returns roles front, back, sides (one face per outline edge, in order). Then shape the third dimension with scale, loop_cut and move. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: extrude_outline {"object":"car","node":"body","parent":"car","plane":"zy","outline":[[2,0.3],[2,0.8],[0.9,0.95],[0.4,1.4],[-1,1.4],[-1.9,0.9],[-1.9,0.3]],"depth":1.7,"bevel":0.04}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `outline` | [[number; 2]] | yes |  | The part's outline: 3-256 points [a, b] in order, either direction, concave allowed. |
+| `plane` | "xy" \| "zy" \| "xz" |  |  | View the outline is drawn in: "xy" front view (default), "zy" side view with points [z, y], "xz" top view with points [x, z]. |
+| `depth` | number | yes |  | Thickness in meters, centered on the plane. |
+| `taper` | number |  |  | Size of the front outline (+Z, +X or +Y side) relative to the back (default 1). |
+| `bevel` | number |  |  | Chamfer (or round, with bevel_segments > 1) the front and back outlines by this width in meters. Adds role `bevel`. |
+| `bevel_segments` | integer |  |  | Segments of the bevel profile (default 1 = flat chamfer). |
+| `center` | [number; 3] |  |  | Offset of the outline's origin in the node's local space (default [0,0,0]). |
+| `rotation_deg` | [number; 3] |  |  | Rotation of the primitive, Euler degrees, XYZ order. |
+| `group` | string |  |  | Add the created faces to this group. |
+| `parent` | string |  |  | If `node` does not exist yet, create it under this parent node. |
+
 ### lathe
 
 *mutates*. Revolve a profile of [radius, y] points around local Y (surface of revolution): barrels, wheels with hubs, bottles, domes, knobs, vases. Normals face outward whatever the profile's direction. Returns roles sides, start_cap, end_cap. Parts that overlap must not share a plane: offset their faces by at least 1-2 mm (z-fighting). Example: lathe {"object":"barrel","profile":[[0.30,0],[0.36,0.4],[0.30,0.8]],"segments":12}
@@ -396,6 +427,20 @@ No parameters.
 | `edges` | [[integer; 2] \| integer] \| string \| object | yes |  | Edges to bevel. |
 | `width` | number | yes |  | Distance the new edges slide along adjacent edges (meters). |
 | `segments` | integer |  | `1` | Number of segments of the rounded profile (default 1 = chamfer). |
+| `group` | string |  |  | Add the new faces to this group. |
+
+### bridge
+
+*mutates*. Connect two openings of the same node with new faces: join two parts into one skin (a neck between head and body, a pipe between two flanges), or cut a hole through a part by bridging two opposite inset faces. Each end is a face region (removed) or the boundary edges of an opening; both need the same number of outline edges. Parts in different nodes: join_nodes first. Returns faces_created. Example: bridge {"object":"frame","a":{"faces":"2"},"b":{"faces":"9"},"segments":3}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `a` | object | yes |  | First end: {"faces":selector} or {"edges":[...]}. |
+| `b` | object | yes |  | Second end, with as many outline edges as the first. |
+| `segments` | integer |  | `1` | Rows of faces between the two ends (1-64, default 1). |
+| `twist` | integer |  | `0` | Turn the matching of closed loops by this many edges (default 0 = shortest connection). |
 | `group` | string |  |  | Add the new faces to this group. |
 
 ### loop_cut
@@ -555,6 +600,28 @@ No parameters.
 | `node` | string |  |  |  |
 | `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
 | `mode` | "flat" \| "smooth" | yes |  |  |
+
+### set_smoothing_groups
+
+*mutates*. Smooth faces in groups, as smoothing groups do in other 3D tools: shading is round inside a group and breaks between groups. Give `angle` (auto smooth: the usual choice), `groups` (one selector per group) or `from_face_groups`. Faces become smooth and the edges between groups become sharp, so later edits keep the groups; mark_sharp / clear_sharp adjust single edges, set_shading mode=flat undoes it. Returns the groups. Check with render overlays {"smoothing":true}. Example: set_smoothing_groups {"object":"bottle","angle":35}; set_smoothing_groups {"object":"car","node":"body","groups":[{"group":"hood"},{"group":"roof"}]}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
+| `angle` | number |  |  | Auto smooth: neighbouring faces share a smoothing group when the angle between them is at most this many degrees (0-180; 30-45 suits most models). |
+| `selector` | object \| string \| [integer] \| integer |  |  | With `angle`: only these faces (default: the whole node). |
+| `groups` | [object \| string \| [integer] \| integer] |  |  | Or one face selector per smoothing group. A face may be in several: neighbours that share a group are smoothed together. Faces in none keep their shading. |
+| `from_face_groups` | boolean |  | `false` | Or true: each named face group of the node is a smoothing group. |
+
+### list_smoothing_groups
+
+*read*. List the smoothing groups of a node (connected smooth faces not separated by sharp edges, largest first) and its flat faces. Example: list_smoothing_groups {"object":"bottle"}
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `object` | string | yes |  |  |
+| `node` | string |  |  |  |
 
 ### mark_sharp
 
@@ -1032,7 +1099,7 @@ No parameters.
 
 ### render
 
-*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. Overlays: edges (default on), seams, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
+*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1048,7 +1115,7 @@ No parameters.
 
 ### compare_reference
 
-*read*. Put a reference picture (PNG/JPEG) next to a perspective render of the object with the same aspect ratio. Pick the camera that matches the reference's point of view (yaw: 0 = front, 90 = right side, -90 = left side; pitch > 0 = from above) and adjust until the two line up. When the reference has a plain background, a third panel compares silhouettes after aligning their bounding boxes: red = in the reference but missing from the model, blue = extra in the model; `silhouette` reports IoU, both aspect ratios and the regions that differ most. Then list the differences you see (missing parts, proportions, colors, details on each visible face) and fix them one by one. Example: compare_reference {"object":"chair","reference":"refs/chair.jpg","camera":{"yaw_deg":-30,"pitch_deg":20}}
+*read*. Put a reference picture (PNG/JPEG) next to a perspective render of the object with the same aspect ratio. Pick the camera that matches the reference's point of view (yaw: 0 = front, 90 = right side, -90 = left side; pitch > 0 = from above) and adjust until the two line up, or let fit_camera find it from the silhouettes and reuse the `camera` it returns. When the reference has a plain background, a third panel compares silhouettes after aligning their bounding boxes: red = in the reference but missing from the model, blue = extra in the model; `silhouette` reports IoU, both aspect ratios and the regions that differ most. Then list the differences you see (missing parts, proportions, colors, details on each visible face) and fix them one by one. Example: compare_reference {"object":"chair","reference":"refs/chair.jpg","camera":{"yaw_deg":-30,"pitch_deg":20}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1056,6 +1123,7 @@ No parameters.
 | `node` | string |  |  | Render only this node's subtree (default: whole object). |
 | `reference` | string | yes |  | Reference picture (PNG or JPEG), relative to the project directory or absolute. |
 | `camera` | "three_quarter" \| "three_quarter_left" \| "three_quarter_back" \| "three_quarter_back_left" \| "low" \| object |  |  | Camera matching the reference's point of view (default "three_quarter"); see render.camera. |
+| `fit_camera` | boolean |  | `false` | Find the camera: search the yaw, pitch and field of view whose silhouette matches the reference best (needs a plain background and at least a rough block-out). With `camera`, only search close to it. |
 | `size` | integer |  |  | Long side of each panel in pixels (128-2048, default 768). |
 | `edges` | boolean |  | `false` | Draw edges on the render (default false, to look like the reference). |
 | `silhouette` | boolean |  | `true` | Compare silhouettes when the reference has a plain background (default true). |

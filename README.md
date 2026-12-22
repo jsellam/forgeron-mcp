@@ -4,7 +4,7 @@ MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, b
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
 
-> Status: milestone M9: modeling (including tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, edge selectors, parts placed on faces), rendering (orthographic views and perspective cameras, reference comparison with silhouettes), z-fighting checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets), daemon, CLI, multiple agents.
+> Status: milestone M10: modeling (including extruded outlines, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets), daemon, CLI, multiple agents.
 
 ## Quick start (Claude Code, about 2 minutes)
 
@@ -72,6 +72,12 @@ VS Code (`.vscode/mcp.json`):
 ```
 
 `meshforge mcp --standalone` runs the engine inside the MCP process instead, with no daemon. Use it for sandboxes and tests where only one client works on the project: it refuses to start on a project that a daemon or another standalone server has open.
+
+The full catalog is long. Clients that load every tool description into the context can list only what they need, by category or tool name (server, scene and render tools are always listed, and `batch` can still run the others):
+
+```sh
+meshforge mcp --project ~/my-assets --tools nodes,primitives,modeling,placement,history,export
+```
 
 Relative export paths are resolved against the project directory. The scene is saved automatically to `<project>/.meshforge/scene/` (one file per object) and reloaded at the next start. Checkpoints are kept; the undo stack is not.
 

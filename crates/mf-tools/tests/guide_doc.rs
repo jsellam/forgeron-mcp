@@ -81,6 +81,7 @@ fn guide_names_existing_tools_and_parameters() {
         "non_planar_faces",
         "z_fighting",
         "iou",
+        "alternatives",
         "missing_in_model",
         "extra_in_model",
         "silhouette",

@@ -409,6 +409,58 @@ pub struct ShadingParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SmoothingParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Auto smooth: neighbouring faces share a smoothing group when the angle between them is at most this many degrees (0-180; 30-45 suits most models).
+    #[serde(default)]
+    pub angle: Option<f32>,
+    /// With `angle`: only these faces (default: the whole node).
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    /// Or one face selector per smoothing group. A face may be in several: neighbours that share a group are smoothed together. Faces in none keep their shading.
+    #[serde(default)]
+    pub groups: Option<Vec<Selector>>,
+    /// Or true: each named face group of the node is a smoothing group.
+    #[serde(default)]
+    pub from_face_groups: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeEndParam {
+    /// A connected face region, removed by the bridge.
+    #[serde(default)]
+    pub faces: Option<Selector>,
+    /// Or the boundary edges of an opening, one loop or one chain.
+    #[serde(default)]
+    pub edges: Option<EdgeList>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// First end: {"faces":selector} or {"edges":[...]}.
+    pub a: BridgeEndParam,
+    /// Second end, with as many outline edges as the first.
+    pub b: BridgeEndParam,
+    /// Rows of faces between the two ends (1-64, default 1).
+    #[serde(default = "one")]
+    pub segments: u32,
+    /// Turn the matching of closed loops by this many edges (default 0 = shortest connection).
+    #[serde(default)]
+    pub twist: i32,
+    /// Add the new faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EdgesParams {
     pub object: String,
     #[serde(default)]
@@ -540,6 +592,17 @@ Returns faces_created and caps. Example: bevel {\"object\":\"crate\",\"edges\":{
             bevel,
         ),
         ToolSpec::new(
+            "bridge",
+            "modeling",
+            Mutate,
+            Object,
+            "Connect two openings of the same node with new faces: join two parts into one skin (a neck between head and body, a pipe between \
+two flanges), or cut a hole through a part by bridging two opposite inset faces. Each end is a face region (removed) or the boundary edges of an \
+opening; both need the same number of outline edges. Parts in different nodes: join_nodes first. Returns faces_created. \
+Example: bridge {\"object\":\"frame\",\"a\":{\"faces\":\"2\"},\"b\":{\"faces\":\"9\"},\"segments\":3}",
+            bridge,
+        ),
+        ToolSpec::new(
             "loop_cut",
             "modeling",
             Mutate,
@@ -659,6 +722,27 @@ Example: merge_vertices {\"object\":\"car\",\"node\":\"body\",\"distance\":0.001
             Object,
             "Set faces to flat or smooth shading (smooth normals stop at sharp edges). Example: set_shading {\"object\":\"ball\",\"selector\":{\"all\":true},\"mode\":\"smooth\"}",
             set_shading,
+        ),
+        ToolSpec::new(
+            "set_smoothing_groups",
+            "modeling",
+            Mutate,
+            Object,
+            "Smooth faces in groups, as smoothing groups do in other 3D tools: shading is round inside a group and breaks between groups. \
+Give `angle` (auto smooth: the usual choice), `groups` (one selector per group) or `from_face_groups`. Faces become smooth and the edges \
+between groups become sharp, so later edits keep the groups; mark_sharp / clear_sharp adjust single edges, set_shading mode=flat undoes it. \
+Returns the groups. Check with render overlays {\"smoothing\":true}. Example: set_smoothing_groups {\"object\":\"bottle\",\"angle\":35}; \
+set_smoothing_groups {\"object\":\"car\",\"node\":\"body\",\"groups\":[{\"group\":\"hood\"},{\"group\":\"roof\"}]}",
+            set_smoothing_groups,
+        ),
+        ToolSpec::new(
+            "list_smoothing_groups",
+            "modeling",
+            Read,
+            Object,
+            "List the smoothing groups of a node (connected smooth faces not separated by sharp edges, largest first) and its flat faces. \
+Example: list_smoothing_groups {\"object\":\"bottle\"}",
+            list_smoothing_groups,
         ),
         ToolSpec::new(
             "mark_sharp",
@@ -1112,6 +1196,103 @@ fn set_shading(ctx: &ToolContext, p: ShadingParams) -> ToolResult<ToolOutput> {
         ops::set_shading(mesh, &f, p.mode == ShadingMode::Smooth)
     })?;
     Ok(finish(&p.object, &out, json!({ "faces_changed": out.r })))
+}
+
+/// Groups listed in a response; the rest is only counted.
+const GROUPS_LISTED: usize = 32;
+
+fn smoothing_json(g: &ops::SmoothingGroups) -> Value {
+    json!({
+        "group_count": g.groups.len(),
+        "groups": g.groups.iter().take(GROUPS_LISTED)
+            .map(|f| json!({ "faces": ids(f.iter().copied()), "count": f.len() }))
+            .collect::<Vec<_>>(),
+        "flat_faces": ids(g.flat.iter().copied()),
+    })
+}
+
+fn set_smoothing_groups(ctx: &ToolContext, p: SmoothingParams) -> ToolResult<ToolOutput> {
+    let modes = p.angle.is_some() as u8 + p.groups.is_some() as u8 + p.from_face_groups as u8;
+    if modes != 1 {
+        return Err(ToolError::invalid(
+            "give exactly one of `angle`, `groups` or `from_face_groups`",
+        ));
+    }
+    if p.selector.is_some() && p.angle.is_none() {
+        return Err(ToolError::invalid("`selector` goes with `angle`"));
+    }
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let changed = if let Some(angle) = p.angle {
+            let faces = match &p.selector {
+                Some(s) => s.eval_nonempty(mesh, world)?,
+                None => mesh.face_ids().into_iter().collect(),
+            };
+            ops::smooth_by_angle(mesh, &faces, angle)?
+        } else {
+            let sets: Vec<BTreeSet<u32>> = match &p.groups {
+                Some(g) => g
+                    .iter()
+                    .map(|s| s.eval_nonempty(mesh, world))
+                    .collect::<ToolResult<_>>()?,
+                None => mesh
+                    .groups
+                    .values()
+                    .filter(|g| !g.is_empty())
+                    .cloned()
+                    .collect(),
+            };
+            if sets.is_empty() {
+                return Err(ToolError::invalid("there are no groups to smooth")
+                    .hint("make face groups with set_group, or use `angle`"));
+            }
+            ops::smooth_by_groups(mesh, &sets)?
+        };
+        Ok((changed, ops::smoothing_groups(mesh)))
+    })?;
+    let (changed, groups) = &out.r;
+    let mut m = resp(&p.object, Some(&out.node), out.version);
+    m.insert("edges_changed".into(), json!(changed));
+    if let Value::Object(g) = smoothing_json(groups) {
+        m.extend(g);
+    }
+    out.extra(&mut m);
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn list_smoothing_groups(ctx: &ToolContext, p: NodeOptParams) -> ToolResult<ToolOutput> {
+    let (g, version, node) = read_mesh(ctx, &p.object, p.node.as_deref(), |_, _, mesh| {
+        Ok(ops::smoothing_groups(mesh))
+    })?;
+    let mut m = resp(&p.object, Some(&node), version);
+    if let Value::Object(g) = smoothing_json(&g) {
+        m.extend(g);
+    }
+    Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn bridge(ctx: &ToolContext, p: BridgeParams) -> ToolResult<ToolOutput> {
+    validate_group(&p.group)?;
+    let end = |e: &BridgeEndParam, name: &str, mesh: &Mesh, world: Mat4| match (&e.faces, &e.edges)
+    {
+        (Some(f), None) => Ok(ops::BridgeEnd::Faces(f.eval_nonempty(mesh, world)?)),
+        (None, Some(e)) => Ok(ops::BridgeEnd::Edges(e.resolve(mesh, world)?)),
+        _ => Err(ToolError::invalid(format!(
+            "`{name}` needs exactly one of `faces` or `edges`"
+        ))),
+    };
+    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
+        let (a, b) = (end(&p.a, "a", mesh, world)?, end(&p.b, "b", mesh, world)?);
+        let faces = ops::bridge(mesh, &a, &b, p.segments, p.twist)?;
+        if let Some(g) = &p.group {
+            mesh.add_to_group(g, faces.iter().copied());
+        }
+        Ok(faces)
+    })?;
+    Ok(finish(
+        &p.object,
+        &out,
+        json!({ "faces_created": ids(out.r.iter().copied()) }),
+    ))
 }
 
 fn edge_flag(ctx: &ToolContext, p: EdgesParams, seam: bool, value: bool) -> ToolResult<ToolOutput> {

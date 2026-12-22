@@ -426,7 +426,7 @@ pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".into())
 }
 
-fn check_version(ctx: &ToolContext, obj: &Object) -> ToolResult<()> {
+pub(crate) fn check_version(ctx: &ToolContext, obj: &Object) -> ToolResult<()> {
     if let Some(ev) = ctx.meta.expected_version
         && ev != obj.version
     {

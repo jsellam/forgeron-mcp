@@ -129,6 +129,50 @@ pub struct OverlaysParam {
     /// Shade faces with a UV checker (8x8 squares over [0,1]) to judge UV distortion; faces without UVs show magenta.
     #[serde(default)]
     pub checker: bool,
+    /// Color faces by smoothing group (flat faces grey), to check where the shading breaks.
+    #[serde(default)]
+    pub smoothing: bool,
+}
+
+/// What colors the faces of a render.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FaceColors {
+    #[default]
+    Paint,
+    Checker,
+    Smoothing,
+}
+
+pub fn face_colors(p: &Option<OverlaysParam>) -> ToolResult<FaceColors> {
+    match p.as_ref().map(|o| (o.checker, o.smoothing)) {
+        Some((true, true)) => Err(ToolError::invalid(
+            "overlays checker and smoothing both color the faces: use one at a time",
+        )),
+        Some((true, false)) => Ok(FaceColors::Checker),
+        Some((false, true)) => Ok(FaceColors::Smoothing),
+        _ => Ok(FaceColors::Paint),
+    }
+}
+
+/// Face color by smoothing group.
+fn smoothing_shade(mesh: &Mesh) -> impl Fn(FaceId, Option<Vec2>) -> [u8; 4] + Sync + 'static {
+    let mut color = std::collections::HashMap::new();
+    for (i, g) in mf_core::ops::smoothing_groups(mesh)
+        .groups
+        .iter()
+        .enumerate()
+    {
+        // Golden-angle hues: consecutive groups get very different colors.
+        let h = (i as f32 * 0.618_034).fract() * 6.0;
+        let c = [0.0, 4.0, 2.0].map(|o| {
+            let k = ((h + o) % 6.0 - 3.0).abs() - 1.0;
+            (255.0 * (0.4 + 0.55 * k.clamp(0.0, 1.0))) as u8
+        });
+        for &f in g {
+            color.insert(f, [c[0], c[1], c[2], 255]);
+        }
+    }
+    move |f, _| color.get(&f).copied().unwrap_or([165, 165, 165, 255])
 }
 
 /// Zoom into part of one view.
@@ -389,7 +433,7 @@ pub fn tools() -> Vec<ToolSpec> {
         Object,
         "Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). \
 All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. \
-Overlays: edges (default on), seams, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. \
+Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. \
 `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and \
 details on faces seen at an angle; compare_reference puts it next to the reference. \
 Example: render {\"object\":\"house\",\"overlays\":{\"pivots\":true}}; render {\"object\":\"lamp\",\"cameras\":[\"three_quarter\",\"three_quarter_back_left\"]}",
@@ -425,9 +469,9 @@ pub fn overlays_of(p: &Option<OverlaysParam>) -> Overlays {
 pub fn render_snapshot(
     snap: &SceneSnapshot,
     opts: &RenderOptions,
-    checker: bool,
+    colors: FaceColors,
 ) -> ToolResult<mf_render::RenderOutput> {
-    with_items(snap, checker, |items, pivots, bounds| {
+    with_items(snap, colors, |items, pivots, bounds| {
         mf_render::render(items, pivots, bounds, opts)
     })
 }
@@ -435,7 +479,7 @@ pub fn render_snapshot(
 /// Shading closures and render items of a snapshot.
 pub fn with_items<R>(
     snap: &SceneSnapshot,
-    checker: bool,
+    colors: FaceColors,
     f: impl FnOnce(&[RenderItem], &[Pivot], (Vec3, Vec3)) -> R,
 ) -> ToolResult<R> {
     let bounds = snap.bounds.ok_or_else(|| {
@@ -450,10 +494,10 @@ pub fn with_items<R>(
         .items
         .iter()
         .map(|(_, m, _)| -> Shade {
-            if checker {
-                Box::new(|_f, uv| checker_shade(uv))
-            } else {
-                paint_shade(snap, m)
+            match colors {
+                FaceColors::Checker => Box::new(|_f, uv| checker_shade(uv)),
+                FaceColors::Smoothing => Box::new(smoothing_shade(m)),
+                FaceColors::Paint => paint_shade(snap, m),
             }
         })
         .collect();
@@ -503,8 +547,7 @@ fn render_cameras(ctx: &ToolContext, p: &RenderParams) -> ToolResult<ToolOutput>
         let id = o.resolve_node(p.node.as_deref())?;
         Ok(snapshot(o, id, false, &BTreeMap::new()))
     })?;
-    let checker = p.overlays.as_ref().is_some_and(|o| o.checker);
-    let renders = with_items(&snap, checker, |items, pivots, bounds| {
+    let renders = with_items(&snap, face_colors(&p.overlays)?, |items, pivots, bounds| {
         cams.iter()
             .map(|c| mf_render::render_camera_canvas(items, pivots, bounds, c, w, h, &opts))
             .collect::<Vec<_>>()
@@ -563,7 +606,7 @@ fn render(ctx: &ToolContext, p: RenderParams) -> ToolResult<ToolOutput> {
         let id = o.resolve_node(p.node.as_deref())?;
         Ok(snapshot(o, id, false, &BTreeMap::new()))
     })?;
-    let out = render_snapshot(&snap, &opts, p.overlays.as_ref().is_some_and(|o| o.checker))?;
+    let out = render_snapshot(&snap, &opts, face_colors(&p.overlays)?)?;
     let mut m = resp(&p.object, p.node.as_deref(), snap.version);
     m.insert(
         "views".into(),

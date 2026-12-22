@@ -48,6 +48,10 @@ parameters of each tool are in `docs/TOOLS.md` (`meshforge tools <tool>`).
 8. **Verify and export** (topic `export`): `validate_mesh {"all_nodes":true}`, pivots with
    `preview_pose`, then `export_glb`.
 
+When the next steps are known, send them together with `batch`: they count as one edit, all or
+nothing, and later calls can use the faces created by earlier ones (`"$0.faces.top"`). Put a
+`render` last, and keep batches short enough to look between them.
+
 Use `checkpoint` before any risky edit and `rollback` instead of repairing a bad result by hand.
 
 ## Reference: reading a picture before modeling
@@ -62,7 +66,13 @@ subjects or a three-quarter view for products. With `compare_reference`:
 - fov: 30-40 for a normal picture; 45-60 when near parts look much bigger than far ones (strong
   perspective, close camera).
 
-Start from the closest preset, then change one value at a time (yaw by 10, pitch by 5, fov by
+When the reference has a plain background, let the tool find the camera: once a rough block-out
+exists, `compare_reference {"fit_camera":true}` searches yaw, pitch and fov from the silhouettes
+and returns the `camera` to reuse. A symmetric subject has the same outline from several sides:
+if `alternatives` are listed, pick the one showing the side visible in the picture and pass it as
+`camera`. Fit again after large proportion changes, not after every edit.
+
+Otherwise, start from the closest preset, then change one value at a time (yaw by 10, pitch by 5, fov by
 10) until the block-out lines up with the picture. Write down the camera and reuse it for every
 comparison.
 
@@ -96,22 +106,15 @@ seen from the side, a wing or a leaf from above, a gable wall, a sword blade, an
 chair side, a bracket). Trace the outline in the view where it is most recognizable, extrude it
 by the part's thickness, then close the open side.
 
-1. `add_vertices` with the outline points in a plane of the node (6 to 20 points; one point per
-   corner of the outline, more along curves).
-2. `add_face` with the vertex IDs in counter-clockwise order **seen from the side the face must
-   face**. Concave outlines (L shapes, notches) are fine.
-3. `extrude` that face with a **positive** distance (the thickness). The face moves along its
-   normal and side faces are created. A negative distance turns the part inside out.
-4. `extrude` leaves the original side open: close it with `add_face` on the original outline
-   vertices **in reverse order**. `validate_mesh` must then report `closed: true` and
-   `inside_out: false`.
+`extrude_outline` does it in one call: the points of the outline (6 to 20; one per corner, more
+along curves), the `plane` they are drawn in (`xy` front view, `zy` side view with points
+`[z, y]`, `xz` top view with points `[x, z]`) and the thickness (`depth`). Concave outlines
+(L shapes, notches) and either drawing direction are fine, and the solid is closed. `bevel`
+chamfers the front and back outlines, `taper` makes the front smaller or larger than the back.
 
 ```
-add_vertices {"object":"glider","node":"wing_l","parent":"glider","positions":[[0.1,0,0.6],[1.8,0,0.2],[1.8,0,-0.15],[0.1,0,-0.5]]}
-  -> vertices_created "0-3"   (outline in the XZ plane, counter-clockwise seen from above)
-add_face {"object":"glider","node":"wing_l","vertices":[0,1,2,3]}      -> face 0, facing +Y
-extrude {"object":"glider","node":"wing_l","selector":{"faces":"0"},"distance":0.06}
-add_face {"object":"glider","node":"wing_l","vertices":[3,2,1,0]}      -> closes the bottom
+extrude_outline {"object":"glider","node":"wing_l","parent":"glider","plane":"xz","outline":[[0.1,0.6],[1.8,0.2],[1.8,-0.15],[0.1,-0.5]],"depth":0.06}
+  -> faces front (here the top, +Y), back, sides (one per outline edge, in order)
 ```
 
 Then shape the third dimension: `scale` the far end to taper the part, `loop_cut` across the
@@ -166,8 +169,15 @@ blue region (see `checking`).
 - **Chamfer the hard edges.** `bevel` with an edge selector, e.g. `{"sharper_than":30}`, width
   about 2-5 % of the part's size (more for a chunky stylized look). Unchamfered 90-degree edges
   look like placeholders; chamfers catch highlights.
-- **Smooth organic parts.** `set_shading {"mode":"smooth"}` with `mark_sharp` on the edges that
-  must stay crisp, rather than many more polygons.
+- **Smooth round parts with smoothing groups.** `set_smoothing_groups {"angle":35}` rounds the
+  shading of curved surfaces and keeps the hard edges, rather than many more polygons. Where the
+  angle is not enough, give one selector per group (`groups`), or `mark_sharp` / `clear_sharp`
+  single edges. Check with the `smoothing` overlay of `render`: one color per group. On chamfered
+  hard-surface parts, an angle just above the chamfer's (50 for a 45-degree one) gives soft,
+  machined-looking edges.
+- **Join parts into one skin.** `bridge` connects two openings or two faces of a node (a neck
+  between head and torso, a handle on a mug) and cuts holes through a part (inset both sides,
+  then bridge the two inner faces).
 - **Weld and clean.** `merge_vertices` after building pieces that should be one; `delete`
   faces that end up inside the mesh.
 

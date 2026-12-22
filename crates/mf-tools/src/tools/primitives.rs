@@ -72,6 +72,54 @@ pub struct BoxParams {
     pub parent: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlinePlaneParam {
+    /// Front view: points [x, y], front faces +Z.
+    #[default]
+    Xy,
+    /// Side view: points [z, y], front faces +X.
+    Zy,
+    /// Top view: points [x, z], front faces +Y.
+    Xz,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineParams {
+    pub object: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// The part's outline: 3-256 points [a, b] in order, either direction, concave allowed.
+    pub outline: Vec<[f32; 2]>,
+    /// View the outline is drawn in: "xy" front view (default), "zy" side view with points [z, y], "xz" top view with points [x, z].
+    #[serde(default)]
+    pub plane: OutlinePlaneParam,
+    /// Thickness in meters, centered on the plane.
+    pub depth: f32,
+    /// Size of the front outline (+Z, +X or +Y side) relative to the back (default 1).
+    #[serde(default)]
+    pub taper: Option<f32>,
+    /// Chamfer (or round, with bevel_segments > 1) the front and back outlines by this width in meters. Adds role `bevel`.
+    #[serde(default)]
+    pub bevel: Option<f32>,
+    /// Segments of the bevel profile (default 1 = flat chamfer).
+    #[serde(default)]
+    pub bevel_segments: Option<u32>,
+    /// Offset of the outline's origin in the node's local space (default [0,0,0]).
+    #[serde(default)]
+    pub center: Option<[f32; 3]>,
+    /// Rotation of the primitive, Euler degrees, XYZ order.
+    #[serde(default)]
+    pub rotation_deg: Option<[f32; 3]>,
+    /// Add the created faces to this group.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// If `node` does not exist yet, create it under this parent node.
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaneParams {
@@ -476,6 +524,21 @@ pub fn tools() -> Vec<ToolSpec> {
             create_tube,
         ),
         ToolSpec::new(
+            "extrude_outline",
+            "primitives",
+            Mutate,
+            Object,
+            concat!(
+                "Build a closed solid from its silhouette: draw the outline in one view, give it a thickness. The first choice for any part \
+with a characteristic profile (car body, shoe, wing, gable, blade, armor plate, bracket). Returns roles front, back, sides \
+(one face per outline edge, in order). Then shape the third dimension with scale, loop_cut and move. ",
+                crate::overlap_hint!(),
+                " Example: extrude_outline {\"object\":\"car\",\"node\":\"body\",\"parent\":\"car\",\"plane\":\"zy\",\
+\"outline\":[[2,0.3],[2,0.8],[0.9,0.95],[0.4,1.4],[-1,1.4],[-1.9,0.9],[-1.9,0.3]],\"depth\":1.7,\"bevel\":0.04}"
+            ),
+            extrude_outline,
+        ),
+        ToolSpec::new(
             "lathe",
             "primitives",
             Mutate,
@@ -538,6 +601,26 @@ fn finish(
     );
     out.extra(&mut m);
     Ok(ToolOutput::json(Value::Object(m)))
+}
+
+fn extrude_outline(ctx: &ToolContext, p: OutlineParams) -> ToolResult<ToolOutput> {
+    let plane = match p.plane {
+        OutlinePlaneParam::Xy => shapes::OutlinePlane::Xy,
+        OutlinePlaneParam::Zy => shapes::OutlinePlane::Zy,
+        OutlinePlaneParam::Xz => shapes::OutlinePlane::Xz,
+    };
+    finish(ctx, &p.object, p.node.as_deref(), &place!(p), |m, xf| {
+        shapes::extrude_outline(
+            m,
+            xf,
+            &p.outline,
+            plane,
+            p.depth,
+            p.taper.unwrap_or(1.0),
+            p.bevel.unwrap_or(0.0),
+            p.bevel_segments.unwrap_or(1),
+        )
+    })
 }
 
 fn create_box(ctx: &ToolContext, p: BoxParams) -> ToolResult<ToolOutput> {

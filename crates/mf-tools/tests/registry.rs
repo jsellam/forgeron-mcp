@@ -62,6 +62,7 @@ fn geometry_placing_tools_carry_the_overlap_rule() {
         "create_tube",
         "lathe",
         "sweep",
+        "extrude_outline",
     ] {
         let spec = reg.tools().iter().find(|t| t.name == name).unwrap();
         assert!(

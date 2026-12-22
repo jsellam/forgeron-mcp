@@ -3,7 +3,7 @@
 //! Algorithm ("absolute" width): every vertex touched by a selected edge is
 //! replaced by new vertices that slide `width` along each of its unselected
 //! edges, plus one interior point per face corner lying between two selected
-//! edges. Each selected edge becomes a strip of `segments` faces whose profile is
+//! edges, at `width` from both. Each selected edge becomes a strip of `segments` faces whose profile is
 //! a quadratic Bézier curve through the original corner. Holes left around
 //! vertices where several selected edges meet are closed with a cap polygon.
 
@@ -11,7 +11,7 @@ use crate::error::{ErrorCode, ToolError, ToolResult};
 use crate::idlist::EdgeRef;
 use crate::mesh::{FaceId, Mesh, VertId, edge_key};
 use crate::topology::Topology;
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,6 +24,30 @@ pub struct BevelResult {
 
 fn geo(msg: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::GeometryError, msg)
+}
+
+/// Where the corner of a face goes when both of its edges are beveled: the point `width`
+/// away from both edges, inside the face (at convex and reflex corners alike), so that the
+/// chamfer is as wide all along the outline whatever its angles. `up` and `un` point from
+/// the corner to its neighbours, `n` is the face normal. Sharp corners are limited to twice
+/// the width along the edges.
+fn corner_offset(up: Vec3, un: Vec3, n: Vec3, width: f32) -> Vec3 {
+    // Directions from each edge into the face.
+    let (ip, inn) = (
+        up.cross(n).normalize_or_zero(),
+        n.cross(un).normalize_or_zero(),
+    );
+    let c = ip.dot(inn);
+    if ip == Vec3::ZERO || inn == Vec3::ZERO || c < -0.999 {
+        return (up + un) * width;
+    }
+    let o = (ip + inn) * (width / (1.0 + c));
+    let along = o.dot(un).abs();
+    if along > 2.0 * width {
+        o * (2.0 * width / along)
+    } else {
+        o
+    }
 }
 
 pub fn bevel(
@@ -124,7 +148,8 @@ pub fn bevel(
                 (true, true) => {
                     let up = (mesh.pos(c.prev)? - pv).normalize();
                     let un = (mesh.pos(c.next)? - pv).normalize();
-                    vec![mesh.add_vertex(pv + (up + un) * width)]
+                    let n = mesh.face_normal(mesh.face(c.face).unwrap());
+                    vec![mesh.add_vertex(pv + corner_offset(up, un, n, width))]
                 }
                 (true, false) => vec![slide[&(v, c.next)]],
                 (false, true) => vec![slide[&(v, c.prev)]],

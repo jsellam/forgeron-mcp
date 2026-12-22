@@ -53,6 +53,10 @@ enum Command {
         /// Run the engine in this process instead of relaying to a daemon.
         #[arg(long)]
         standalone: bool,
+        /// List only these tools: comma-separated categories or tool names (e.g. "nodes,primitives,modeling").
+        /// server, scene and render tools are always listed. Default: every tool.
+        #[arg(long)]
+        tools: Option<String>,
     },
     /// Call a tool with JSON arguments: meshforge call extrude --json '{"object":"house",...}'
     Call {
@@ -132,12 +136,19 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Command::Mcp { standalone } => {
+        Command::Mcp { standalone, tools } => {
+            let filter = match tools
+                .map(|t| mf_server::mcp::ToolFilter::parse(&t, &mf_tools::registry()))
+                .transpose()
+            {
+                Ok(f) => f.unwrap_or_default(),
+                Err(e) => return usage(&format!("--tools: {e}")),
+            };
             if standalone {
-                cmd_mcp_standalone(project)
+                cmd_mcp_standalone(project, filter)
             } else {
                 rt(true).block_on(async {
-                    match mf_server::relay::serve_stdio(paths).await {
+                    match mf_server::relay::serve_stdio(paths, filter).await {
                         Ok(()) => ExitCode::SUCCESS,
                         Err(e) => {
                             eprintln!("meshforge mcp: {e}");
@@ -592,7 +603,7 @@ fn cmd_daemon(paths: &Paths, action: Option<DaemonAction>, idle: &str, port: u16
     }
 }
 
-fn cmd_mcp_standalone(dir: PathBuf) -> ExitCode {
+fn cmd_mcp_standalone(dir: PathBuf, filter: mf_server::mcp::ToolFilter) -> ExitCode {
     let _lock = match mf_server::daemon::lock_project(&Paths::new(&dir)) {
         Ok(l) => l,
         Err(mf_server::daemon::DaemonError::AlreadyRunning) => {
@@ -613,7 +624,8 @@ its scene, or stop it first (`meshforge daemon stop`)",
     for e in errors {
         eprintln!("meshforge: skipped a scene file: {}", e.message);
     }
-    let handler = mf_server::McpHandler::new(engine.clone(), Arc::new(mf_tools::registry()));
+    let handler = mf_server::McpHandler::new(engine.clone(), Arc::new(mf_tools::registry()))
+        .with_filter(filter);
     let runtime = rt(true);
     let stop_preview = mf_server::preview::CancellationToken::new();
     mf_server::preview::PreviewServer::new(&engine, runtime.handle().clone(), stop_preview.clone())

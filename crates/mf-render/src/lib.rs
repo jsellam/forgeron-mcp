@@ -2,6 +2,7 @@
 //! overlays and labels, composed into one PNG. Output is deterministic.
 
 pub mod canvas;
+pub mod fit;
 pub mod image;
 pub mod text;
 pub mod uvmap;

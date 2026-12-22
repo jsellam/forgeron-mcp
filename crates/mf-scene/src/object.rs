@@ -167,6 +167,18 @@ impl Object {
         })
     }
 
+    /// A private copy to try edits on: same content and version, no owner and no undo stack.
+    /// The baked texture is not shared, since the copy's versions mean something else.
+    pub fn scratch(&self) -> Object {
+        let mut o = self.clone();
+        o.owner = None;
+        o.owner_seen = None;
+        o.history.undo.clear();
+        o.history.redo.clear();
+        o.bake_cache = Default::default();
+        o
+    }
+
     // ------------------------------------------------------------ nodes
 
     pub fn root(&self) -> NodeId {

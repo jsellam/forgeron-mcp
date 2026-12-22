@@ -4,7 +4,7 @@
 
 use crate::client::{self, Session};
 use crate::daemon::{DaemonInfo, Paths};
-use crate::mcp::INSTRUCTIONS;
+use crate::mcp::ToolFilter;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, ContentBlock,
     Implementation, ListToolsResult, PaginatedRequestParams, PingRequest, ServerCapabilities,
@@ -34,10 +34,11 @@ pub struct Relay {
     notice: Arc<Mutex<Option<String>>>,
     /// Tools that only read: safe to call again when an answer is lost.
     read_only: Arc<HashSet<&'static str>>,
+    filter: ToolFilter,
 }
 
 impl Relay {
-    pub fn new(paths: Paths) -> Relay {
+    pub fn new(paths: Paths, filter: ToolFilter) -> Relay {
         let read_only = mf_tools::registry()
             .tools()
             .iter()
@@ -49,6 +50,7 @@ impl Relay {
             link: Arc::new(Mutex::new(None)),
             notice: Arc::new(Mutex::new(None)),
             read_only: Arc::new(read_only),
+            filter,
         }
     }
 
@@ -145,7 +147,7 @@ impl ServerHandler for Relay {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("meshforge", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.filter.instructions())
     }
 
     async fn list_tools(
@@ -153,10 +155,11 @@ impl ServerHandler for Relay {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools: Vec<Tool> = self
+        let mut tools: Vec<Tool> = self
             .with_retry(|s| async move { s.list_all_tools().await.map_err(|e| e.to_string()) })
             .await
             .map_err(|e| McpError::internal_error(e, None))?;
+        tools.retain(|t| self.filter.allows(&t.name));
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -184,9 +187,12 @@ impl ServerHandler for Relay {
 }
 
 /// Serve the relay on stdin/stdout.
-pub async fn serve_stdio(paths: Paths) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn serve_stdio(
+    paths: Paths,
+    filter: ToolFilter,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use rmcp::ServiceExt;
-    let relay = Relay::new(paths);
+    let relay = Relay::new(paths, filter);
     // Connect eagerly so the daemon is warm by the first call; errors surface per call.
     let _ = relay.session(None).await;
     let service = relay.clone().serve(rmcp::transport::stdio()).await?;

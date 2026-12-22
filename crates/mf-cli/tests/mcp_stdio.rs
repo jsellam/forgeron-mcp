@@ -12,9 +12,14 @@ struct Client {
 
 impl Client {
     fn start(project: &std::path::Path) -> Client {
+        Client::start_with(project, &[])
+    }
+
+    fn start_with(project: &std::path::Path, extra: &[&str]) -> Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_meshforge"))
             .args(["mcp", "--standalone", "--project"])
             .arg(project)
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -103,4 +108,51 @@ fn stdio_server_lists_and_calls_tools() {
     assert!(!err);
     assert_eq!(images, 1);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn tools_can_be_filtered_and_carry_hints() {
+    let dir = std::env::temp_dir().join(format!("meshforge-filter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = |extra: &[&str]| {
+        let mut c = Client::start_with(&dir, extra);
+        let init = c.send(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+        );
+        c.notify("notifications/initialized");
+        let tools = c.send("tools/list", json!({}))["result"]["tools"].clone();
+        (
+            init["result"]["instructions"].to_string(),
+            tools.as_array().unwrap().clone(),
+        )
+    };
+    let (_, all) = list(&[]);
+    let (text, some) = list(&["--tools", "primitives,extrude"]);
+    assert!(text.contains("lists only part"), "{text}");
+    let has = |v: &[Value], n: &str| v.iter().any(|t| t["name"] == n);
+    for n in [
+        "create_box",
+        "extrude",
+        "guide",
+        "batch",
+        "render",
+        "create_object",
+    ] {
+        assert!(has(&some, n), "{n}");
+    }
+    assert!(!has(&some, "unwrap") && !has(&some, "bevel") && has(&all, "unwrap"));
+    let hint = |n: &str| all.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
+    assert_eq!(hint("render")["readOnlyHint"], true);
+    assert_eq!(hint("export_glb")["readOnlyHint"], false);
+    assert_eq!(hint("delete_object")["destructiveHint"], true);
+    assert_eq!(hint("extrude")["destructiveHint"], false);
+    let o = Command::new(env!("CARGO_BIN_EXE_meshforge"))
+        .args(["mcp", "--tools", "nope", "--project"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("categories:"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
