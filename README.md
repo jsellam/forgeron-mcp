@@ -16,9 +16,9 @@ These models were built and painted with Forgeron MCP. The views are rendered by
 
 ![A low-poly armored bee with golden fittings and crystal wings, seen from four angles](docs/images/bee.png)
 
-### Flower pot
+### Grumpy grandpa in a go-kart
 
-![A low-poly terracotta pot with a sunflower, daisies and purple bellflowers, seen from four angles](docs/images/flower.png)
+![A cartoon grumpy old man with a big red nose and a "Tel Aviv team" bucket hat, driving a blue number 1 go-kart, seen from four angles](docs/images/kart.png)
 
 ## Why try it
 
