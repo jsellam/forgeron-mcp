@@ -82,6 +82,7 @@ fn guide_names_existing_tools_and_parameters() {
         "z_fighting",
         "shells",
         "warnings",
+        "live_preview",
         "iou",
         "alternatives",
         "missing_in_model",

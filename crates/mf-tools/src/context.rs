@@ -46,6 +46,8 @@ pub struct ToolContext<'a> {
     /// Default agent identity supplied by the transport (e.g. the MCP session id).
     pub session_agent: Option<String>,
     pub tool: Option<&'static str>,
+    /// Shown next to the tool in the activity log.
+    pub note: Option<String>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -55,6 +57,7 @@ impl<'a> ToolContext<'a> {
             meta: CallMeta::default(),
             session_agent: None,
             tool: None,
+            note: None,
         }
     }
 
@@ -69,6 +72,7 @@ impl<'a> ToolContext<'a> {
             meta,
             session_agent: self.session_agent.clone(),
             tool: Some(spec.name),
+            note: None,
         }
     }
 

@@ -13,7 +13,9 @@ import GUI from 'three/addons/libs/lil-gui.module.min.js';
 
 const ALL = '*';
 const STORAGE_KEY = 'meshforge-preview-settings-v1';
-const POLL_MS = 1000;
+const CLEAR_MS = 1500; // an object that vanished stays on screen this long
+const DOWN_MS = 4000; // a daemon that restarts is back before this
+const HIGHLIGHT_MS = 1400;
 
 const VIEW_MODES = {
   'Shaded': 'shaded',
@@ -32,6 +34,8 @@ const TONE_MAPPINGS = {
 const DEFAULTS = {
   object: ALL,
   live: true,
+  highlight: true,
+  log: true,
   autoRotate: false,
 
   view: 'shaded',
@@ -257,7 +261,7 @@ function applyView() {
     : mode === 'shaded-edges' || mode === 'edges' ? 'edges' : null;
   const solid = mode.startsWith('shaded');
   model.traverse((o) => {
-    if (!o.isMesh) return;
+    if (!o.isMesh || o.userData.overlay) return;
     const ud = o.userData;
     o.material = solid ? ud.material : hiddenMaterial;
     o.castShadow = solid;
@@ -288,11 +292,12 @@ function applyAll() {
 
 const loader = new GLTFLoader();
 const stats = { faces: 0, triangles: 0, vertices: 0, meshes: 0, materials: 0 };
-let loadedKey = null; // "name:version,..." of what is on screen
+let loadedKey = null; // what is on screen: objects with their version and revision
 let loading = false;
 
 function disposeModel() {
   if (!model) return;
+  endHighlight();
   modelRoot.remove(model);
   model.traverse((o) => {
     if (o.geometry) o.geometry.dispose();
@@ -306,29 +311,30 @@ function disposeModel() {
   model = null;
 }
 
-function selectedNames(sceneObjects) {
-  return settings.object === ALL ? sceneObjects.map((o) => o.name) : [settings.object];
-}
-
-async function loadModel(expectedKey, { frame }) {
+// Load what `key` names. The key is the one known before the request: if the object changed
+// meanwhile, the next event brings another key, and the model is loaded once more.
+async function loadModel(key) {
   loading = true;
+  const started = performance.now();
+  const wanted = settings.object;
+  const changes = new Map(toHighlight); // edits this load will show
+  toHighlight.clear();
   setStatus('loading', 'loading');
   try {
-    const query = settings.object === ALL ? '' : `?objects=${encodeURIComponent(settings.object)}`;
+    const query = wanted === ALL ? '' : `?objects=${encodeURIComponent(wanted)}`;
     const res = await fetch(`api/model.glb${query}`, { cache: 'no-store' });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      const msg = body.message || body.error || `HTTP ${res.status}`;
-      disposeModel();
-      updateStats(null);
-      loadedKey = expectedKey;
-      showMessage(res.status === 422 ? emptyMessage(msg) : escapeHtml(msg));
+      loadedKey = key;
+      clearSoon(escapeHtml(body.message || body.error || `HTTP ${res.status}`));
       return;
     }
-    const key = res.headers.get('x-meshforge-versions') || '';
+    const versions = res.headers.get('x-meshforge-versions') || '';
     const faces = Number(res.headers.get('x-meshforge-faces') || 0);
     const buffer = await res.arrayBuffer();
     const gltf = await loader.parseAsync(buffer, '');
+    if (settings.object !== wanted) return; // another object was chosen meanwhile
+    const first = !model;
     disposeModel();
     model = gltf.scene;
     let triangles = 0, vertices = 0, meshes = 0;
@@ -354,16 +360,42 @@ async function loadModel(expectedKey, { frame }) {
     modelRoot.add(model);
     computeBounds();
     loadedKey = key;
+    keepModel();
     hideMessage();
     applyAll();
-    if (frame) frameModel();
-    updateStats(key);
+    followModel();
+    if (!first) highlight(changes); // in a first model everything is new
+    updateStats(versions);
   } catch (e) {
-    showMessage(`Could not load the model: ${escapeHtml(String(e.message || e))}`);
+    // The daemon may have stopped in the middle: the events tell when to try again.
+    if (connected) {
+      loadedKey = key;
+      showMessage(`Could not load the model: ${escapeHtml(String(e.message || e))}`);
+    }
   } finally {
-    loading = false;
-    setStatus(connected ? (settings.live ? 'live' : 'paused') : 'down');
+    // Leave the daemon to the agent at least half of the time when edits come in fast.
+    const pause = Math.min(performance.now() - started, 1000);
+    setTimeout(() => { loading = false; showStatus(); sync(); }, pause);
+    showStatus();
   }
+}
+
+// An object that is deleted and built again disappears, or is empty, for a moment: keep the
+// last model on screen a little before clearing the view.
+let clearTimer = null;
+function clearSoon(html) {
+  const clear = () => {
+    clearTimer = null;
+    disposeModel();
+    updateStats(null);
+    showMessage(html);
+  };
+  clearTimeout(clearTimer);
+  clearTimer = setTimeout(clear, model ? CLEAR_MS : 0);
+}
+function keepModel() {
+  clearTimeout(clearTimer);
+  clearTimer = null;
 }
 
 function computeBounds() {
@@ -375,16 +407,197 @@ function computeBounds() {
   bounds.minY = box.min.y;
 }
 
+// The camera belongs to the person: once they moved it, only F, the panel or choosing another
+// object frames the model again. Until then it follows the model as it grows.
+let userMoved = false;
+let framed = null; // bounds the camera was last placed for
+let flight = null; // camera movement in progress
+controls.addEventListener('start', () => { userMoved = true; flight = null; });
+
 function frameModel() {
+  userMoved = false;
+  flight = null;
+  // Front three-quarter view (assets face +Z).
+  placeCamera(new THREE.Vector3(0.75, 0.55, 1).normalize());
+}
+
+function cameraFor(dir) {
   const fov = THREE.MathUtils.degToRad(camera.fov);
   const fit = bounds.radius / Math.sin(Math.min(fov, fov * camera.aspect) / 2);
-  const dir = new THREE.Vector3(0.75, 0.55, 1).normalize(); // front three-quarter view (assets face +Z)
-  camera.position.copy(bounds.center).addScaledVector(dir, fit * 1.35);
+  return bounds.center.clone().addScaledVector(dir, fit * 1.35);
+}
+
+function setClipping() {
   camera.near = bounds.radius / 100;
   camera.far = bounds.radius * 200;
   camera.updateProjectionMatrix();
+}
+
+function placeCamera(dir) {
+  camera.position.copy(cameraFor(dir));
   controls.target.copy(bounds.center);
+  framed = { center: bounds.center.clone(), radius: bounds.radius };
+  setClipping();
   controls.update();
+}
+
+// After a load: frame a first model, glide to one that outgrew the view, else stay put.
+function followModel() {
+  setClipping();
+  if (!framed) { frameModel(); return; }
+  if (userMoved) return;
+  const moved = bounds.center.distanceTo(framed.center) > 0.12 * framed.radius;
+  const resized = Math.abs(bounds.radius / framed.radius - 1) > 0.12;
+  if (!moved && !resized) return;
+  const dir = camera.position.clone().sub(controls.target).normalize();
+  framed = { center: bounds.center.clone(), radius: bounds.radius };
+  flight = {
+    start: performance.now(),
+    from: camera.position.clone(), to: cameraFor(dir),
+    targetFrom: controls.target.clone(), targetTo: bounds.center.clone(),
+  };
+}
+
+function fly(now) {
+  if (!flight) return;
+  const t = Math.min((now - flight.start) / 500, 1);
+  const k = t * t * (3 - 2 * t);
+  camera.position.lerpVectors(flight.from, flight.to, k);
+  controls.target.lerpVectors(flight.targetFrom, flight.targetTo, k);
+  if (t === 1) flight = null;
+}
+
+// ------------------------------------------------------------------ highlight
+
+const highlightMaterial = new THREE.MeshBasicMaterial({
+  color: 0x4cc3ff, transparent: true, opacity: 0, depthWrite: false, fog: false, toneMapped: false,
+  polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+});
+const toHighlight = new Map(); // object name -> names of its changed nodes, not shown yet
+let overlays = [];
+let highlightStart = 0;
+
+function gltfName(o) { return o.userData.name ?? o.name; }
+
+function findNode(root, name) {
+  let found = null;
+  root.traverse((o) => { if (!found && gltfName(o) === name) found = o; });
+  return found;
+}
+
+// Meshes of a node itself; those below it when it has none (a pivot that moved its parts).
+function meshesOf(node) {
+  const own = [];
+  const walk = (o) => {
+    if (o.isMesh) own.push(o);
+    for (const c of o.children) if (c.userData.name === undefined) walk(c);
+  };
+  walk(node);
+  if (!own.length) node.traverse((o) => { if (o.isMesh) own.push(o); });
+  return own;
+}
+
+function endHighlight() {
+  for (const o of overlays) o.removeFromParent(); // the geometry belongs to the model
+  overlays = [];
+}
+
+function highlight(changes) {
+  if (!model || !changes.size) return;
+  const meshes = new Set();
+  if (settings.highlight) {
+    for (const [object, nodes] of changes) {
+      const root = findNode(model, object);
+      if (!root) continue;
+      for (const n of nodes) {
+        const node = findNode(root, n);
+        if (node) for (const m of meshesOf(node)) if (!m.userData.overlay) meshes.add(m);
+      }
+    }
+  }
+  if (!meshes.size) return;
+  endHighlight();
+  for (const m of meshes) {
+    const o = new THREE.Mesh(m.geometry, highlightMaterial);
+    o.userData.overlay = true;
+    o.raycast = () => {};
+    m.add(o);
+    overlays.push(o);
+  }
+  highlightStart = performance.now();
+}
+
+function animateHighlight(now) {
+  if (!overlays.length) return;
+  const t = (now - highlightStart) / HIGHLIGHT_MS;
+  if (t >= 1) endHighlight();
+  else highlightMaterial.opacity = 0.55 * (1 - t) ** 1.5;
+}
+
+// ------------------------------------------------------------------ activity log
+
+const LOG_ROWS = 8;
+let log = [];
+let lastSeq = 0;
+
+function describe(a) {
+  const nodes = a.nodes ?? [];
+  const shown = nodes.length > 3 ? `${nodes.slice(0, 2).join(', ')} +${nodes.length - 2}` : nodes.join(', ');
+  if (a.previous_name) return `${a.previous_name} → ${a.object}`;
+  // A lone root node bears the object's name: do not say it twice.
+  const where = shown && shown !== a.object ? `${a.object} › ${shown}` : a.object;
+  return a.note ? `${where} · ${a.note}` : where;
+}
+
+function addActivity(entries) {
+  for (const a of entries) {
+    if (a.seq <= lastSeq) continue;
+    lastSeq = a.seq;
+    const text = describe(a);
+    const last = log[0];
+    if (last && last.a.tool === a.tool && last.text === text && last.a.agent === a.agent) {
+      Object.assign(last, { a, count: last.count + 1 });
+    } else {
+      log.unshift({ a, text, count: 1 });
+    }
+    if (a.previous_name && settings.object === a.previous_name) followRename(a.object);
+    if (a.nodes) {
+      const set = toHighlight.get(a.object) ?? new Set();
+      for (const n of a.nodes) set.add(n);
+      toHighlight.set(a.object, set);
+    }
+  }
+  log = log.slice(0, LOG_ROWS);
+  showLog();
+}
+
+function showLog() {
+  const el = document.getElementById('log');
+  el.classList.toggle('show', settings.log && log.length > 0);
+  el.replaceChildren(...log.map(({ a, text, count }) => {
+    const row = document.createElement('button');
+    const cell = (cls, t) => {
+      const c = document.createElement('span');
+      c.className = cls;
+      c.textContent = t;
+      row.append(c);
+    };
+    cell('time', new Date(a.time_ms).toLocaleTimeString([], { hour12: false }));
+    cell('tool', count > 1 ? `${a.tool} ×${count}` : a.tool);
+    cell('what', text);
+    cell('ver', `v${a.version}`);
+    row.title = [
+      a.note, a.nodes?.length ? `Changed: ${a.nodes.join(', ')}` : null, a.agent ? `By ${a.agent}` : null,
+      'Click to show this object',
+    ].filter(Boolean).join('\n');
+    row.onclick = () => {
+      if (settings.object === a.object || !sceneObjects.some((o) => o.name === a.object)) return;
+      settings.object = a.object;
+      objectCtrl.updateDisplay();
+      selectObject();
+    };
+    return row;
+  }));
 }
 
 // ------------------------------------------------------------------ HUD
@@ -396,12 +609,9 @@ const messageEl = $('message');
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
-function emptyMessage(msg) {
-  return `${escapeHtml(msg)}<br><small>The view updates as soon as geometry is added.</small>`;
-}
-function showMessage(html) {
+function showMessage(html, where) {
   messageEl.innerHTML = html;
-  messageEl.classList.add('show');
+  messageEl.className = where === 'top' ? 'show top' : 'show';
 }
 function hideMessage() {
   messageEl.classList.remove('show');
@@ -436,54 +646,95 @@ function updateStats(key) {
 
 let connected = false;
 let sceneObjects = [];
+let instance = null; // daemon process the edit numbers belong to
+let serverVersion = null;
+let events = null;
+let retryTimer = null;
+let downSince = null;
 
-async function poll(force = false) {
-  if (document.hidden && !force) return;
-  let data;
-  try {
-    const res = await fetch('api/scene', { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    data = await res.json();
-  } catch {
-    if (connected || force) {
-      connected = false;
-      setStatus('down', 'disconnected');
-      showMessage('The MeshForge daemon stopped.<br>Run <code>meshforge preview</code> to open a new preview.');
-    }
-    return;
-  }
-  const wasDown = !connected;
-  connected = true;
-  if (wasDown) {
-    hideMessage();
-    setStatus(settings.live ? 'live' : 'paused');
-    document.title = data.project ? `${data.project} · MeshForge preview` : 'MeshForge preview';
-  }
-  sceneObjects = data.objects;
-  refreshObjectList();
-  if (!sceneObjects.length) {
-    disposeModel();
-    loadedKey = '';
-    updateStats(null);
-    showMessage('No objects yet.<br><small>The view updates as soon as one is created.</small>');
-    return;
-  }
-  if (settings.object !== ALL && !sceneObjects.some((o) => o.name === settings.object)) {
-    showMessage(`Object <code>${escapeHtml(settings.object)}</code> does not exist (any more).<br><small>Pick another one in the panel.</small>`);
-    disposeModel();
-    loadedKey = null;
-    updateStats(null);
-    return;
-  }
-  const key = selectedNames(sceneObjects)
-    .map((n) => `${n}:${sceneObjects.find((o) => o.name === n).version}`)
-    .join(',');
-  if (loading || (!settings.live && !force && loadedKey !== null)) return;
-  if (key !== loadedKey) await loadModel(key, { frame: loadedKey === null || force === 'frame' });
+function showStatus() {
+  if (!connected) setStatus('down', downSince && performance.now() - downSince > DOWN_MS ? 'disconnected' : 'reconnecting');
+  else if (loading) setStatus('loading', 'loading');
+  else setStatus(settings.live ? 'live' : 'paused');
 }
 
-setInterval(() => poll(), POLL_MS);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+// The daemon pushes the scene after every edit. A hidden tab closes the stream, so that a
+// forgotten page does not keep the daemon running.
+function connect() {
+  clearTimeout(retryTimer);
+  events?.close();
+  events = null;
+  if (document.hidden) return;
+  const es = new EventSource('api/events');
+  events = es;
+  es.onmessage = (e) => {
+    if (es === events) receive(JSON.parse(e.data));
+  };
+  es.onerror = () => {
+    if (es !== events) return;
+    es.close();
+    events = null;
+    connected = false;
+    downSince ??= performance.now();
+    showStatus();
+    // The next daemon of this project comes back at the same address.
+    const down = performance.now() - downSince;
+    if (down > DOWN_MS) {
+      showMessage('The MeshForge daemon stopped.<br><small>The page reconnects when it runs again. '
+        + 'If it does not, run <code>meshforge preview</code>.</small>', 'top');
+    }
+    retryTimer = setTimeout(connect, down > 60000 ? 3000 : 700);
+  };
+}
+
+function receive(data) {
+  if (serverVersion && serverVersion !== data.version) { location.reload(); return; }
+  serverVersion = data.version;
+  if (!connected) {
+    connected = true;
+    downSince = null;
+    hideMessage();
+    document.title = data.project ? `${data.project} · MeshForge preview` : 'MeshForge preview';
+  }
+  if (instance !== data.instance) {
+    instance = data.instance;
+    lastSeq = 0;
+  }
+  sceneObjects = data.objects;
+  addActivity(data.activity);
+  refreshObjectList();
+  sync();
+  showStatus();
+}
+
+// Bring the view in line with the scene last received.
+function sync(force = false) {
+  if (!connected) return;
+  if (!settings.live && !force && loadedKey !== null) return;
+  const shown = settings.object === ALL ? sceneObjects : sceneObjects.filter((o) => o.name === settings.object);
+  const faces = shown.reduce((n, o) => n + o.faces, 0);
+  if (!faces) {
+    const key = `empty ${settings.object} ${shown.length} ${sceneObjects.length}`;
+    if (key === loadedKey) return;
+    loadedKey = key;
+    clearSoon(!sceneObjects.length
+      ? 'No objects yet.<br><small>The view updates as soon as one is created.</small>'
+      : !shown.length
+        ? `Object <code>${escapeHtml(settings.object)}</code> does not exist (any more).<br><small>Pick another one in the panel.</small>`
+        : 'Nothing to show yet: no geometry.<br><small>The view updates as soon as some is added.</small>');
+    return;
+  }
+  if (loading) return; // called again at the end of the load
+  // The revision tells an object from one deleted and built again up to the same version.
+  const key = `${instance} ${shown.map((o) => `${o.name}:${o.version}:${o.revision}`).join(',')}`;
+  if (key !== loadedKey) loadModel(key);
+  else {
+    highlight(toHighlight);
+    toHighlight.clear();
+  }
+}
+
+document.addEventListener('visibilitychange', connect);
 
 // ------------------------------------------------------------------ panel
 
@@ -511,16 +762,28 @@ function selectObject() {
   else url.searchParams.set('object', settings.object);
   history.replaceState(null, '', url);
   loadedKey = null;
-  poll('frame');
+  framed = null;
+  toHighlight.clear();
+  keepModel();
+  disposeModel();
+  sync(true);
+}
+function followRename(name) {
+  settings.object = name;
+  const url = new URL(location.href);
+  url.searchParams.set('object', name);
+  history.replaceState(null, '', url);
 }
 objectCtrl.onChange(selectObject);
 fModel.add(settings, 'live').name('Live update').onChange(onChange(() => {
-  setStatus(settings.live ? 'live' : 'paused');
-  if (settings.live) poll(true);
+  showStatus();
+  if (settings.live) sync();
 }));
 fModel.add(settings, 'autoRotate').name('Auto-rotate').onChange(onChange(() => { controls.autoRotate = settings.autoRotate; }));
+fModel.add(settings, 'highlight').name('Highlight changes').onChange(save);
+fModel.add(settings, 'log').name('Activity log').onChange(onChange(showLog));
 fModel.add({ frame: frameModel }, 'frame').name('Frame model  (F)');
-fModel.add({ reload: () => { loadedKey = null; poll(true); } }, 'reload').name('Reload');
+fModel.add({ reload: () => { loadedKey = null; sync(true); } }, 'reload').name('Reload');
 fModel.add({ shot: screenshot }, 'shot').name('Save screenshot');
 
 const fView = gui.addFolder('View');
@@ -570,6 +833,9 @@ gui.add({ reset: () => {
   gui.controllersRecursive().forEach((c) => c.updateDisplay());
   save();
   applyAll();
+  showLog();
+  showStatus();
+  sync();
 } }, 'reset').name('Reset settings');
 
 for (const f of [fShadow, fGround, fAO]) f.close();
@@ -614,6 +880,8 @@ function render() {
 let frames = 0, renderMs = 0, lastHud = performance.now();
 function loop() {
   const t0 = performance.now();
+  fly(t0);
+  animateHighlight(t0);
   controls.update();
   render();
   renderMs += performance.now() - t0;
@@ -629,5 +897,5 @@ function loop() {
 
 applyAll();
 updateStats(null);
-poll(true);
+connect();
 loop();

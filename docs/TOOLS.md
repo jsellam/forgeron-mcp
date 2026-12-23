@@ -1182,7 +1182,7 @@ No parameters.
 
 ### preview
 
-*read*. Open a live 3D preview in the web browser (three.js): orbit with the mouse, a side panel for lighting, ground, cast shadows, SSAO and wireframe, and the draw call, face and triangle counts. The page follows the scene: it reloads the model whenever the object changes. It is for the human watching; agents should keep using render to see the result. Example: preview {"object":"house"}
+*read*. Open a live 3D preview in the web browser (three.js): orbit with the mouse, a side panel for lighting, ground, cast shadows, SSAO and wireframe, and the draw call, face and triangle counts. The page follows every edit as it is made, lists the latest ones and highlights the parts they changed; it survives a restart of the daemon. Open it once, before modeling, when a person is working with you: create_object says so (`live_preview`) as long as nobody has it open. It is for the human watching; agents should keep using render to see the result. Example: preview {"object":"house"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

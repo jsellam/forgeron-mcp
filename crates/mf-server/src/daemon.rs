@@ -38,6 +38,10 @@ impl Paths {
     pub fn info(&self) -> PathBuf {
         self.dir.join("daemon.json")
     }
+    /// Address of the live preview, for pages that outlive the daemon.
+    pub fn preview(&self) -> PathBuf {
+        self.dir.join("preview.json")
+    }
     pub fn lock(&self) -> PathBuf {
         self.dir.join("daemon.lock")
     }
@@ -150,7 +154,7 @@ pub fn new_token() -> String {
 }
 
 /// Write a file readable by the user only (0600 on Unix), atomically.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     {
         let mut o = std::fs::OpenOptions::new();
@@ -404,7 +408,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
         log: log.clone(),
     });
 
-    // Web preview, started by the first `preview` call; a watched page counts as activity.
+    // Web preview, started by the first `preview` call (or now, at the previous daemon's
+    // address); a watched page counts as activity.
     {
         let st = Arc::downgrade(&state);
         crate::preview::PreviewServer::new(
@@ -412,6 +417,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), DaemonError> {
             tokio::runtime::Handle::current(),
             shutdown.child_token(),
         )
+        .remember(paths.preview())
         .on_activity(move || {
             if let Some(s) = st.upgrade() {
                 s.touch();

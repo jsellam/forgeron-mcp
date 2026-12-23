@@ -604,7 +604,8 @@ fn cmd_daemon(paths: &Paths, action: Option<DaemonAction>, idle: &str, port: u16
 }
 
 fn cmd_mcp_standalone(dir: PathBuf, filter: mf_server::mcp::ToolFilter) -> ExitCode {
-    let _lock = match mf_server::daemon::lock_project(&Paths::new(&dir)) {
+    let paths = Paths::new(&dir);
+    let _lock = match mf_server::daemon::lock_project(&paths) {
         Ok(l) => l,
         Err(mf_server::daemon::DaemonError::AlreadyRunning) => {
             eprintln!(
@@ -629,6 +630,7 @@ its scene, or stop it first (`meshforge daemon stop`)",
     let runtime = rt(true);
     let stop_preview = mf_server::preview::CancellationToken::new();
     mf_server::preview::PreviewServer::new(&engine, runtime.handle().clone(), stop_preview.clone())
+        .remember(paths.preview())
         .install();
     let res = runtime.block_on(mf_server::mcp::serve_stdio(handler));
     stop_preview.cancel();

@@ -215,9 +215,9 @@ fn list_objects(ctx: &ToolContext, _p: NoParams) -> ToolResult<ToolOutput> {
 }
 
 fn create_object(ctx: &ToolContext, p: ObjectParam) -> ToolResult<ToolOutput> {
-    ctx.engine.create_object(&p.object)?;
+    ctx.engine.create_object(ctx, &p.object)?;
     let v = ctx.engine.read(&p.object, |o| Ok(o.version))?;
-    Ok(ToolOutput::json(json!({
+    let mut out = json!({
         "object": p.object,
         "root_node": p.object,
         "version": v,
@@ -225,7 +225,18 @@ fn create_object(ctx: &ToolContext, p: ObjectParam) -> ToolResult<ToolOutput> {
             crate::one_skin_rule!(),
             " List the parts first, each with the skin it belongs to. Worked example: guide {\"topic\":\"skin\"}."
         ),
-    })))
+    });
+    // Only when it is useful: a preview can be opened, and nobody is looking at one yet.
+    if ctx.engine.preview_host().is_some_and(|h| !h.watched())
+        && std::env::var_os("MESHFORGE_NO_BROWSER").is_none()
+    {
+        out["live_preview"] = json!(format!(
+            "No live preview is open. If a person is working with you, call preview {{\"object\":\"{}\"}} now, \
+before modeling: the page follows every edit, so they can watch and correct you early.",
+            p.object
+        ));
+    }
+    Ok(ToolOutput::json(out))
 }
 
 fn delete_object(ctx: &ToolContext, p: ObjectParam) -> ToolResult<ToolOutput> {

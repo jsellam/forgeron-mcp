@@ -41,7 +41,9 @@ parameters of each tool are in `docs/TOOLS.md` (`meshforge tools <tool>`).
 1. **Study the reference** (topic `reference`): the camera, a parts list, proportions in one unit,
    the color zones. Write them down before modeling.
 2. **Set up the hierarchy:** `create_object`, then one node per moving part with `add_node`
-   (or `parent` on the first create call), positioned at its joint.
+   (or `parent` on the first create call), positioned at its joint. When `create_object` answers
+   with `live_preview` and a person is working with you, call `preview` now: they follow every
+   edit from the first box on, and can correct the course early.
 3. **Block out the primary forms** (topics `skin` and `blockout`), skin by skin, roughly but with
    the right outline. `checkpoint {"name":"blockout"}`.
 4. **Match the silhouette** (topic `checking`): `compare_reference` with the reference's camera
@@ -338,7 +340,7 @@ outline matches from the reference's camera, and the remaining differences are d
 2. `preview_pose` on every moving part.
 3. `describe` for counts; `uv_stats` in texture mode (no overlaps, low distortion).
 4. `export_glb {"path":"exports/<name>.glb"}`.
-5. `preview` opens the live viewer for the person reviewing the asset.
+5. `preview` opens the live viewer for the person reviewing the asset, if it is not open yet.
 
 ## CLI: using MeshForge from a terminal
 

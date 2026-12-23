@@ -147,8 +147,30 @@ fn check(calls: &[BatchCall]) -> ToolResult<()> {
     Ok(())
 }
 
+/// The editing steps of a batch, for the activity log: "12 × add_face, paint_faces".
+fn summary(calls: &[BatchCall]) -> String {
+    let mut steps: Vec<(&str, usize)> = Vec::new();
+    for c in calls {
+        if !registry().get(&c.tool).is_some_and(ToolSpec::is_mutating) {
+            continue;
+        }
+        match steps.iter_mut().find(|(t, _)| *t == c.tool) {
+            Some((_, n)) => *n += 1,
+            None => steps.push((&c.tool, 1)),
+        }
+    }
+    let step = |&(t, n): &(&str, usize)| match n {
+        1 => t.to_string(),
+        n => format!("{n} × {t}"),
+    };
+    steps.iter().map(step).collect::<Vec<_>>().join(", ")
+}
+
 fn batch(ctx: &ToolContext, p: BatchParams) -> ToolResult<ToolOutput> {
     check(&p.calls)?;
+    let mut ctx = ctx.clone();
+    ctx.note = Some(summary(&p.calls));
+    let ctx = &ctx;
     for attempt in 1.. {
         // Run on a private copy, then swap it in: other agents never see half a batch, and
         // the object stays unlocked for them while it runs.

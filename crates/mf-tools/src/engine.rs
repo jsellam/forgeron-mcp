@@ -1,5 +1,6 @@
 //! The engine: the scene store shared by every transport (§3.1, §6).
 
+use crate::activity::{Activity, ActivityLog, changed_nodes};
 use crate::context::ToolContext;
 use mf_core::{ErrorCode, ToolError, ToolResult};
 use mf_scene::Object;
@@ -7,7 +8,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Engine configuration.
@@ -59,6 +60,12 @@ pub struct UnreadableFile {
 pub trait PreviewHost: Send + Sync {
     /// Start the server if it is not running yet; return its base URL (ends with `/`).
     fn base_url(&self) -> Result<String, String>;
+    /// The scene changed (called after every edit; must return at once).
+    fn changed(&self) {}
+    /// Whether someone has the page open, or had it open recently.
+    fn watched(&self) -> bool {
+        false
+    }
 }
 
 /// Holds the scene and configuration.
@@ -70,6 +77,8 @@ pub struct Engine {
     /// By object name (file stem).
     unreadable: RwLock<BTreeMap<String, UnreadableFile>>,
     counter: AtomicU64,
+    /// Locked last: never take another lock while holding it.
+    activity: Mutex<ActivityLog>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -97,6 +106,7 @@ impl Engine {
             preview: RwLock::new(None),
             unreadable: RwLock::new(BTreeMap::new()),
             counter: AtomicU64::new(0),
+            activity: Mutex::new(ActivityLog::default()),
         }
     }
 
@@ -118,6 +128,37 @@ impl Engine {
 
     pub fn preview_host(&self) -> Option<Arc<dyn PreviewHost>> {
         read(&self.preview).clone()
+    }
+
+    fn activity_log(&self) -> std::sync::MutexGuard<'_, ActivityLog> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Log an edit made by the call `ctx`.
+    fn record(&self, ctx: &ToolContext, a: Activity) {
+        self.activity_log().record(Activity {
+            tool: ctx.tool.unwrap_or("edit").to_string(),
+            agent: ctx.meta.agent_id.clone(),
+            note: ctx.note.clone(),
+            ..a
+        });
+    }
+
+    /// Edits after `seq`, oldest first, at most the `max` latest.
+    pub fn activity_since(&self, seq: u64, max: usize) -> Vec<Activity> {
+        self.activity_log().since(seq, max)
+    }
+
+    /// Number of the last edit of an object in this process (0: none since it was loaded).
+    /// Unlike the version, it never comes back when an object is deleted and built again.
+    pub fn revision(&self, name: &str) -> u64 {
+        self.activity_log().revision(name)
+    }
+
+    fn notify_preview(&self) {
+        if let Some(h) = read(&self.preview).as_ref() {
+            h.changed();
+        }
     }
 
     fn notify_changed(&self, name: &str) {
@@ -239,20 +280,42 @@ impl Engine {
         Ok(())
     }
 
-    pub fn create_object(&self, name: &str) -> ToolResult<()> {
+    pub fn create_object(&self, ctx: &ToolContext, name: &str) -> ToolResult<()> {
         let mut obj = Object::new(name)?;
         obj.history.limit = self.config.undo_limit;
-        self.insert_object(obj)
+        let version = obj.version;
+        self.insert_object(obj)?;
+        self.record(
+            ctx,
+            Activity {
+                object: name.to_string(),
+                version,
+                ..Default::default()
+            },
+        );
+        self.notify_preview();
+        Ok(())
     }
 
     pub fn delete_object(&self, ctx: &ToolContext, name: &str) -> ToolResult<()> {
         let arc = self.object(name)?;
-        {
+        let version = {
             let mut obj = write(&arc);
             self.check_owner(ctx, &mut obj)?;
-        }
+            obj.version
+        };
         write(&self.objects).remove(name);
+        self.record(
+            ctx,
+            Activity {
+                object: name.to_string(),
+                version,
+                ..Default::default()
+            },
+        );
+        self.activity_log().forget(name);
         self.notify_removed(name);
+        self.notify_preview();
         Ok(())
     }
 
@@ -278,8 +341,18 @@ impl Engine {
         };
         map.remove(name);
         map.insert(new_name.to_string(), arc);
+        self.record(
+            ctx,
+            Activity {
+                object: new_name.to_string(),
+                version,
+                previous_name: Some(name.to_string()),
+                ..Default::default()
+            },
+        );
         drop(map);
         self.notify_renamed(name, new_name);
+        self.notify_preview();
         Ok(version)
     }
 
@@ -354,14 +427,26 @@ impl Engine {
                         return Err(ToolError::internal(msg));
                     }
                 }
+                let nodes = changed_nodes(&before, &obj.state);
                 if record {
                     obj.history.push(before);
                 }
                 obj.version += 1;
                 obj.update_watermarks();
                 let v = obj.version;
+                // While the object is locked: its version and revision change together.
+                self.record(
+                    ctx,
+                    Activity {
+                        object: name.to_string(),
+                        version: v,
+                        nodes,
+                        ..Default::default()
+                    },
+                );
                 drop(obj);
                 self.notify_changed(name);
+                self.notify_preview();
                 Ok((r, v))
             }
             Err(e) => {

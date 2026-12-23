@@ -31,6 +31,7 @@ things (a button, a wheel, a strap, a lantern) and for rigid parts that move on 
     };
 }
 
+pub mod activity;
 pub mod context;
 pub mod docs;
 pub mod engine;
@@ -40,6 +41,7 @@ pub mod registry;
 pub mod store;
 pub mod tools;
 
+pub use activity::Activity;
 pub use context::{CallMeta, ToolContext};
 pub use engine::{Engine, EngineConfig, PreviewHost};
 pub use mf_core::{ErrorCode, ToolError, ToolResult};
