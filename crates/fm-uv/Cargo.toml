@@ -1,0 +1,18 @@
+[package]
+name = "fm-uv"
+description = "UV unwrapping (xatlas, LSCM, projections), packing and UV statistics for Forgeron MCP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+fm-core.workspace = true
+glam.workspace = true
+rayon.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

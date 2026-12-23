@@ -1,0 +1,19 @@
+[package]
+name = "fm-export"
+description = "Forgeron MCP glTF binary (.glb) writer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fm-core.workspace = true
+glam.workspace = true
+bevy_mikktspace = "1"
+serde_json.workspace = true
+
+[dev-dependencies]
+gltf = { version = "1.4", default-features = false, features = ["import", "names", "utils"] }
+
+[lints]
+workspace = true

@@ -4,7 +4,7 @@ Status: draft, awaiting the owner's approval. Date: 2026-12-15.
 
 ## Intent
 
-MeshForge paint today yields flat-looking assets. Palette mode is one flat color per face; texture mode adds a linear gradient and a brightness-only noise, and a face shows exactly one of them (D45). The owner wants **more detailed textures in a stylized, hand-painted look**, the kind seen on low-poly game assets: hue-shifted color variation, simple painted patterns (planks, bricks, stones), darkened recesses and **strongly marked edges**.
+Forgeron MCP paint today yields flat-looking assets. Palette mode is one flat color per face; texture mode adds a linear gradient and a brightness-only noise, and a face shows exactly one of them (D45). The owner wants **more detailed textures in a stylized, hand-painted look**, the kind seen on low-poly game assets: hue-shifted color variation, simple painted patterns (planks, bricks, stones), darkened recesses and **strongly marked edges**.
 
 The assets end up in engines that **light the scene themselves** (owner's decision). The texture therefore carries color, pattern and occlusion-like shading, never a directional light.
 
@@ -49,7 +49,7 @@ The users are LLM agents. They cannot paint strokes by hand, but they handle par
 
 ## Design
 
-### Data model (`mf-scene::paint`)
+### Data model (`fm-scene::paint`)
 
 - `PaintKind` gains:
   - **`Ramp`**: noise (the existing `fbm`, optionally with domain warp) mapped through a list of 2-8 color stops. Parameters: `colors`, `scale` (m), `stretch` ([x, y, z] multipliers, so grain can be elongated along an axis), `warp` (0-1), `seed`.
@@ -81,7 +81,7 @@ The users are LLM agents. They cannot paint strokes by hand, but they handle par
 
 Per texel: evaluate the face's operation (existing or new kind), then color variation, then AO (multiply toward `ao.tint`), then crease, then edge highlight (last, so highlights stay readable over AO). Then dilation as today.
 
-### Tools (`mf-tools::tools::paint`)
+### Tools (`fm-tools::tools::paint`)
 
 - `paint_ramp {object, node, selector, colors, scale, stretch?, warp?, seed?}`.
 - `paint_pattern {object, node, selector, pattern, size, gap, gap_color, colors, inner?, offset?, axis?, seed?}`; `axis` orients planks.

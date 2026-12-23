@@ -1,225 +1,146 @@
-# MeshForge
+# Forgeron MCP
 
-MeshForge is a headless, CPU-only 3D modeling engine for low-poly game assets, built to be driven by LLM agents. It is a single native binary that serves the [Model Context Protocol](https://modelcontextprotocol.io) and a CLI. No GPU, display or system libraries are needed.
+**Describe it. Your AI agent models it. Drop it into your game.**
 
-Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
+Got a game idea but no 3D artist? With Forgeron MCP, your AI agent (Claude Code, for example) becomes your modeler. Ask for a treasure chest, a cottage, a cartoon character or a tank: it builds it, paints it, checks its own work and hands you a 3D file ready to import.
 
-> Status: milestone M15: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), daemon, CLI, multiple agents.
+> *"Make me a low-poly wooden treasure chest with metal fittings, and export it for my game."*
 
-## Quick start (Claude Code, about 2 minutes)
+That's it. No modeling software to learn.
 
-1. Install (pick one):
+## Why try it
 
-   ```sh
-   # macOS / Linux
-   curl --proto '=https' --tlsv1.2 -LsSf https://github.com/meshforge/meshforge/releases/latest/download/meshforge-installer.sh | sh
-   # Windows (PowerShell)
-   powershell -ExecutionPolicy Bypass -c "irm https://github.com/meshforge/meshforge/releases/latest/download/meshforge-installer.ps1 | iex"
-   # or nothing to install, with Node.js 18+: use `npx -y meshforge` in place of `meshforge` below
-   ```
+- **Free.** Forgeron MCP is open source (MIT license). No subscription, no credits, no limit on the number of models. *(Your AI agent has its own pricing.)*
+- **100% local.** The 3D engine runs on your computer. Your models stay with you: no Forgeron MCP account, nothing uploaded to a Forgeron MCP server. *(Your AI agent still talks to its own service.)*
+- **Lightweight.** One small program, no graphics card needed.
+- **Watch it happen.** A page in your browser shows the model being built in front of you. Orbit around it, zoom in, adjust the lighting.
+- **Faithful to your pictures.** Give it a reference image: the agent compares its model against it and fixes the differences.
+- **Game-ready.** Exports to `.glb`, supported by Godot, Unreal, Unity (with the glTFast package) and Blender.
+- **You stay in control.** Undo, redo, save a checkpoint and come back to it: a failed experiment never costs you your work.
 
-   The installers put `meshforge` in `~/.cargo/bin` and add it to your PATH. Open a new terminal afterwards, then check with `meshforge --version`.
+## Install
 
-2. Connect Claude Code to a project folder (assets, renders and the saved scene live there):
+You need an AI agent that supports MCP, such as [Claude Code](https://claude.com/claude-code).
 
-   ```sh
-   claude mcp add meshforge -- meshforge mcp --project ~/my-assets
-   # or: claude mcp add meshforge -- npx -y meshforge mcp --project ~/my-assets
-   ```
-
-3. Ask Claude: *"Use MeshForge to model a low-poly wooden crate, render it, and export crate.glb."* The GLB ends up in `~/my-assets`.
-
-Prebuilt binaries: macOS (Apple Silicon, Intel), Linux (x86_64, arm64, static musl), Windows (x86_64). Every release on GitHub also has archives with SHA-256 checksums.
-
-## Build from source
-
-Needs Rust (see `rust-toolchain.toml`) and a C++ compiler (for the vendored xatlas).
+**Mac or Linux**, in a terminal:
 
 ```sh
-cargo build --release
-./target/release/meshforge tools              # list the tools
-./target/release/meshforge tools extrude      # one tool's options
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jsellam/forgeron-mcp/releases/latest/download/forgeron-mcp-installer.sh | sh
 ```
 
-The full tool reference is [docs/TOOLS.md](docs/TOOLS.md), generated from the code.
+**Windows**, in PowerShell:
 
-## Use from an MCP client
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/jsellam/forgeron-mcp/releases/latest/download/forgeron-mcp-installer.ps1 | iex"
+```
+
+Close your terminal, open a new one, and check that everything works:
 
 ```sh
-meshforge mcp --project /path/to/project
+forgeron-mcp --version
 ```
 
-This is a stdio MCP server that relays to the project's **daemon**, starting it if needed. Every client of a project (MCP agents, the CLI, several agents at once) works on the same live scene.
+## Turn on the MCP
 
-Claude Code:
+MCP is the "plug" that lets your agent use Forgeron MCP. It takes one command.
+
+First, create a folder for your creations:
 
 ```sh
-claude mcp add meshforge -- meshforge mcp --project /path/to/project
+mkdir my-game
+cd my-game
 ```
 
-Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), Windsurf and other clients that use the same format:
+### Claude Code
+
+From that folder (Mac, Linux or Windows PowerShell):
+
+```sh
+claude mcp add forgeron-mcp -- forgeron-mcp mcp --project "$PWD"
+```
+
+Then start `claude` in the same folder and type `/mcp`: `forgeron-mcp` should show as connected.
+
+### Claude Desktop, Cursor, Windsurf
+
+Add this to the app's MCP configuration file, replacing the path with your folder:
 
 ```json
-{ "mcpServers": { "meshforge": { "command": "meshforge", "args": ["mcp", "--project", "/path/to/project"] } } }
+{
+  "mcpServers": {
+    "forgeron-mcp": {
+      "command": "forgeron-mcp",
+      "args": ["mcp", "--project", "/path/to/my-game"]
+    }
+  }
+}
 ```
 
-With npx: `"command": "npx", "args": ["-y", "meshforge", "mcp", "--project", "/path/to/project"]`. On Windows, use the full path to the binary if the client does not see your PATH (`%USERPROFILE%\\.cargo\\bin\\meshforge.exe`).
+Restart the app. You're ready.
 
-VS Code (`.vscode/mcp.json`):
+## Your first model
 
-```json
-{ "servers": { "meshforge": { "type": "stdio", "command": "meshforge", "args": ["mcp", "--project", "${workspaceFolder}"] } } }
-```
+Ask your agent:
 
-`meshforge mcp --standalone` runs the engine inside the MCP process instead, with no daemon. Use it for sandboxes and tests where only one client works on the project: it refuses to start on a project that a daemon or another standalone server has open.
+> *"With Forgeron MCP, open the live preview, then model a low-poly wooden crate, paint it and export it as crate.glb."*
 
-The full catalog is long. Clients that load every tool description into the context can list only what they need, by category or tool name (server, scene and render tools are always listed, and `batch` can still run the others):
+`crate.glb` lands in your `my-game` folder. Drag it into your game engine.
 
-```sh
-meshforge mcp --project ~/my-assets --tools nodes,primitives,modeling,placement,history,export
-```
+A few ideas for what's next:
 
-Relative export paths are resolved against the project directory. The scene is saved automatically to `<project>/.meshforge/scene/` (one file per object) and reloaded at the next start. Checkpoints are kept; the undo stack is not.
+- *"Make a beat-up version with broken planks."*
+- *"Here's a drawing of my hero, recreate it."*
+- *"Build a village kit: house, well, fence and barrel, all in the same style."*
 
-## Use from the command line
+**Tip:** the more precise you are (style, proportions, colors, reference image), the better the result.
 
-Every tool is a subcommand. The project defaults to the current directory, or use `--project DIR`. The first argument is the object, and options follow the tool's parameters:
+## The modeling toolbox
 
-```sh
-meshforge create_object house
-meshforge create_box house --size 4,3,4 --center 0,1.5,0
-meshforge extrude house --faces 5 --distance 1.5 --group roof
-meshforge paint_faces house --selector '{"group":"roof"}' --color '#8B3A3A'
-meshforge render house -o house.png        # images default to .meshforge/renders/
-meshforge describe house --json            # exact JSON instead of a summary
-meshforge call extrude --json '{"object":"house","selector":"5","distance":1}'
-meshforge tools extrude                    # a tool's options
-```
+You don't need to know these: your agent picks them for you.
 
-- Vectors are written `4,3,4`. Selectors and other objects are JSON, with the shortcuts `--faces 12-16` and `--group roof`.
-- `--agent-id` and `--expected-version` pass the common parameters.
-- Exit codes: 0 ok, 1 tool error (code and hint on stderr), 2 usage error, 3 daemon unavailable.
-
-`meshforge run build.mf` runs a script with one command per line, without the `meshforge` prefix. `#` starts a comment, but a `#` directly followed by text is kept, so `--color #A0522D` works without quotes. The script stops at the first failing line unless you pass `--continue-on-error`.
-
-### Modeling guide
-
-[`docs/MODELING.md`](docs/MODELING.md) explains how to build an asset that matches its reference: silhouette-first block-out, shaping at vertex level, secondary details, checking against the reference, paint and export. It is built into the binary: agents read it with the `guide` tool, people with `meshforge guide` (overview and topics) or `meshforge guide blockout` (one topic).
-
-### Live preview in the browser
-
-```sh
-meshforge preview house                    # opens a three.js viewer in your browser
-meshforge preview --open false             # only print the URL
-```
-
-The page shows the model as `export_glb` would write it and follows every edit as it is made, so you can watch an agent work. The parts an edit changed light up for a moment, and a list at the bottom left names the latest edits (tool, object, parts, version; click one to show its object); both can be turned off in the panel. The camera follows the model as it grows until you move it, then stays where you put it, even when the object is deleted and built again; `F` hands it back. Drag to orbit, right-drag to pan, scroll to zoom, `F` frames the model, `W` cycles the view modes (shaded, shaded with wireframe or polygon edges, wireframe, edges). The side panel sets the sun, sky and environment light, exposure and tone mapping, the cast shadow, the ground (solid, shadow only, none), SSAO (GTAO) and the grid; settings are remembered by the browser. The corner shows faces, triangles, vertices, and draw calls for the model and for the whole frame. Agents open the same page with the `preview` MCP tool.
-
-The viewer is served by the daemon on `127.0.0.1` under a random path, read-only, and only answers requests addressed to the loopback host. Its address is kept in `.meshforge/preview.json`, so a page left open reconnects by itself when the daemon restarts. three.js is loaded from the jsDelivr CDN (pinned to 0.187.0), so the page needs internet access. Set `MESHFORGE_NO_BROWSER=1` to never launch a browser.
-
-### The daemon
-
-The first CLI or MCP call starts the daemon in the background. It serves MCP over Streamable HTTP on `127.0.0.1` and exits after 30 idle minutes (`--idle-timeout`), saving the scene first.
-
-```sh
-meshforge daemon status | start | stop | logs
-meshforge daemon --idle-timeout 2h         # run in the foreground
-```
-
-There is one daemon per project, enforced by a lock on `.meshforge/daemon.lock`. Its port and access token are in `.meshforge/daemon.json`, readable by you only. Requests need `Authorization: Bearer <token>`, and requests from web browsers (any `Origin` header) are refused. Other HTTP MCP clients can connect to `http://127.0.0.1:<port>/mcp` with that header.
-
-**Several agents** can work at once. Locks are per object, so agents building different objects never wait for each other. Every response carries the object's `version`. Mutating calls accept `expected_version` (CONFLICT if the object changed meanwhile), and `claim_object` reserves an object for one agent (NOT_OWNER for the others; reads stay open). Without an explicit `agent_id`, each MCP session is its own agent.
-
-## A first asset
-
-```text
-create_object {"object":"house"}
-create_box    {"object":"house","size":[4,3,4],"center":[0,1.5,0]}        → faces.top = "0"
-extrude       {"object":"house","selector":"0","distance":1.6,"group":"roof"}
-scale         {"object":"house","selector":"0","factor":[1,1,0.02]}         (ridge roof)
-inset         {"object":"house","selector":{"faces":"2"},"thickness":0.6,"depth":-0.1}   (door)
-render        {"object":"house","overlays":{"pivots":true}}
-export_glb    {"object":"house","path":"house.glb"}
-```
-
-## Finding faces
-
-Agents rarely know face IDs. Three ways to get them:
-
-1. Roles and lineage in responses: `create_box` returns `faces.top`, `extrude` returns `faces.top` and `faces.sides`.
-2. Selectors: `{"normal":{"direction":[0,1,0]}}`, `{"group":"roof"}`, `{"connected_to":12,"stop_at":"sharp_edges"}`, `{"position":{"axis":"y","min":2.5}}`, combinable with `all_of` / `any_of` / `not`.
-3. Looking: `render_ids` shows each face's ID on it; `render {"overlays":{"grid":true}}` then `pick_faces {"view":"front","cells":"C5:F8"}` returns what is visible there.
-
-## UVs
-
-```text
-unwrap     {"object":"house","method":"box"}            boxy shapes; packs the whole object into [0,1]
-auto_seams {"object":"barrel"} then unwrap {"object":"barrel","method":"seams"}
-unwrap     {"object":"rock","method":"auto"}             automatic charts (xatlas)
-render     {"object":"house","overlays":{"checker":true}}   square, same-size cells = low distortion
-render_uvs {"object":"house","face_ids":true}
-```
-
-Islands are packed by their real shape. Once the object is painted, `pack_uvs {"object":"house","detail":1}` gives the texels of plain islands to the drawn ones.
-
-Every UV tool returns statistics: islands, area/angle distortion (1 = none), packing efficiency, overlapping islands, out-of-bounds corners.
-
-## Painting
-
-Objects start in **palette mode**: each face has one flat color from a palette of up to 256, and no UVs are needed.
-
-```text
-paint_faces    {"object":"house","selector":{"all":true},"color":"#D8C8A8"}
-paint_group    {"object":"house","group":"roof","color":"#8B3A3A"}
-```
-
-**Texture mode** paints through the UVs and adds gradients and noise. Unwrap first:
-
-```text
-unwrap         {"object":"house","method":"box"}
-set_paint_mode {"object":"house","mode":"texture","resolution":512}
-paint_gradient {"object":"house","selector":{"normal":{"direction":[1,0,0]}},"from":"#6E5A44","to":"#E8DCC4","axis":"y"}
-paint_noise    {"object":"house","selector":{"group":"roof"},"base":"#8B3A3A","variation":0.3,"scale":0.3}
-render_texture {"object":"house"}
-```
-
-Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the texture automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG.
-
-## Conventions
-
-- Meters, right-handed, **+Y up**, assets face **+Z** (glTF conventions). `left` is −X, `right` is +X.
-- Rotations: Euler angles in degrees, XYZ order.
-- IDs (vertices, edges, faces) are per node mesh and never reused. ID lists are written `"6-9,12"`; inputs also accept arrays.
-- Edges are vertex pairs `[a, b]` (or edge IDs).
-- Every response carries the object `version`; mutating tools accept `expected_version`.
-- Errors are `{ "error": { "code", "message", "hint" } }`.
-- Overlapping parts never share a plane: when a part sits on or into another (trim on a body, a rail ending inside a post), its faces stick out or sit back by at least 1-2 mm. Coplanar overlapping faces flicker in game engines (z-fighting). Agents get this rule in the MCP instructions, `server_info` (`modeling_rules`) and the descriptions of the tools that place geometry.
-
-## Tool overview
-
-| Category | Tools |
+| Tool | What it does |
 |---|---|
-| Scene | `server_info`, `list_objects`, `create_object`, `delete_object`, `rename_object`, `claim_object`, `release_object`, `describe` |
-| Nodes | `add_node`, `instance_node`, `make_unique`, `remove_node`, `rename_node`, `reparent_node`, `set_transform`, `set_visibility` |
-| Primitives | `create_box`, `create_plane`, `create_cylinder`, `create_cone`, `create_sphere` |
-| Modeling | `extrude`, `inset`, `bevel`, `loop_cut`, `subdivide`, `move`, `rotate`, `scale`, `mirror`, `delete`, `merge_vertices`, `add_vertices`, `add_face`, `flip_normals`, `set_shading`, `mark_sharp`, `clear_sharp`, groups, `get_geometry`, `validate_mesh`, `select_faces` |
-| History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
-| Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
-| UV | `mark_seams`, `clear_seams`, `auto_seams`, `unwrap` (auto, seams, box, planar, cylinder), `pack_uvs`, `uv_stats`, `render_uvs` |
-| Paint | `set_paint_mode` (palette, texture), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `clear_paint`, `bake_texture`, `render_texture` |
-| Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point), `preview` (live three.js viewer in the browser) |
-| Export | `export_glb`, `export_scene_glb` |
+| Primitives | Boxes, planes, cylinders, cones, spheres, tori, tubes |
+| Outline extrusion | Gives volume to a drawn silhouette |
+| Lathe | Vases, barrels and columns from a profile |
+| Sweep | Cables, rails and handles along a path |
+| Extrude | Grows new parts out of a face, including arms, horns or branches in several steps |
+| Inset | Doors, windows, panels |
+| Bevel | Softens edges |
+| Loop cut and subdivide | Adds detail where it's needed |
+| Bridge | Connects two openings |
+| Move, rotate, scale | Shapes the model point by point |
+| Mirror and array | Symmetrical models, bars, steps, wheels |
+| Smoothing and sharp edges | Soft or faceted look |
+| Parts and hierarchy | Assembles separate parts, places details on a surface |
+| Pivot points | Doors that open, wheels that spin, limbs ready to animate |
+| Quality checks | Finds mesh defects and surfaces that would flicker in-game |
 
-## Development
+## The texturing toolbox
 
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
+| Tool | What it does |
+|---|---|
+| Face colors | The crisp low-poly look, with a palette |
+| Gradients | Smooth transitions from one color to another |
+| Grain and noise | Gives surfaces some substance |
+| Organic color ramps | Rocks, dirt, moss, veined wood |
+| Patterns | Bricks, tiles, planks, stones |
+| Ready-made materials | Wood planks, stone bricks, rough stone, roof tiles, painted metal, fabric |
+| Hand-painted finishes | Lit edges, shaded creases, contact shadows, subtle color shifts |
+| Decals | Eyes, mouths, logos, numbers, dials, stripes, stains |
+| Automatic UV unwrapping | Prepares surfaces for textures, with no effort from you |
 
-See `docs/DECISIONS.md` for design decisions taken during implementation and `docs/RELEASING.md` for cutting a release. `docs/TOOLS.md` is regenerated with `MESHFORGE_BLESS=1 cargo test -p mf-tools --test tools_doc` (a test fails when it is stale).
+## Good to know
+
+- Forgeron MCP is made for **low-poly** and stylized art, not photorealism.
+- The live preview needs an internet connection to load its 3D viewer. The modeling itself happens on your machine.
+
+## Learn more
+
+- [Technical documentation](docs/TECHNICAL.md): command line, options, how it works
+- [Full tool reference](docs/TOOLS.md)
+- [Modeling guide](docs/MODELING.md)
 
 ## License
 
-Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Vendored xatlas: MIT (`crates/mf-uv/vendor/xatlas/LICENSE`).
+Free and open source under the [MIT license](LICENSE).

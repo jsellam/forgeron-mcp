@@ -2,14 +2,14 @@
 
 Status: implemented (M9). Approved by the owner (items 1, 2, 3, 4 and 6 of the analysis). Date: 2026-12-15.
 
-MeshForge stays a general-purpose modeler: the tank and the chest below are test cases, not targets. Names, defaults and examples stay domain-neutral; anything stylistic belongs in optional presets.
+Forgeron MCP stays a general-purpose modeler: the tank and the chest below are test cases, not targets. Names, defaults and examples stay domain-neutral; anything stylistic belongs in optional presets.
 
 ## Intent
 
 Assets built by agents from a reference picture (the Roblox tank, the treasure chest) miss
 details, mostly on faces seen at an angle. Reading the agents' build scripts shows why:
 
-- they spent most of their code re-implementing geometry helpers that MeshForge lacks
+- they spent most of their code re-implementing geometry helpers that Forgeron MCP lacks
   (chamfered and tapered boxes, face frames to place parts on a surface, sweeps along a
   path, edge queries for bevel, a z-fighting checker);
 - they could not compare their work with the reference: `render` only gives orthographic

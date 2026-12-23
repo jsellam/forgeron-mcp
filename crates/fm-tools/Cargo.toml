@@ -1,0 +1,27 @@
+[package]
+name = "fm-tools"
+description = "Forgeron MCP tool definitions, registry and engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fm-core.workspace = true
+fm-scene.workspace = true
+fm-render.workspace = true
+fm-uv.workspace = true
+fm-paint.workspace = true
+fm-export.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+glam.workspace = true
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+
+[dev-dependencies]
+png = "0.18"
+gltf = { version = "1.4", default-features = false, features = ["import", "names", "utils"] }
+
+[lints]
+workspace = true

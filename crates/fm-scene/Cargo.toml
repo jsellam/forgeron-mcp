@@ -1,0 +1,17 @@
+[package]
+name = "fm-scene"
+description = "Forgeron MCP scene: objects, nodes, transforms, pivots, instancing, paint data, history"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fm-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+glam.workspace = true
+
+[lints]
+workspace = true

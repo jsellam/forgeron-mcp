@@ -30,16 +30,16 @@ jobs:
       - name: Extract binaries
         run: |
           mkdir -p bins
-          for a in archives/meshforge-*.tar.xz; do tar -xJf "$a" -C bins; done
-          for a in archives/meshforge-*.zip; do unzip -q -o "$a" -d "bins/$(basename "$a" .zip)"; done
-          find bins -maxdepth 2 -type f -name 'meshforge*' -print
+          for a in archives/forgeron-mcp-*.tar.xz; do tar -xJf "$a" -C bins; done
+          for a in archives/forgeron-mcp-*.zip; do unzip -q -o "$a" -d "bins/$(basename "$a" .zip)"; done
+          find bins -maxdepth 2 -type f -name 'forgeron-mcp*' -print
       - name: Build packages
         run: |
-          version=$(echo "$PLAN" | jq -r '.releases[] | select(.app_name == "meshforge") | .app_version')
+          version=$(echo "$PLAN" | jq -r '.releases[] | select(.app_name == "forgeron-mcp") | .app_version')
           node npm/build-packages.mjs "$version" bins npm-out
       - name: Publish (platform packages first)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for d in npm-out/meshforge-*/; do npm publish --access public "$d"; done
-          npm publish --access public npm-out/meshforge
+          for d in npm-out/forgeron-mcp-*/; do npm publish --access public "$d"; done
+          npm publish --access public npm-out/forgeron-mcp

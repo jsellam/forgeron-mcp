@@ -1,12 +1,12 @@
-# Modeling with MeshForge
+# Modeling with Forgeron MCP
 
 How to build an asset that matches its reference and works in a game. This guide is for the
-agents that drive MeshForge, and for the people who review their work. It applies to any kind
+agents that drive Forgeron MCP, and for the people who review their work. It applies to any kind
 of asset: props, furniture, buildings, vehicles, characters, creatures, terrain pieces.
 
 Read it from an agent with the `guide` tool (`guide {}` lists the topics, `guide {"topic":"blockout"}`
-returns one), or from a terminal with `meshforge guide` and `meshforge guide <topic>`. The
-parameters of each tool are in `docs/TOOLS.md` (`meshforge tools <tool>`).
+returns one), or from a terminal with `forgeron-mcp guide` and `forgeron-mcp guide <topic>`. The
+parameters of each tool are in `docs/TOOLS.md` (`forgeron-mcp tools <tool>`).
 
 ## Principles: what a good model needs
 
@@ -342,16 +342,16 @@ outline matches from the reference's camera, and the remaining differences are d
 4. `export_glb {"path":"exports/<name>.glb"}`.
 5. `preview` opens the live viewer for the person reviewing the asset, if it is not open yet.
 
-## CLI: using MeshForge from a terminal
+## CLI: using Forgeron MCP from a terminal
 
-- Each tool is a subcommand: `meshforge <tool> <object> --param value`. Arrays are
+- Each tool is a subcommand: `forgeron-mcp <tool> <object> --param value`. Arrays are
   comma-separated (`--size 4,3,4`), selectors and other objects are JSON
   (`--selector '{"group":"roof"}'`), `--faces 12-16` and `--group roof` are shortcuts.
-  `meshforge call <tool> --json '{...}'` takes the exact JSON of the MCP tool.
-- Images go to `.meshforge/renders/` or to `-o file.png`; `--json` prints the exact result.
-- `meshforge run build.mf` runs one command per line (no `meshforge` prefix, `#` comments):
+  `forgeron-mcp call <tool> --json '{...}'` takes the exact JSON of the MCP tool.
+- Images go to `.forgeron-mcp/renders/` or to `-o file.png`; `--json` prints the exact result.
+- `forgeron-mcp run build.fm` runs one command per line (no `forgeron-mcp` prefix, `#` comments):
   use it to replay a sequence of calls.
-- `meshforge tools <tool>` shows a tool's options; `meshforge guide <topic>` shows this guide.
+- `forgeron-mcp tools <tool>` shows a tool's options; `forgeron-mcp guide <topic>` shows this guide.
 - **Do not compute geometry in external scripts.** If you are writing math to place vertices,
   the shape most likely fits outline extrusion, `lathe`, `sweep`, `array`, `mirror`,
   `instance_node` or `place_on_face`. If a needed operation truly does not exist, say so to

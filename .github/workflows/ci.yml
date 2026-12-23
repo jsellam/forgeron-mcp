@@ -29,8 +29,8 @@ jobs:
       - name: Binary size
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo build --release -p meshforge
-          ls -l target/release/meshforge
-          size=$(stat -c %s target/release/meshforge)
+          cargo build --release -p forgeron-mcp
+          ls -l target/release/forgeron-mcp
+          size=$(stat -c %s target/release/forgeron-mcp)
           echo "release binary: $size bytes"
           test "$size" -lt 15728640

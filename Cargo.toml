@@ -1,24 +1,24 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/mf-cli"]
+default-members = ["crates/fm-cli"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
-repository = "https://github.com/meshforge/meshforge"
+repository = "https://github.com/jsellam/forgeron-mcp"
 
 [workspace.dependencies]
-mf-core = { path = "crates/mf-core" }
-mf-scene = { path = "crates/mf-scene" }
-mf-render = { path = "crates/mf-render" }
-mf-uv = { path = "crates/mf-uv" }
-mf-paint = { path = "crates/mf-paint" }
-mf-export = { path = "crates/mf-export" }
-mf-tools = { path = "crates/mf-tools" }
-mf-server = { path = "crates/mf-server" }
+fm-core = { path = "crates/fm-core" }
+fm-scene = { path = "crates/fm-scene" }
+fm-render = { path = "crates/fm-render" }
+fm-uv = { path = "crates/fm-uv" }
+fm-paint = { path = "crates/fm-paint" }
+fm-export = { path = "crates/fm-export" }
+fm-tools = { path = "crates/fm-tools" }
+fm-server = { path = "crates/fm-server" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -45,7 +45,7 @@ inherits = "release"
 opt-level = 2
 
 # Every unwrap packs: too slow unoptimized.
-[profile.dev.package.mf-uv]
+[profile.dev.package.fm-uv]
 opt-level = 2
 
 [workspace.lints.clippy]

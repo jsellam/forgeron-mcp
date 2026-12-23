@@ -4,7 +4,7 @@
 
 **Goal:** Texture-mode paint gains noise color ramps, procedural patterns, geometry-driven finishes (edge highlights, creases, AO, color variation), presets, and mask previews, for a stylized hand-painted look.
 
-**Architecture:** New `PaintKind`s and a sparse `FinishOverride` per `PaintOp` live in `mf-scene::paint`; object-wide `Finish` defaults live in `PaintData`. `mf-paint` splits into focused modules (color, generators, edges, ao). Its bake first collects one surface sample per covered texel, then computes colors in parallel with `rayon`, applying the op color, then variation, AO, crease and highlight. New tools in `mf-tools::tools::paint` drive it.
+**Architecture:** New `PaintKind`s and a sparse `FinishOverride` per `PaintOp` live in `fm-scene::paint`; object-wide `Finish` defaults live in `PaintData`. `fm-paint` splits into focused modules (color, generators, edges, ao). Its bake first collects one surface sample per covered texel, then computes colors in parallel with `rayon`, applying the op color, then variation, AO, crease and highlight. New tools in `fm-tools::tools::paint` drive it.
 
 **Tech Stack:** Rust (edition and toolchain from the workspace), glam, rayon (already a workspace dependency), serde/postcard, schemars.
 
@@ -12,13 +12,13 @@
 
 ## Global Constraints
 
-- CPU only, pure Rust, no new system dependencies; `rayon` may be added to `mf-paint` from the workspace.
+- CPU only, pure Rust, no new system dependencies; `rayon` may be added to `fm-paint` from the workspace.
 - Deterministic: same scene + parameters give the same bytes on every platform (fixed sample patterns, integer hashing, no FMA-dependent intrinsics).
 - Units: meters for sizes, 0-1 for strengths, degrees for angles, `"#RRGGBB"`/`"#RRGGBBAA"` for colors.
 - Every new tool requires texture mode: `MODE_UNSUPPORTED` with the existing `TEXTURE_HINT` otherwise.
 - Finish defaults have every strength at 0: scenes that never call the new tools bake exactly as before.
 - `.mfo` `FORMAT_VERSION` becomes 3; v2 files are refused (as D53), not migrated.
-- `docs/TOOLS.md` is generated (D69): regenerate with `MESHFORGE_BLESS=1`.
+- `docs/TOOLS.md` is generated (D69): regenerate with `FORGERON_MCP_BLESS=1`.
 - Cargo needs `source ~/.cargo/env` first in this environment.
 - **No commits.** The working tree holds the owner's uncommitted, unrelated changes (overlap rule). Leave everything uncommitted and stage nothing; the "checkpoint" steps below only run the tests.
 
@@ -35,9 +35,9 @@
 ### Task 1: Data model and format v3
 
 **Files:**
-- Modify: `crates/mf-scene/src/paint.rs`
-- Modify: `crates/mf-tools/src/store.rs:18` (`FORMAT_VERSION = 3`)
-- Modify: every `PaintOp { .. }` literal (`crates/mf-tools/src/tools/paint.rs`, `crates/mf-paint/src/lib.rs` tests) to add `finish: FinishOverride::default()`
+- Modify: `crates/fm-scene/src/paint.rs`
+- Modify: `crates/fm-tools/src/store.rs:18` (`FORMAT_VERSION = 3`)
+- Modify: every `PaintOp { .. }` literal (`crates/fm-tools/src/tools/paint.rs`, `crates/fm-paint/src/lib.rs` tests) to add `finish: FinishOverride::default()`
 
 **Interfaces:**
 - Produces (all `Debug, Clone, PartialEq, Serialize, Deserialize`; enums also `Copy, Eq, JsonSchema` with `rename_all = "snake_case"`):
@@ -56,7 +56,7 @@
   - `PaintOp` gains `pub finish: FinishOverride`; `PaintData` gains `pub finish: Finish`
   - `impl Rgba { pub fn mix(self, other: Rgba, t: f32) -> Rgba }` is NOT here; color math goes to Task 2
 
-- [ ] **Step 1: Write the failing tests** in `crates/mf-scene/src/paint.rs` `mod tests`
+- [ ] **Step 1: Write the failing tests** in `crates/fm-scene/src/paint.rs` `mod tests`
 
 ```rust
 #[test]
@@ -78,7 +78,7 @@ fn finish_resolve_and_merge() {
 }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p mf-scene finish_resolve_and_merge` → FAIL (types missing).
+- [ ] **Step 2: Run** `cargo test -p fm-scene finish_resolve_and_merge` → FAIL (types missing).
 - [ ] **Step 3: Implement** the types above. Write the three `*Override` structs and their resolve/merge with a small `macro_rules!` that, given the field list, emits both the override struct and the field-by-field resolve/merge. Then fix every `PaintOp` literal and bump `FORMAT_VERSION` to 3.
 - [ ] **Step 4: Run** `cargo test --workspace` → all pass (including `texture_paint_persists`).
 
@@ -87,8 +87,8 @@ fn finish_resolve_and_merge() {
 ### Task 2: Color math and generators
 
 **Files:**
-- Create: `crates/mf-paint/src/color.rs`, `crates/mf-paint/src/generators.rs`
-- Modify: `crates/mf-paint/src/lib.rs` (`Evaluator::color` signature, `face_colors`)
+- Create: `crates/fm-paint/src/color.rs`, `crates/fm-paint/src/generators.rs`
+- Modify: `crates/fm-paint/src/lib.rs` (`Evaluator::color` signature, `face_colors`)
 
 **Interfaces:**
 - Consumes: Task 1 kinds.
@@ -133,17 +133,17 @@ Decisions the implementer cannot infer:
 #[test] fn color_shift_rotates_hue() { assert_eq!(shift(Rgba([255,0,0,255]), 120.0, 1.0), Rgba([0,255,0,255])); }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p mf-paint` → FAIL.
+- [ ] **Step 2: Run** `cargo test -p fm-paint` → FAIL.
 - [ ] **Step 3: Implement** the modules; update `Evaluator::color` callers (`bake`, `face_colors`) to pass the face normal (`mesh.face_normal(face)`).
-- [ ] **Step 4: Run** `cargo test -p mf-paint && cargo test --workspace` → PASS.
+- [ ] **Step 4: Run** `cargo test -p fm-paint && cargo test --workspace` → PASS.
 
 ---
 
 ### Task 3: Bake pipeline, variation and edges
 
 **Files:**
-- Create: `crates/mf-paint/src/edges.rs`, `crates/mf-paint/src/finish.rs`
-- Modify: `crates/mf-paint/src/lib.rs` (bake), `crates/mf-paint/Cargo.toml` (`rayon.workspace = true`)
+- Create: `crates/fm-paint/src/edges.rs`, `crates/fm-paint/src/finish.rs`
+- Modify: `crates/fm-paint/src/lib.rs` (bake), `crates/fm-paint/Cargo.toml` (`rayon.workspace = true`)
 
 **Interfaces:**
 - Consumes: Tasks 1-2.
@@ -166,7 +166,7 @@ Decisions:
 - Channel `Edges`: grey 128, mixed toward white by the highlight mask and toward black by the crease mask, ignoring strengths except that an edge counts only if its face's highlight or crease is above 0. Channel `Ao`: `255 * (1 - occlusion)`, with 255 where AO is off.
 - Thin band: texel density of a face = `res * sqrt(uv_area / world_area)` texels per meter. A face with highlight or crease above 0 and `width * density < 1.5` lists its node.
 
-- [ ] **Step 1: Write failing tests** in `crates/mf-paint/src/lib.rs` `mod tests` (helper: a unit cube with simple per-face UVs from the existing `object_with_plane` pattern, extended to a box with xatlas-free planar UVs per face)
+- [ ] **Step 1: Write failing tests** in `crates/fm-paint/src/lib.rs` `mod tests` (helper: a unit cube with simple per-face UVs from the existing `object_with_plane` pattern, extended to a box with xatlas-free planar UVs per face)
 
 ```rust
 #[test] fn defaults_bake_like_before() { /* finish = Finish::default() vs one with every strength 0 but other fields changed: identical bytes */ }
@@ -182,7 +182,7 @@ Decisions:
 #[test] fn thin_band_is_reported() { /* res 64, width 0.005 on a 2 m cube: thin_edge_nodes == [root name] */ }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p mf-paint` → FAIL.
+- [ ] **Step 2: Run** `cargo test -p fm-paint` → FAIL.
 - [ ] **Step 3: Implement** `edges.rs`, `finish.rs`, the two-pass `bake_channel` (the occlusion input is 0 until Task 4), and `thin_edge_nodes`.
 - [ ] **Step 4: Run** `cargo test --workspace` → PASS (m5 GLB/render equality included).
 
@@ -191,8 +191,8 @@ Decisions:
 ### Task 4: Ambient occlusion
 
 **Files:**
-- Create: `crates/mf-paint/src/ao.rs`
-- Modify: `crates/mf-scene/src/object.rs` (`ao_cache` field next to `bake_cache`), `crates/mf-paint/src/lib.rs` (feed occlusion)
+- Create: `crates/fm-paint/src/ao.rs`
+- Modify: `crates/fm-scene/src/object.rs` (`ao_cache` field next to `bake_cache`), `crates/fm-paint/src/lib.rs` (feed occlusion)
 
 **Interfaces:**
 - Consumes: Task 3 `Sample`, `bake_channel`.
@@ -216,17 +216,17 @@ Decisions:
 #[test] #[ignore] fn bake_budget() { /* 1024² crate, edges + variation < 1 s; with AO first bake < 3 s (release build); prints times */ }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p mf-paint` → FAIL.
+- [ ] **Step 2: Run** `cargo test -p fm-paint` → FAIL.
 - [ ] **Step 3: Implement** a BVH (median split on the longest axis, leaves of at most 4 triangles), Möller-Trumbore intersection, `occlusion`, and the cache.
-- [ ] **Step 4: Run** `cargo test --workspace` and `cargo test -p mf-paint --release -- --ignored bake_budget --nocapture` → PASS within budget. If AO misses 3 s, compute it at half resolution and upsample bilinearly (spec allows), and record that in D-notes (Task 8).
+- [ ] **Step 4: Run** `cargo test --workspace` and `cargo test -p fm-paint --release -- --ignored bake_budget --nocapture` → PASS within budget. If AO misses 3 s, compute it at half resolution and upsample bilinearly (spec allows), and record that in D-notes (Task 8).
 
 ---
 
 ### Task 5: Tools `paint_ramp`, `paint_pattern`, finish inheritance
 
 **Files:**
-- Modify: `crates/mf-tools/src/tools/paint.rs`
-- Create: `crates/mf-tools/tests/m8_hand_painted.rs`
+- Modify: `crates/fm-tools/src/tools/paint.rs`
+- Create: `crates/fm-tools/tests/m8_hand_painted.rs`
 
 **Interfaces:**
 - Consumes: Tasks 1-2.
@@ -251,16 +251,16 @@ Note: `PaintSpace`'s serde default is `World` (the gradient's). The new params n
 #[test] fn new_tools_need_texture_mode() { /* palette-mode object → ModeUnsupported */ }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p mf-tools --test m8_hand_painted` → FAIL.
+- [ ] **Step 2: Run** `cargo test -p fm-tools --test m8_hand_painted` → FAIL.
 - [ ] **Step 3: Implement** `assign_op`, the two tools, and their registration in `tools()`.
-- [ ] **Step 4: Run** `cargo test --workspace` → PASS except `docs` (TOOLS.md out of date, fixed in Task 8). Run `MESHFORGE_BLESS=1 cargo test -p mf-tools docs` now if that test blocks the run.
+- [ ] **Step 4: Run** `cargo test --workspace` → PASS except `docs` (TOOLS.md out of date, fixed in Task 8). Run `FORGERON_MCP_BLESS=1 cargo test -p fm-tools docs` now if that test blocks the run.
 
 ---
 
 ### Task 6: `set_finish`, warnings, mask previews
 
 **Files:**
-- Modify: `crates/mf-tools/src/tools/paint.rs`, `crates/mf-tools/tests/m8_hand_painted.rs`
+- Modify: `crates/fm-tools/src/tools/paint.rs`, `crates/fm-tools/tests/m8_hand_painted.rs`
 
 **Interfaces:**
 - Consumes: Tasks 1, 3, 4, 5 (`assign_op` grouping logic reused to split ops when attaching overrides).
@@ -293,8 +293,8 @@ Note: `PaintSpace`'s serde default is `World` (the gradient's). The new params n
 ### Task 7: `paint_material` presets
 
 **Files:**
-- Create: `crates/mf-tools/src/tools/presets.rs` (preset table, pure functions; `mod presets;` in `tools/mod.rs`)
-- Modify: `crates/mf-tools/src/tools/paint.rs` (tool), `crates/mf-tools/tests/m8_hand_painted.rs`
+- Create: `crates/fm-tools/src/tools/presets.rs` (preset table, pure functions; `mod presets;` in `tools/mod.rs`)
+- Modify: `crates/fm-tools/src/tools/paint.rs` (tool), `crates/fm-tools/tests/m8_hand_painted.rs`
 
 **Interfaces:**
 - Consumes: Tasks 5-6 (`assign_op`, override merge).
@@ -325,10 +325,10 @@ Colors derive from `base`: patterns `[shift(base, -4, 0.85), base, shift(base, 5
 ### Task 8: Golden, docs, final checks
 
 **Files:**
-- Modify: `crates/mf-tools/tests/m8_hand_painted.rs` (golden), `crates/mf-tools/tests/common/mod.rs` (`check_golden` helper copied from `crates/mf-render/tests/golden.rs::check`, same tolerance)
-- Create: `crates/mf-tools/tests/golden/hand_painted_crate.png` (blessed)
+- Modify: `crates/fm-tools/tests/m8_hand_painted.rs` (golden), `crates/fm-tools/tests/common/mod.rs` (`check_golden` helper copied from `crates/fm-render/tests/golden.rs::check`, same tolerance)
+- Create: `crates/fm-tools/tests/golden/hand_painted_crate.png` (blessed)
 - Modify: `docs/DECISIONS.md` (new `## M8` section, D70+), `docs/TOOLS.md` (regenerated), `README.md` status line (mention hand-painted finishes and presets), and the `set_paint_mode` description, which should list the new texture-mode tools
 
-- [ ] **Step 1:** Golden test `hand_painted_crate_golden`: a box crate, unwrapped, `paint_material wood_planks` on all faces and `stone_bricks` on the bottom; `render` of the six views (`render` tool image) compared with `check_golden`. Run once with `MESHFORGE_BLESS=1`, then **look at the PNG** (Read it). It must read as hand-painted: visible planks, light edges, darker creases and corners. Tune the preset values if it does not, then re-bless.
+- [ ] **Step 1:** Golden test `hand_painted_crate_golden`: a box crate, unwrapped, `paint_material wood_planks` on all faces and `stone_bricks` on the bottom; `render` of the six views (`render` tool image) compared with `check_golden`. Run once with `FORGERON_MCP_BLESS=1`, then **look at the PNG** (Read it). It must read as hand-painted: visible planks, light edges, darker creases and corners. Tune the preset values if it does not, then re-bless.
 - [ ] **Step 2:** Add D70+ to DECISIONS.md: data model (sparse overrides on ops, repaint inheritance), edge qualification, bake order and formulas, AO (BVH, 32 directions, cache key), patterns (projection), presets, format v3, and any budget fallback.
-- [ ] **Step 3:** `MESHFORGE_BLESS=1 cargo test -p mf-tools docs`, then `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` → all clean and green.
+- [ ] **Step 3:** `FORGERON_MCP_BLESS=1 cargo test -p fm-tools docs`, then `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` → all clean and green.

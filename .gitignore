@@ -1,4 +1,4 @@
 /target
-.meshforge/
+.forgeron-mcp/
 *.orig
 /tests/output/

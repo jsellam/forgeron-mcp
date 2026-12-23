@@ -454,6 +454,118 @@ dependencies = [
 ]
 
 [[package]]
+name = "fm-core"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "fm-export"
+version = "0.1.0"
+dependencies = [
+ "bevy_mikktspace",
+ "fm-core",
+ "glam",
+ "gltf",
+ "serde_json",
+]
+
+[[package]]
+name = "fm-paint"
+version = "0.1.0"
+dependencies = [
+ "fm-core",
+ "fm-scene",
+ "glam",
+ "png",
+ "rayon",
+ "schemars",
+ "serde",
+]
+
+[[package]]
+name = "fm-render"
+version = "0.1.0"
+dependencies = [
+ "fm-core",
+ "fontdue",
+ "glam",
+ "png",
+ "rayon",
+ "schemars",
+ "serde",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "fm-scene"
+version = "0.1.0"
+dependencies = [
+ "fm-core",
+ "glam",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fm-server"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "fm-scene",
+ "fm-tools",
+ "getrandom",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "fm-tools"
+version = "0.1.0"
+dependencies = [
+ "fm-core",
+ "fm-export",
+ "fm-paint",
+ "fm-render",
+ "fm-scene",
+ "fm-uv",
+ "glam",
+ "gltf",
+ "png",
+ "postcard",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fm-uv"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "fm-core",
+ "glam",
+ "rayon",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -479,6 +591,19 @@ checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
 dependencies = [
  "hashbrown 0.15.5",
  "ttf-parser",
+]
+
+[[package]]
+name = "forgeron-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "fm-server",
+ "fm-tools",
+ "rmcp",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -999,131 +1124,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "meshforge"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "clap",
- "mf-server",
- "mf-tools",
- "rmcp",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "mf-core"
-version = "0.1.0"
-dependencies = [
- "glam",
- "proptest",
- "schemars",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "mf-export"
-version = "0.1.0"
-dependencies = [
- "bevy_mikktspace",
- "glam",
- "gltf",
- "mf-core",
- "serde_json",
-]
-
-[[package]]
-name = "mf-paint"
-version = "0.1.0"
-dependencies = [
- "glam",
- "mf-core",
- "mf-scene",
- "png",
- "rayon",
- "schemars",
- "serde",
-]
-
-[[package]]
-name = "mf-render"
-version = "0.1.0"
-dependencies = [
- "fontdue",
- "glam",
- "mf-core",
- "png",
- "rayon",
- "schemars",
- "serde",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
-name = "mf-scene"
-version = "0.1.0"
-dependencies = [
- "glam",
- "mf-core",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "mf-server"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "getrandom",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "mf-scene",
- "mf-tools",
- "reqwest",
- "rmcp",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "mf-tools"
-version = "0.1.0"
-dependencies = [
- "glam",
- "gltf",
- "mf-core",
- "mf-export",
- "mf-paint",
- "mf-render",
- "mf-scene",
- "mf-uv",
- "png",
- "postcard",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "mf-uv"
-version = "0.1.0"
-dependencies = [
- "cc",
- "glam",
- "mf-core",
- "rayon",
-]
 
 [[package]]
 name = "miniz_oxide"
