@@ -15,8 +15,5 @@ targets = [
 ]
 install-path = "CARGO_HOME"
 install-updater = false
-# Custom job: npm launcher + per-platform packages (see npm/ and publish-npm.yml)
-publish-jobs = ["./publish-npm"]
-# release.yml is generated, then patched: dist 0.34.0 writes `uses: $/.github/workflows/...`
-# for custom jobs, which GitHub rejects; it must be `./.github/workflows/...` (see docs/DECISIONS.md D67).
+# release.yml was edited by hand (see docs/DECISIONS.md D67): don't let dist reject it.
 allow-dirty = ["ci"]

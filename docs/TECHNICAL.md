@@ -15,7 +15,6 @@ Agents create objects, place primitives, extrude / inset / bevel / loop-cut them
    curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jsellam/forgeron-mcp/releases/latest/download/forgeron-mcp-installer.sh | sh
    # Windows (PowerShell)
    powershell -ExecutionPolicy Bypass -c "irm https://github.com/jsellam/forgeron-mcp/releases/latest/download/forgeron-mcp-installer.ps1 | iex"
-   # or nothing to install, with Node.js 18+: use `npx -y forgeron-mcp` in place of `forgeron-mcp` below
    ```
 
    The installers put `forgeron-mcp` in `~/.cargo/bin` and add it to your PATH. Open a new terminal afterwards, then check with `forgeron-mcp --version`.
@@ -24,7 +23,6 @@ Agents create objects, place primitives, extrude / inset / bevel / loop-cut them
 
    ```sh
    claude mcp add forgeron-mcp -- forgeron-mcp mcp --project ~/my-assets
-   # or: claude mcp add forgeron-mcp -- npx -y forgeron-mcp mcp --project ~/my-assets
    ```
 
 3. Ask Claude: *"Use Forgeron MCP to model a low-poly wooden crate, render it, and export crate.glb."* The GLB ends up in `~/my-assets`.
@@ -63,7 +61,7 @@ Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), Wind
 { "mcpServers": { "forgeron-mcp": { "command": "forgeron-mcp", "args": ["mcp", "--project", "/path/to/project"] } } }
 ```
 
-With npx: `"command": "npx", "args": ["-y", "forgeron-mcp", "mcp", "--project", "/path/to/project"]`. On Windows, use the full path to the binary if the client does not see your PATH (`%USERPROFILE%\\.cargo\\bin\\forgeron-mcp.exe`).
+On Windows, use the full path to the binary if the client does not see your PATH (`%USERPROFILE%\\.cargo\\bin\\forgeron-mcp.exe`).
 
 VS Code (`.vscode/mcp.json`):
 

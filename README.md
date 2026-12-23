@@ -8,6 +8,18 @@ Got a game idea but no 3D artist? With Forgeron MCP, your AI agent (Claude Code,
 
 That's it. No modeling software to learn.
 
+## See what it can make
+
+These models were built and painted with Forgeron MCP. The views are rendered by the engine itself; only the backdrop and soft shadows were added for presentation.
+
+### Crystal bee
+
+![A low-poly armored bee with golden fittings and crystal wings, seen from four angles](docs/images/bee.png)
+
+### Flower pot
+
+![A low-poly terracotta pot with a sunflower, daisies and purple bellflowers, seen from four angles](docs/images/flower.png)
+
 ## Why try it
 
 - **Free.** Forgeron MCP is open source (MIT license). No subscription, no credits, no limit on the number of models. *(Your AI agent has its own pricing.)*
