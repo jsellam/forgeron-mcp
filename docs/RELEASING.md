@@ -23,4 +23,4 @@ dist build --artifacts=all --target aarch64-apple-darwin    # archives + install
 node npm/build-packages.mjs 0.1.0 <dir with forgeron-mcp-<target>/forgeron-mcp> /tmp/npm-out
 ```
 
-The Linux targets are static musl builds; on GitHub runners dist cross-compiles the arm64 one, and the vendored xatlas C++ must compile there (it is plain C++11 with no system dependencies).
+The Linux targets are glibc builds, each made natively on an Ubuntu 22.04 runner (x86_64 and arm64), so they need glibc 2.35 or newer.

@@ -29,7 +29,7 @@ Agents create objects, place primitives, extrude / inset / bevel / loop-cut them
 
 3. Ask Claude: *"Use Forgeron MCP to model a low-poly wooden crate, render it, and export crate.glb."* The GLB ends up in `~/my-assets`.
 
-Prebuilt binaries: macOS (Apple Silicon, Intel), Linux (x86_64, arm64, static musl), Windows (x86_64). Every release on GitHub also has archives with SHA-256 checksums.
+Prebuilt binaries: macOS (Apple Silicon, Intel), Linux (x86_64, arm64, glibc 2.35 or newer), Windows (x86_64). Every release on GitHub also has archives with SHA-256 checksums.
 
 ## Build from source
 
