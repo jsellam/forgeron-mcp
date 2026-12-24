@@ -5,6 +5,7 @@ use crate::object::NodeId;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// An RGBA8 color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -490,27 +491,26 @@ impl PaintData {
 
     /// The palette as an RGBA texture (see [`PALETTE_COLS`]).
     pub fn palette_texture(&self) -> Texture {
+        self.swatches(Rgba::UNPAINTED.0, |i| self.palette[i as usize].0)
+    }
+
+    /// A texture with the palette's layout: `entry` gives the pixel of each entry, and the
+    /// rest, unpainted cell included, is `unpainted`.
+    pub fn swatches(&self, unpainted: [u8; 4], entry: impl Fn(u16) -> [u8; 4]) -> Texture {
         let w = PALETTE_COLS * PALETTE_CELL;
         let h = ((PALETTE_ROWS + 1) * PALETTE_CELL).next_power_of_two();
         let mut t = Texture {
             width: w,
             height: h,
-            rgba: vec![Rgba::UNPAINTED.0; (w * h) as usize],
+            rgba: vec![unpainted; (w * h) as usize],
         };
-        for cell in 0..=UNPAINTED_CELL {
-            let c = if cell == UNPAINTED_CELL {
-                Rgba::UNPAINTED
-            } else {
-                match self.palette.get(cell as usize) {
-                    Some(c) => *c,
-                    None => continue,
-                }
-            };
+        for cell in 0..self.palette.len().min(PALETTE_MAX) as u32 {
+            let c = entry(cell as u16);
             let (cx, cy) = (cell % PALETTE_COLS, cell / PALETTE_COLS);
             for y in 0..PALETTE_CELL {
                 for x in 0..PALETTE_CELL {
                     let i = ((cy * PALETTE_CELL + y) * w + cx * PALETTE_CELL + x) as usize;
-                    t.rgba[i] = c.0;
+                    t.rgba[i] = c;
                 }
             }
         }
@@ -558,6 +558,44 @@ impl Texture {
             let bot = c[k] as f32 * (1.0 - fx) + d[k] as f32 * fx;
             (top * (1.0 - fy) + bot * fy).round() as u8
         })
+    }
+}
+
+/// The textures and factors of an object's material, as glTF defines them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapSet {
+    /// Base color, sRGB.
+    pub color: Arc<Texture>,
+    /// Tangent-space normals, green up.
+    pub normal: Option<Arc<Texture>>,
+    /// Occlusion in red, roughness in green, metallic in blue, linear. `None` when the
+    /// factors below say it all.
+    pub orm: Option<Arc<Texture>>,
+    /// Emitted light divided by `emissive_strength`, sRGB. `None` when nothing glows.
+    pub emissive: Option<Arc<Texture>>,
+    /// Whether the red of `orm` holds occlusion (it is white otherwise).
+    pub occlusion: bool,
+    /// Multiplies the blue of `orm`: 1 when there is an `orm`, else the value everywhere.
+    pub metallic: f32,
+    /// Multiplies the green of `orm`, as `metallic` does the blue.
+    pub roughness: f32,
+    /// At least 1.
+    pub emissive_strength: f32,
+}
+
+impl MapSet {
+    /// A color texture on the plain material: matte, no metal, no light.
+    pub fn plain(color: Arc<Texture>) -> MapSet {
+        MapSet {
+            color,
+            normal: None,
+            orm: None,
+            emissive: None,
+            occlusion: false,
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive_strength: 1.0,
+        }
     }
 }
 

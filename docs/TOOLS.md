@@ -1075,7 +1075,7 @@ No parameters.
 
 ### set_finish
 
-*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
+*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao", or "roughness", "metallic", "occlusion", "emissive". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1101,7 +1101,7 @@ No parameters.
 
 ### bake_texture
 
-*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
+*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `maps`, the textures made (with maps="pbr", a material that is the same everywhere needs none). Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1111,12 +1111,12 @@ No parameters.
 
 ### render_texture
 
-*read*. Show the object's texture as exported: the palette swatches (palette mode) or the baked texture with UV islands outlined (texture mode). Example: render_texture {"object":"house"}
+*read*. Show the object's texture as exported: the palette swatches (palette mode) or the baked texture with UV islands outlined (texture mode). With maps="pbr", `channel` shows the other maps. Example: render_texture {"object":"house"}; render_texture {"object":"house","channel":"roughness"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `channel` | "color" \| "edges" \| "ao" |  | `"color"` | "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode). |
+| `channel` | "color" \| "edges" \| "ao" \| "roughness" \| "metallic" \| "occlusion" \| "emissive" |  | `"color"` | "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion". In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao". |
 | `show_islands` | boolean |  | `true` | Outline UV islands (texture mode, default true). |
 
 ### paint_decal

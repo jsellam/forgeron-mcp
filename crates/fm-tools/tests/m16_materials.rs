@@ -871,3 +871,87 @@ fn material_values_are_checked() {
     );
     assert_eq!(state(&env), before);
 }
+
+#[test]
+fn bake_texture_lists_the_maps() {
+    let env = Env::new("m16-bake-maps");
+    let faces = textured_box(&env, "color");
+    let finish = |args: Value| {
+        let mut a = json!({"object": "box"});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        env.call("set_finish", a).json
+    };
+    let maps = || env.call("bake_texture", json!({"object": "box"})).json["maps"].clone();
+    // A uniform metal is two factors, and color maps have a single texture anyway.
+    finish(json!({"surface": {"metallic": 1, "roughness": 0.3}}));
+    assert_eq!(maps(), json!(["color"]));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "maps": "pbr"}),
+    );
+    assert_eq!(maps(), json!(["color"]));
+    finish(json!({
+        "selector": faces["top"],
+        "surface": {"metallic": 0, "emissive": "#FF0000"}
+    }));
+    assert_eq!(
+        maps(),
+        json!(["color", "occlusion_roughness_metallic", "emissive"])
+    );
+    // The warning on thin bands follows what these maps show: wear, not the highlight.
+    let r = finish(json!({"edges": {"highlight": 1, "width": 0.001}}));
+    assert!(
+        !r["warnings"].to_string().contains("texels"),
+        "{}",
+        r["warnings"]
+    );
+    let r = finish(json!({"edges": {"wear": 1}}));
+    assert!(r["warnings"].to_string().contains("texels"), "{r}");
+}
+
+#[test]
+fn render_texture_shows_the_material_channels() {
+    let env = Env::new("m16-channels");
+    unwrapped_box(&env, 1);
+    let args = |ch: &str| json!({"object": "box", "channel": ch, "show_islands": false});
+    // The pixel values of the image, without repeats.
+    let shown = |ch: &str| -> BTreeSet<[u8; 4]> {
+        let r = env.call("render_texture", args(ch));
+        assert_eq!(r.json["channel"], ch);
+        let image = fm_render::image::decode(&r.images[0].png).unwrap();
+        image.px.into_iter().collect()
+    };
+    let refused = |ch: &str, hint: &str| {
+        let e = env.err("render_texture", args(ch));
+        assert_eq!(e.code, ErrorCode::ModeUnsupported, "{ch}");
+        let given = e.hint.unwrap_or_default();
+        assert!(given.contains(hint), "{ch}: {given}");
+    };
+    let set = |mode: &str, maps: &str| {
+        let a = json!({"object": "box", "mode": mode, "maps": maps, "resolution": 64});
+        env.call("set_paint_mode", a);
+    };
+    let grey = |v: u8| [v, v, v, 255];
+    let all = ["roughness", "metallic", "occlusion", "emissive"];
+
+    env.call(
+        "set_palette_color",
+        json!({"object": "box", "color": "#C0C0C0", "metallic": 1, "roughness": 0.2, "emissive": "#00FF00"}),
+    );
+    paint(&env, json!({"all": true}), json!({"palette_index": 0}));
+    all.iter().for_each(|ch| refused(ch, "maps=\"pbr\""));
+    set("palette", "pbr");
+    refused("occlusion", "mode=\"texture\"");
+    assert_eq!(shown("roughness"), [grey(51)].into());
+    assert_eq!(shown("metallic"), [grey(255)].into());
+    assert_eq!(shown("emissive"), [grey(0), [0, 255, 0, 255]].into());
+
+    set("texture", "pbr");
+    assert_eq!(shown("roughness"), [grey(51)].into());
+    assert_eq!(shown("occlusion"), [grey(255)].into());
+    assert!(shown("emissive").contains(&[0, 255, 0, 255]));
+    set("texture", "color");
+    all.iter().for_each(|ch| refused(ch, "maps=\"pbr\""));
+}

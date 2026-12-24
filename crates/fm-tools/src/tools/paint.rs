@@ -14,7 +14,7 @@ use fm_core::selector::Selector;
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_paint::Channel;
 use fm_scene::paint::{
-    Finish, FinishOverride, Maps, PALETTE_MAX, PaintKind, PaintMode, PaintOp, PaintSpace,
+    Finish, FinishOverride, MapSet, Maps, PALETTE_MAX, PaintKind, PaintMode, PaintOp, PaintSpace,
     PatternKind, Rgba, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{NodeId, Object};
@@ -248,7 +248,7 @@ pub struct BakeParams {
 #[serde(deny_unknown_fields)]
 pub struct RenderTextureParams {
     pub object: String,
-    /// "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode).
+    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion". In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
     #[serde(default)]
     pub channel: Channel,
     /// Outline UV islands (texture mode, default true).
@@ -375,7 +375,7 @@ ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), 
 emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps=\"pbr\"; highlight and the shadow tints need maps=\"color\" (set_paint_mode): \
 a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets \
 the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps \
-overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\". \
+overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"emissive\". \
 Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}; \
 with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,\"roughness\":0.35},\"edges\":{\"round\":0.004}}",
             set_finish,
@@ -393,8 +393,8 @@ with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,
             "paint",
             Mutate,
             Object,
-            "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats. \
-Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
+            "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `maps`, \
+the textures made (with maps=\"pbr\", a material that is the same everywhere needs none). Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
             bake_texture,
         ),
         ToolSpec::new(
@@ -403,7 +403,8 @@ Optionally change resolution (64-4096, power of two) and padding_px (border dila
             Read,
             Object,
             "Show the object's texture as exported: the palette swatches (palette mode) or the baked texture with UV islands outlined \
-(texture mode). Example: render_texture {\"object\":\"house\"}",
+(texture mode). With maps=\"pbr\", `channel` shows the other maps. Example: render_texture {\"object\":\"house\"}; \
+render_texture {\"object\":\"house\",\"channel\":\"roughness\"}",
             render_texture,
         ),
     ]
@@ -1425,14 +1426,16 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
             Ok(())
         })?;
     }
-    let (tex, stats, version, padding) = ctx.engine.read(&p.object, |o| {
+    let (maps, stats, version, padding) = ctx.engine.read(&p.object, |o| {
         check(o)?;
-        let (t, s) = fm_paint::bake_with_stats(o);
-        Ok((t, s, o.version, o.state.paint.padding))
+        let (m, s) = fm_paint::bake_with_stats(o);
+        Ok((m, s, o.version, o.state.paint.padding))
     })?;
+    let tex = &maps.color;
     let total = (tex.width * tex.height) as f64;
     let mut m = resp(&p.object, None, version);
     m.insert("resolution".into(), json!(tex.width));
+    m.insert("maps".into(), json!(map_names(&maps)));
     m.insert("padding_px".into(), json!(padding));
     m.insert("faces_baked".into(), json!(stats.faces_baked));
     m.insert("faces_without_uvs".into(), json!(stats.faces_without_uvs));
@@ -1449,24 +1452,47 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
             json!("faces without UVs (often new faces from modeling) show unpainted: unwrap again"),
         );
     }
-    let preview = preview_image(&tex, None);
+    let preview = preview_image(tex, None);
     Ok(ToolOutput::json(Value::Object(m)).with_image(format!("{}-texture", p.object), preview))
+}
+
+/// The textures of a set, as tools name them.
+fn map_names(m: &MapSet) -> Vec<&'static str> {
+    [
+        ("color", true),
+        ("normal", m.normal.is_some()),
+        ("occlusion_roughness_metallic", m.orm.is_some()),
+        ("emissive", m.emissive.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, made)| made.then_some(name))
+    .collect()
+}
+
+/// Refuse a channel that the object's paint mode or maps do not have.
+fn check_channel(o: &Object, channel: Channel) -> ToolResult<()> {
+    match channel {
+        Channel::Color => Ok(()),
+        Channel::Edges | Channel::Ao => require_texture(o, "render_texture with a mask channel"),
+        _ if o.state.paint.maps == Maps::Color => Err(ToolError::new(
+            ErrorCode::ModeUnsupported,
+            format!(
+                "this channel needs maps=\"pbr\"; object '{}' has maps=\"color\"",
+                o.name
+            ),
+        )
+        .hint("call set_paint_mode with maps=\"pbr\"")),
+        // Every corner of a face shares one point of the palette texture.
+        Channel::Occlusion => require_texture(o, "render_texture with the occlusion channel"),
+        Channel::Roughness | Channel::Metallic | Channel::Emissive => Ok(()),
+    }
 }
 
 fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolOutput> {
     let (tex, mode, edges, version) = ctx.engine.read(&p.object, |o| {
         let mode = o.state.paint.mode;
-        if p.channel != Channel::Color {
-            require_texture(o, "render_texture with a mask channel")?;
-        }
-        let tex = match (mode, p.channel) {
-            (PaintMode::Palette, _) => Arc::new(o.state.paint.palette_texture()),
-            (PaintMode::Texture, Channel::Color) => fm_paint::baked(o),
-            (PaintMode::Texture, ch) => {
-                let pd = &o.state.paint;
-                Arc::new(fm_paint::bake_channel(o, pd.resolution, pd.padding, ch).0)
-            }
-        };
+        check_channel(o, p.channel)?;
+        let tex = fm_paint::channel_texture(o, p.channel);
         let edges = (mode == PaintMode::Texture && p.show_islands).then(|| island_edges(o));
         Ok((tex, mode, edges, o.version))
     })?;

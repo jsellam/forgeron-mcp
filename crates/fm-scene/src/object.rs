@@ -133,9 +133,9 @@ pub struct Object {
     /// Last time the owner touched the object (for expiry).
     #[serde(skip)]
     pub owner_seen: Option<std::time::Instant>,
-    /// Baked texture for the current version (texture mode), computed lazily.
+    /// Baked maps of the current version (texture mode), computed lazily.
     #[serde(skip)]
-    pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::Texture>)>>>,
+    pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::MapSet>)>>>,
     /// Ambient occlusion per texel, keyed by a hash of what it depends on (geometry,
     /// UVs, transforms, resolution, AO radii), so repainting does not recompute it.
     #[serde(skip)]
@@ -182,7 +182,7 @@ impl Object {
     }
 
     /// A private copy to try edits on: same content and version, no owner and no undo stack.
-    /// The baked texture is not shared, since the copy's versions mean something else.
+    /// The baked maps are not shared, since the copy's versions mean something else.
     pub fn scratch(&self) -> Object {
         let mut o = self.clone();
         o.owner = None;

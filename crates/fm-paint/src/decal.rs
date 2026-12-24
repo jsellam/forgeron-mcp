@@ -1,6 +1,7 @@
 //! Evaluation of decals: signed distances of their shapes, antialiased over the paint.
 
 use crate::color;
+use crate::material::Surface;
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
 use fm_scene::paint::Rgba;
 use fm_scene::{MeshId, Object};
@@ -164,6 +165,36 @@ impl<'a> Decals<'a> {
     /// `texel` is the size of a texel in meters.
     pub fn apply(&self, base: Rgba, p: Vec3, n: Vec3, texel: f32) -> Rgba {
         let mut c = base;
+        self.each_shape(p, n, texel, |d, i, xy| {
+            let s = &d.decal.shapes[i];
+            if let Some(f) = &s.fill {
+                let a = d.coverage(i, xy, texel) * s.opacity;
+                if a > 0.0 {
+                    c = over(c, fill(f, d.at(s, xy)), a);
+                }
+            }
+        });
+        c
+    }
+
+    /// Same for the material: `base` with the material of the drawings over it.
+    pub fn apply_surface(&self, base: Surface, p: Vec3, n: Vec3, texel: f32) -> Surface {
+        let mut c = base;
+        self.each_shape(p, n, texel, |d, i, xy| {
+            let s = &d.decal.shapes[i];
+            if !s.surface.is_empty() {
+                let a = d.coverage(i, xy, texel) * s.opacity;
+                if a > 0.0 {
+                    c = c.cover(&s.surface, a);
+                }
+            }
+        });
+        c
+    }
+
+    /// Call `f` for each shape, in order, of the drawings that reach this point: the
+    /// placement, the shape's index and the point in the drawing.
+    fn each_shape(&self, p: Vec3, n: Vec3, texel: f32, mut f: impl FnMut(&Placed, usize, Vec2)) {
         for d in &self.0 {
             let q = d.to_decal.transform_point3(p);
             let xy = q.truncate();
@@ -175,17 +206,10 @@ impl<'a> Decals<'a> {
             {
                 continue;
             }
-            for (i, s) in d.decal.shapes.iter().enumerate() {
-                let Some(f) = &s.fill else {
-                    continue;
-                };
-                let a = d.coverage(i, xy, texel) * s.opacity;
-                if a > 0.0 {
-                    c = over(c, fill(f, d.at(s, xy)), a);
-                }
+            for i in 0..d.decal.shapes.len() {
+                f(d, i, xy);
             }
         }
-        c
     }
 }
 
