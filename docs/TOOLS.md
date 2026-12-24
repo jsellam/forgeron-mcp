@@ -1230,7 +1230,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents only with tangents=true, for a normal map added later). Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents only with tangents=true, for a normal map added later). With maps="pbr" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written. Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1243,7 +1243,7 @@ No parameters.
 
 ### export_scene_glb
 
-*read*. Export several objects into one .glb, side by side along +X as top-level nodes. Example: export_scene_glb {"path":"exports/all.glb"}
+*read*. Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, as export_glb writes them. Example: export_scene_glb {"path":"exports/all.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

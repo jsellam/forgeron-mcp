@@ -4,17 +4,19 @@ use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{FaceId, ToolError, ToolResult};
-use fm_export::{ExportMaterial, ExportMesh, ExportNode, ExportScene, TextureFilter, write_glb};
-use fm_scene::paint::PaintMode;
+use fm_export::{
+    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, TextureFilter,
+    write_glb,
+};
+use fm_scene::paint::{Maps, PaintMode};
 use fm_scene::{MeshId, NodeId, Object, PaintData};
 use glam::{Vec2, Vec3};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +74,8 @@ pub fn tools() -> Vec<ToolSpec> {
             Read,
             Object,
             "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
-(tangents only with tangents=true, for a normal map added later). Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+(tangents only with tangents=true, for a normal map added later). With maps=\"pbr\" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive \
+maps that are used. `textures` lists the images written. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
         ToolSpec::new(
@@ -80,7 +83,7 @@ pub fn tools() -> Vec<ToolSpec> {
             "export",
             Read,
             Server,
-            "Export several objects into one .glb, side by side along +X as top-level nodes. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
+            "Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, as export_glb writes them. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
             export_scene_glb,
         ),
     ]
@@ -234,7 +237,7 @@ fn do_export(
     filter: FilterParam,
     side_by_side: bool,
     tangents: bool,
-) -> ToolResult<(Vec<u8>, fm_export::ExportStats)> {
+) -> ToolResult<(Vec<u8>, ExportStats)> {
     let mut nodes = Vec::new();
     let mut meshes: Vec<(MeshId, &Object)> = Vec::new();
     let mut mesh_index = BTreeMap::new();
@@ -253,21 +256,30 @@ fn do_export(
     } else {
         TextureFilter::Linear
     };
-    // One material per object, with its palette or baked texture (§12).
+    // One material per object, with its palette or baked textures (§12).
     let mut materials = Vec::new();
     let mut texel0 = Vec::new();
     for o in objs {
-        let (tex, palette) = match o.state.paint.mode {
-            PaintMode::Palette => (Arc::new(o.state.paint.palette_texture()), true),
-            PaintMode::Texture => (fm_paint::baked(o), false),
-        };
+        let maps = fm_paint::baked_maps(o);
+        let tex = &maps.color;
         texel0.push(Vec2::new(0.5 / tex.width as f32, 0.5 / tex.height as f32));
+        let png = |t: &Option<_>| t.as_deref().map(fm_paint::encode_png);
+        let pbr = (o.state.paint.maps == Maps::Pbr).then(|| ExportPbr {
+            normal_png: png(&maps.normal),
+            orm_png: png(&maps.orm),
+            emissive_png: png(&maps.emissive),
+            occlusion: maps.occlusion,
+            metallic: maps.metallic,
+            roughness: maps.roughness,
+            emissive_strength: maps.emissive_strength,
+        });
         materials.push(ExportMaterial {
             name: o.name.clone(),
             base_color_factor: [1.0; 4],
-            base_color_png: Some(fm_paint::encode_png(&tex)),
+            base_color_png: Some(fm_paint::encode_png(tex)),
             filter,
-            mipmaps: !palette,
+            mipmaps: o.state.paint.mode != PaintMode::Palette,
+            pbr,
         });
     }
     let obj_index = |o: &Object| objs.iter().position(|x| std::ptr::eq(*x, o)).unwrap_or(0);
@@ -317,6 +329,15 @@ fn do_export(
     Ok(write_glb(&scene))
 }
 
+/// The `textures` of an export's response: every image embedded in the file.
+fn textures(stats: &ExportStats) -> Value {
+    stats
+        .textures
+        .iter()
+        .map(|t| json!({ "name": t.name, "width": t.width, "height": t.height, "bytes": t.bytes }))
+        .collect()
+}
+
 fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
     let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
     let (bytes, stats, version) = ctx.engine.read(&p.object, |o| {
@@ -333,6 +354,7 @@ fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
     Ok(ToolOutput::json(json!({
         "object": p.object, "version": version, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "vertices": stats.vertices, "triangles": stats.triangles,
+        "textures": textures(&stats),
     })))
 }
 
@@ -360,6 +382,7 @@ fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolO
     Ok(ToolOutput::json(json!({
         "objects": names, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "triangles": stats.triangles,
+        "textures": textures(&stats),
     })))
 }
 

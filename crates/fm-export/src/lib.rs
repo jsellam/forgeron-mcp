@@ -48,6 +48,36 @@ pub struct ExportMaterial {
     /// Allow mipmapped minification (linear filter only). Off for palette textures,
     /// whose 4 px cells would bleed into each other at lower mip levels.
     pub mipmaps: bool,
+    /// The maps of a material lit by the engine. `None`: a matte material, the color alone.
+    pub pbr: Option<ExportPbr>,
+}
+
+/// What a material has besides its base color. Its textures are sampled like the color.
+pub struct ExportPbr {
+    /// Tangent-space normals, green up.
+    pub normal_png: Option<Vec<u8>>,
+    /// Occlusion in red, roughness in green, metallic in blue.
+    pub orm_png: Option<Vec<u8>>,
+    /// Emitted light divided by `emissive_strength`; `None`: nothing glows.
+    pub emissive_png: Option<Vec<u8>>,
+    /// Whether the red of `orm_png` holds occlusion.
+    pub occlusion: bool,
+    /// Multiplies the blue of `orm_png`, or is the value everywhere without one.
+    pub metallic: f32,
+    /// As `metallic`, for the green.
+    pub roughness: f32,
+    /// Written only with an emissive texture, and only above 1.
+    pub emissive_strength: f32,
+}
+
+/// An image embedded in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureStat {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Size of the PNG.
+    pub bytes: usize,
 }
 
 pub struct ExportScene<'a> {
@@ -68,8 +98,11 @@ pub struct ExportStats {
     pub vertices: usize,
     pub triangles: usize,
     pub bytes: usize,
+    /// In the order of the file's images.
+    pub textures: Vec<TextureStat>,
 }
 
+#[derive(Default)]
 struct Bin {
     data: Vec<u8>,
     views: Vec<Value>,
@@ -251,6 +284,101 @@ pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
     g
 }
 
+/// The images of the file with their textures and samplers.
+#[derive(Default)]
+struct Textures {
+    images: Vec<Value>,
+    samplers: Vec<Value>,
+    textures: Vec<Value>,
+    stats: Vec<TextureStat>,
+}
+
+impl Textures {
+    /// Embed `png` and return the `textureInfo` that points to it.
+    fn add(&mut self, bin: &mut Bin, name: String, png: &[u8], m: &ExportMaterial) -> Value {
+        let view = bin.view(png, None);
+        let sampler = match m.filter {
+            TextureFilter::Linear => {
+                let min = if m.mipmaps { 9987 } else { 9729 };
+                json!({ "magFilter": 9729, "minFilter": min, "wrapS": 33071, "wrapT": 33071 })
+            }
+            TextureFilter::Nearest => {
+                json!({ "magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071 })
+            }
+        };
+        let si = self
+            .samplers
+            .iter()
+            .position(|s| *s == sampler)
+            .unwrap_or_else(|| {
+                self.samplers.push(sampler);
+                self.samplers.len() - 1
+            });
+        self.images
+            .push(json!({ "bufferView": view, "mimeType": "image/png", "name": name }));
+        self.textures
+            .push(json!({ "source": self.images.len() - 1, "sampler": si }));
+        let (width, height) = png_size(png);
+        self.stats.push(TextureStat {
+            name,
+            width,
+            height,
+            bytes: png.len(),
+        });
+        json!({ "index": self.textures.len() - 1, "texCoord": 0 })
+    }
+}
+
+/// Width and height from the header chunk, which starts every PNG.
+fn png_size(png: &[u8]) -> (u32, u32) {
+    let at = |i: usize| {
+        png.get(i..i + 4)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    (at(16), at(20))
+}
+
+/// The glTF material of `m`, embedding its textures.
+fn material(m: &ExportMaterial, bin: &mut Bin, textures: &mut Textures) -> Value {
+    let mut material = json!({
+        "name": m.name,
+        "pbrMetallicRoughness": { "baseColorFactor": m.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
+    });
+    if let Some(png) = &m.base_color_png {
+        material["pbrMetallicRoughness"]["baseColorTexture"] =
+            textures.add(bin, m.name.clone(), png, m);
+    }
+    let Some(pbr) = &m.pbr else {
+        return material;
+    };
+    // Tells the viewer which materials to light with an environment.
+    material["extras"] = json!({ "maps": "pbr" });
+    material["pbrMetallicRoughness"]["metallicFactor"] = json!(pbr.metallic);
+    material["pbrMetallicRoughness"]["roughnessFactor"] = json!(pbr.roughness);
+    if let Some(png) = &pbr.normal_png {
+        material["normalTexture"] = textures.add(bin, format!("{}_normal", m.name), png, m);
+    }
+    if let Some(png) = &pbr.orm_png {
+        let info = textures.add(bin, format!("{}_orm", m.name), png, m);
+        if pbr.occlusion {
+            material["occlusionTexture"] = info.clone();
+        }
+        material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = info;
+    }
+    if let Some(png) = &pbr.emissive_png {
+        material["emissiveTexture"] = textures.add(bin, format!("{}_emissive", m.name), png, m);
+        material["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+        if pbr.emissive_strength > 1.0 {
+            material["extensions"] =
+                json!({ EMISSIVE_STRENGTH: { "emissiveStrength": pbr.emissive_strength } });
+        }
+    }
+    material
+}
+
+/// Lets emitted light exceed 1. Viewers without it show the glow dimmer, so it is never required.
+const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
+
 /// Write a GLB file.
 pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
     let mut bin = Bin {
@@ -311,42 +439,24 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
         "scene": 0,
         "scenes": [{ "nodes": scene.roots }],
     });
-    let mut materials = Vec::new();
-    let (mut images, mut samplers, mut textures) = (Vec::new(), Vec::new(), Vec::new());
-    for m in &scene.materials {
-        let mut material = json!({
-            "name": m.name,
-            "pbrMetallicRoughness": { "baseColorFactor": m.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
-        });
-        if let Some(png) = &m.base_color_png {
-            let view = bin.view(png, None);
-            let sampler = match m.filter {
-                TextureFilter::Linear => {
-                    let min = if m.mipmaps { 9987 } else { 9729 };
-                    json!({ "magFilter": 9729, "minFilter": min, "wrapS": 33071, "wrapT": 33071 })
-                }
-                TextureFilter::Nearest => {
-                    json!({ "magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071 })
-                }
-            };
-            let si = samplers
-                .iter()
-                .position(|s| *s == sampler)
-                .unwrap_or_else(|| {
-                    samplers.push(sampler);
-                    samplers.len() - 1
-                });
-            images.push(json!({ "bufferView": view, "mimeType": "image/png", "name": m.name }));
-            textures.push(json!({ "source": images.len() - 1, "sampler": si }));
-            material["pbrMetallicRoughness"]["baseColorTexture"] =
-                json!({ "index": textures.len() - 1, "texCoord": 0 });
-        }
-        materials.push(material);
+    let mut textures = Textures::default();
+    let materials: Vec<Value> = scene
+        .materials
+        .iter()
+        .map(|m| material(m, &mut bin, &mut textures))
+        .collect();
+    if !textures.images.is_empty() {
+        root["images"] = json!(textures.images);
+        root["samplers"] = json!(textures.samplers);
+        root["textures"] = json!(textures.textures);
     }
-    if !images.is_empty() {
-        root["images"] = json!(images);
-        root["samplers"] = json!(samplers);
-        root["textures"] = json!(textures);
+    stats.textures = textures.stats;
+    if !meshes.is_empty()
+        && materials
+            .iter()
+            .any(|m| m["extensions"].get(EMISSIVE_STRENGTH).is_some())
+    {
+        root["extensionsUsed"] = json!([EMISSIVE_STRENGTH]);
     }
     let nodes: Vec<Value> = scene
         .nodes
@@ -469,6 +579,7 @@ mod tests {
                 base_color_png: None,
                 filter: TextureFilter::Linear,
                 mipmaps: true,
+                pbr: None,
             }],
             tangents: false,
         };
@@ -491,5 +602,68 @@ mod tests {
         // flat box: 6 faces x 4 corners
         assert_eq!(reader.read_positions().unwrap().count(), 24);
         assert_eq!(reader.read_indices().unwrap().into_u32().count(), 36);
+    }
+
+    /// The header of a PNG of this size: all the writer reads of an image.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(width.to_be_bytes());
+        png.extend(height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn a_normal_map_is_written_and_occlusion_only_when_baked() {
+        let mut body = Mesh::new();
+        create_box(&mut body, Mat4::IDENTITY, [1.0; 3], [1, 1, 1]).unwrap();
+        let scene = ExportScene {
+            generator: "test".into(),
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            meshes: vec![ExportMesh {
+                name: "body".into(),
+                mesh: &body,
+                uv: None,
+                color: None,
+                material: 0,
+            }],
+            materials: vec![ExportMaterial {
+                name: "m".into(),
+                base_color_factor: [1.0; 4],
+                base_color_png: Some(png_header(64, 32)),
+                filter: TextureFilter::Linear,
+                mipmaps: true,
+                pbr: Some(ExportPbr {
+                    normal_png: Some(png_header(16, 8)),
+                    orm_png: Some(png_header(4, 4)),
+                    emissive_png: None,
+                    occlusion: false,
+                    metallic: 1.0,
+                    roughness: 1.0,
+                    emissive_strength: 3.0,
+                }),
+            }],
+            tangents: false,
+        };
+        let (bytes, stats) = write_glb(&scene);
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+        let names: Vec<_> = stats
+            .textures
+            .iter()
+            .map(|t| (t.name.as_str(), t.width, t.height))
+            .collect();
+        assert_eq!(names, [("m", 64, 32), ("m_normal", 16, 8), ("m_orm", 4, 4)]);
+        assert_eq!(doc.get("extensionsUsed"), None);
+        let material = &doc["materials"][0];
+        assert_eq!(
+            material["normalTexture"],
+            json!({ "index": 1, "texCoord": 0 })
+        );
+        assert_eq!(material.get("occlusionTexture"), None);
+        // No emissive map: no emissive field, whatever the strength.
+        for field in ["emissiveTexture", "emissiveFactor", "extensions"] {
+            assert_eq!(material.get(field), None, "{field}");
+        }
     }
 }

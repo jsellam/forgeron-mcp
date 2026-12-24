@@ -1034,6 +1034,255 @@ fn a_glowing_shape_exports_emissive() {
     assert_eq!(maps.emissive_strength, 4.0);
     let (inside, outside) = inside_and_outside(&env, top, maps.emissive.as_ref().unwrap());
     assert_eq!((inside, outside), ([0, 255, 0, 255], [0, 0, 0, 255]));
+
+    let glb = export(
+        &env,
+        "export_glb",
+        json!({"object": "box", "path": "glow.glb"}),
+    );
+    let material = &glb.json["materials"][0];
+    assert_eq!(material["emissiveFactor"], json!([1.0, 1.0, 1.0]));
+    assert_eq!(strength(material), Some(4.0));
+    let emissive = glb.pixels(&material["emissiveTexture"]);
+    assert!(emissive == bytes(maps.emissive.as_ref().unwrap()));
+}
+
+/// An exported GLB: the response of the tool, the JSON chunk and the whole file.
+struct Glb {
+    answer: Value,
+    json: Value,
+    file: Vec<u8>,
+}
+
+impl Glb {
+    /// The index of the image that `info` (a textureInfo of the JSON chunk) points to.
+    fn image(&self, info: &Value) -> usize {
+        assert_eq!(info["texCoord"].as_u64().unwrap_or(0), 0, "{info}");
+        let texture = &self.json["textures"][info["index"].as_u64().unwrap() as usize];
+        texture["source"].as_u64().unwrap() as usize
+    }
+
+    /// The RGBA pixels of the image of `info`, read with the `gltf` crate.
+    fn pixels(&self, info: &Value) -> Vec<u8> {
+        let (_, _, images) = gltf::import_slice(&self.file).expect("valid glb");
+        let image = &images[self.image(info)];
+        assert_eq!(image.format, gltf::image::Format::R8G8B8A8);
+        image.pixels.clone()
+    }
+
+    /// The names of the images, after checking that `textures` of the response lists each
+    /// of them with its size.
+    fn listed(&self) -> Vec<String> {
+        let (_, _, images) = gltf::import_slice(&self.file).expect("valid glb");
+        let listed = self.answer["textures"].as_array().unwrap();
+        assert_eq!(listed.len(), images.len(), "{}", self.answer);
+        let mut names = Vec::new();
+        for (i, (t, image)) in listed.iter().zip(&images).enumerate() {
+            let entry = &self.json["images"][i];
+            let view = entry["bufferView"].as_u64().unwrap() as usize;
+            let want = json!({
+                "name": entry["name"], "width": image.width, "height": image.height,
+                "bytes": self.json["bufferViews"][view]["byteLength"],
+            });
+            assert_eq!(*t, want);
+            names.push(t["name"].as_str().unwrap().to_string());
+        }
+        names
+    }
+}
+
+fn export(env: &Env, tool: &str, args: Value) -> Glb {
+    let answer = env.call(tool, args.clone()).json;
+    let path = env
+        .engine
+        .project_dir()
+        .join(args["path"].as_str().unwrap());
+    let file = std::fs::read(path).unwrap();
+    Glb {
+        answer,
+        json: glb_chunks(&file).0,
+        file,
+    }
+}
+
+fn bytes(t: &Texture) -> Vec<u8> {
+    t.rgba.iter().flatten().copied().collect()
+}
+
+fn strength(material: &Value) -> Option<f64> {
+    material["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64()
+}
+
+/// A crate "box" in texture mode with maps="pbr": metal, a recess that AO darkens and a
+/// front face that glows with `glow` as its strength.
+fn glowing_metal_crate(env: &Env, glow: f32) {
+    env.call("create_object", json!({"object": "box"}));
+    let b = env.call("create_box", json!({"object": "box", "size": [1, 1, 1]}));
+    let faces = b.json["faces"].clone();
+    env.call(
+        "inset",
+        json!({"object": "box", "selector": faces["top"], "thickness": 0.2, "depth": -0.3}),
+    );
+    env.call("unwrap", json!({"object": "box", "method": "box"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 64, "maps": "pbr"}),
+    );
+    paint(env, json!({"all": true}), json!({"color": "#808080"}));
+    env.call(
+        "set_finish",
+        json!({"object": "box", "surface": {"metallic": 1, "roughness": 0.4}, "ao": {"strength": 1}}),
+    );
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": faces["front"],
+               "surface": {"emissive": "#FF8000", "emissive_strength": glow}}),
+    );
+}
+
+#[test]
+fn pbr_maps_are_exported() {
+    let env = Env::new("m16-export-maps");
+    glowing_metal_crate(&env, 4.0);
+    let maps = maps_of(&env);
+    assert!(maps.occlusion && maps.orm.is_some() && maps.emissive.is_some());
+    let glb = export(
+        &env,
+        "export_glb",
+        json!({"object": "box", "path": "box.glb"}),
+    );
+
+    let material = &glb.json["materials"][0];
+    let pbr = &material["pbrMetallicRoughness"];
+    assert_eq!(material["extras"], json!({"maps": "pbr"}));
+    assert_eq!(pbr["metallicFactor"], 1.0);
+    assert_eq!(pbr["roughnessFactor"], 1.0);
+    let orm = &pbr["metallicRoughnessTexture"];
+    assert_eq!(material["occlusionTexture"]["index"], orm["index"]);
+    assert_eq!(material["emissiveFactor"], json!([1.0, 1.0, 1.0]));
+    assert_eq!(strength(material), Some(4.0));
+    assert_eq!(material.get("normalTexture"), None);
+    assert_eq!(
+        glb.json["extensionsUsed"],
+        json!(["KHR_materials_emissive_strength"])
+    );
+    assert_eq!(glb.json.get("extensionsRequired"), None);
+
+    assert!(glb.pixels(&pbr["baseColorTexture"]) == bytes(&maps.color));
+    assert!(glb.pixels(orm) == bytes(maps.orm.as_ref().unwrap()));
+    assert!(glb.pixels(&material["emissiveTexture"]) == bytes(maps.emissive.as_ref().unwrap()));
+
+    assert_eq!(glb.listed(), ["box", "box_orm", "box_emissive"]);
+    assert_eq!(glb.json["samplers"].as_array().unwrap().len(), 1);
+    for t in glb.json["textures"].as_array().unwrap() {
+        assert_eq!(t["sampler"], 0);
+    }
+}
+
+#[test]
+fn a_dim_glow_needs_no_extension() {
+    let env = Env::new("m16-export-dim");
+    glowing_metal_crate(&env, 1.0);
+    let glb = export(
+        &env,
+        "export_glb",
+        json!({"object": "box", "path": "box.glb"}),
+    );
+    let material = &glb.json["materials"][0];
+    assert_eq!(material["emissiveFactor"], json!([1.0, 1.0, 1.0]));
+    assert!(material.get("emissiveTexture").is_some());
+    assert_eq!(material.get("extensions"), None);
+    assert_eq!(glb.json.get("extensionsUsed"), None);
+}
+
+#[test]
+fn a_uniform_material_is_factors_and_each_object_keeps_its_own() {
+    let env = Env::new("m16-export-uniform");
+    textured_box(&env, "pbr");
+    env.call("create_object", json!({"object": "plain"}));
+    env.call("create_box", json!({"object": "plain", "size": [1, 1, 1]}));
+
+    // Nothing but the defaults: no map, and still a pbr material.
+    let glb = export(
+        &env,
+        "export_glb",
+        json!({"object": "box", "path": "box.glb"}),
+    );
+    assert_eq!(glb.json["materials"][0]["extras"], json!({"maps": "pbr"}));
+
+    env.call(
+        "set_finish",
+        json!({"object": "box", "surface": {"metallic": 1, "roughness": 0.25}}),
+    );
+    let glb = export(&env, "export_scene_glb", json!({"path": "all.glb"}));
+    assert_eq!(glb.listed(), ["box", "plain"]);
+    let materials = glb.json["materials"].as_array().unwrap();
+    let [metal, plain] = &materials[..] else {
+        panic!("two materials: {materials:?}");
+    };
+    assert_eq!(
+        (&metal["name"], &plain["name"]),
+        (&json!("box"), &json!("plain"))
+    );
+    assert_eq!(metal["pbrMetallicRoughness"]["metallicFactor"], 1.0);
+    assert_eq!(metal["pbrMetallicRoughness"]["roughnessFactor"], 0.25);
+    assert_eq!(metal["extras"], json!({"maps": "pbr"}));
+    assert_eq!(plain["pbrMetallicRoughness"]["metallicFactor"], 0.0);
+    assert_eq!(plain["pbrMetallicRoughness"]["roughnessFactor"], 1.0);
+    assert_eq!(plain.get("extras"), None);
+    for m in [metal, plain] {
+        assert_eq!(
+            m["pbrMetallicRoughness"].get("metallicRoughnessTexture"),
+            None
+        );
+        for field in [
+            "occlusionTexture",
+            "emissiveTexture",
+            "emissiveFactor",
+            "extensions",
+        ] {
+            assert_eq!(m.get(field), None, "{field}");
+        }
+    }
+}
+
+#[test]
+fn palette_maps_are_exported_like_the_swatches() {
+    let env = Env::new("m16-export-palette");
+    unwrapped_box(&env, 1);
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "palette", "maps": "pbr"}),
+    );
+    env.call(
+        "set_palette_color",
+        json!({"object": "box", "color": "#C0C0C0", "metallic": 1, "roughness": 0.2,
+               "emissive": "#00FF00"}),
+    );
+    paint(&env, json!({"all": true}), json!({"palette_index": 0}));
+    // A face without paint keeps the matte material, so the factors alone cannot say it.
+    env.call(
+        "create_box",
+        json!({"object": "box", "size": [1, 1, 1], "center": [2, 0, 0]}),
+    );
+    let maps = maps_of(&env);
+    let glb = export(
+        &env,
+        "export_glb",
+        json!({"object": "box", "path": "box.glb"}),
+    );
+
+    let material = &glb.json["materials"][0];
+    let orm = &material["pbrMetallicRoughness"]["metallicRoughnessTexture"];
+    assert_eq!(material.get("occlusionTexture"), None);
+    assert!(glb.pixels(orm) == bytes(maps.orm.as_ref().unwrap()));
+    assert!(glb.pixels(&material["emissiveTexture"]) == bytes(maps.emissive.as_ref().unwrap()));
+    assert_eq!(glb.listed(), ["box", "box_orm", "box_emissive"]);
+    // Swatches are not mipmapped, the other maps no more than the color.
+    assert_eq!(
+        glb.json["samplers"],
+        json!([{"magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071}])
+    );
 }
 
 #[test]
