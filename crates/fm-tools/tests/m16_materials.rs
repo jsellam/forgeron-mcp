@@ -27,10 +27,10 @@ fn fixture(v: u32) -> Object {
     fm_tools::store::decode(&bytes, &name).unwrap()
 }
 
-/// Compare the baked texture with `golden/m16_v<v>.png`. Texel by texel, within 1 per
+/// Compare the baked texture with `golden/<reference>.png`. Texel by texel, within 1 per
 /// channel (libm differs per OS): `check_golden` is far too tolerant for this.
-fn assert_bake_is_recorded(o: &Object, v: u32) {
-    let name = format!("golden/m16_v{v}.png");
+fn assert_bake_is_recorded(o: &Object, reference: &str) {
+    let name = format!("golden/{reference}.png");
     let want = fm_render::image::decode(&recorded(&name)).unwrap();
     let got = fm_paint::baked(o);
     assert_eq!((got.width, got.height), (want.w, want.h), "{name}: size");
@@ -49,23 +49,44 @@ fn assert_bake_is_recorded(o: &Object, v: u32) {
     );
 }
 
-/// The JSON chunk of a GLB file.
-fn gltf_json(glb: &[u8]) -> Value {
+/// The JSON and binary chunks of a GLB file.
+fn glb_chunks(glb: &[u8]) -> (Value, &[u8]) {
     let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-    serde_json::from_slice(&glb[20..20 + len]).unwrap()
+    // 12 bytes of header, then each chunk behind 8 bytes of length and type.
+    let (json, rest) = glb[20..].split_at(len);
+    (serde_json::from_slice(json).unwrap(), &rest[8..])
 }
 
 #[test]
 fn color_maps_are_unchanged() {
     let o = fixture(4);
-    assert_bake_is_recorded(&o, 4);
+    assert_bake_is_recorded(&o, "m16_v4");
+    let baked = fm_paint::baked(&o);
 
     let env = Env::new("m16-color");
     env.engine.insert_object_quiet(o).unwrap();
     env.call("export_glb", json!({"object": "old", "path": "old.glb"}));
-    let doc = gltf_json(&std::fs::read(env.engine.project_dir().join("old.glb")).unwrap());
+    let glb = std::fs::read(env.engine.project_dir().join("old.glb")).unwrap();
+    let (doc, bin) = glb_chunks(&glb);
     let materials: Value = serde_json::from_slice(&recorded("fixtures/v4_materials.json")).unwrap();
     assert_eq!(doc["materials"], materials);
+    assert_eq!(doc.get("extensionsUsed"), None);
+    for m in doc["materials"].as_array().unwrap() {
+        assert_eq!(m.get("extras"), None);
+    }
+    for list in ["images", "textures", "samplers"] {
+        assert_eq!(doc[list].as_array().unwrap().len(), 1, "{list}");
+    }
+    assert_eq!(
+        doc["samplers"][0],
+        json!({"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071})
+    );
+    let view = &doc["bufferViews"][doc["images"][0]["bufferView"].as_u64().unwrap() as usize];
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let end = start + view["byteLength"].as_u64().unwrap() as usize;
+    let image = fm_render::image::decode(&bin[start..end]).unwrap();
+    assert_eq!((image.w, image.h), (baked.width, baked.height));
+    assert!(image.px == baked.rgba, "the embedded PNG is not the bake");
     let primitives: Vec<&Value> = doc["meshes"]
         .as_array()
         .unwrap()
@@ -85,12 +106,17 @@ fn version_3_and_4_files_load_with_their_checkpoints() {
     for v in [3, 4] {
         let o = fixture(v);
         assert_eq!(o.face_count(), FACES, "version {v}");
-        assert_bake_is_recorded(&o, v);
+        assert_bake_is_recorded(&o, &format!("m16_v{v}"));
 
         let env = Env::new(&format!("m16-load-v{v}"));
         env.engine.insert_object_quiet(o).unwrap();
         env.call("rollback", json!({"object": "old", "name": "before"}));
-        let faces = env.engine.read("old", |o| Ok(o.face_count())).unwrap();
-        assert_eq!(faces, FACES_BEFORE, "version {v}");
+        env.engine
+            .read("old", |o| {
+                assert_eq!(o.face_count(), FACES_BEFORE, "version {v}");
+                assert_bake_is_recorded(o, &format!("m16_v{v}_before"));
+                Ok(())
+            })
+            .unwrap();
     }
 }
