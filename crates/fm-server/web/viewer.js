@@ -24,6 +24,26 @@ const VIEW_MODES = {
   'Wireframe': 'wire',
   'Polygon edges': 'edges',
 };
+// Views of one map of the materials, unlit: what to show of a material, as a texture or, without
+// one, as a value. `data` marks numbers, which are shown without any color conversion, and
+// `channel` the one component to show as grey.
+const MAP_VIEWS = {
+  'map-color': (m) => ({ map: m.map, value: m.color }),
+  'map-normal': (m) => ({ map: m.normalMap, value: new THREE.Color(128 / 255, 128 / 255, 1), data: true }),
+  'map-roughness': (m) => ({ map: m.roughnessMap, value: new THREE.Color().setScalar(m.roughness), data: true, channel: 1 }),
+  'map-metallic': (m) => ({ map: m.metalnessMap, value: new THREE.Color().setScalar(m.metalness), data: true, channel: 2 }),
+  'map-occlusion': (m) => ({ map: m.aoMap, value: new THREE.Color(1, 1, 1), data: true, channel: 0 }),
+  'map-emissive': (m) => ({ map: m.emissiveMap, value: m.emissive }),
+};
+const MAP_MODES = {
+  'Base color': 'map-color',
+  'Normal': 'map-normal',
+  'Roughness': 'map-roughness',
+  'Metallic': 'map-metallic',
+  'Occlusion': 'map-occlusion',
+  'Emissive': 'map-emissive',
+};
+const ENVIRONMENTS = { 'Studio': 'studio', 'Outdoor': 'outdoor' };
 const TONE_MAPPINGS = {
   'Neutral': THREE.NeutralToneMapping,
   'AgX': THREE.AgXToneMapping,
@@ -55,6 +75,12 @@ const DEFAULTS = {
   sunElevation: 50,
   exposure: 1.0,
   toneMapping: 'Neutral',
+
+  // Objects with maps "pbr" only: the others keep the light above.
+  pbrEnvironment: 'studio',
+  pbrEnvIntensity: 0.7,
+  pbrEnvRotation: 0,
+  bakedAO: null, // null: follows SSAO, see bakedAO below
 
   shadows: true,
   shadowSoftness: 3,
@@ -109,7 +135,40 @@ controls.dampingFactor = 0.08;
 controls.screenSpacePanning = true;
 controls.autoRotateSpeed = 1.5;
 
-const envMap = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envMap = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+// A clear day: blue sky, bright haze around the sun and along the horizon, darker ground. The
+// line of the horizon is what makes metal read as metal. The sun itself is the page's sun light.
+let outdoorMap = null; // made at its first use
+function outdoorEnvironment() {
+  if (outdoorMap) return outdoorMap;
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(10, 64, 32), new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    vertexShader: `
+      varying vec3 dir;
+      void main() {
+        dir = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec3 dir;
+      void main() {
+        vec3 d = normalize(dir);
+        vec3 sky = mix(vec3(1.75, 1.8, 1.85), vec3(0.42, 0.6, 0.95), pow(max(d.y, 0.0), 0.45));
+        float toSun = max(dot(d, normalize(vec3(0.5, 0.55, 0.65))), 0.0);
+        sky += vec3(1.0, 0.86, 0.66) * (1.2 * pow(toSun, 8.0) + 8.0 * pow(toSun, 120.0));
+        vec3 ground = mix(vec3(0.36, 0.33, 0.28), vec3(0.6, 0.54, 0.46), sqrt(max(-d.y, 0.0)));
+        gl_FragColor = vec4(mix(ground, sky, smoothstep(-0.02, 0.02, d.y)), 1.0);
+      }`,
+  }));
+  const world = new THREE.Scene();
+  world.add(sky);
+  outdoorMap = pmrem.fromScene(world).texture;
+  sky.geometry.dispose();
+  sky.material.dispose();
+  return outdoorMap;
+}
 
 const hemi = new THREE.HemisphereLight();
 scene.add(hemi);
@@ -166,9 +225,42 @@ function applyLighting() {
   hemi.groundColor.set(settings.bounceColor);
   sun.intensity = settings.sunIntensity;
   sun.color.set(settings.sunColor);
-  renderer.toneMapping = TONE_MAPPINGS[settings.toneMapping] ?? THREE.NeutralToneMapping;
   renderer.toneMappingExposure = settings.exposure;
+  applyEffects();
+  applyPbr();
   placeSun();
+}
+
+// Effects over the whole image. A view of a map shows its values as they are: none there.
+function applyEffects() {
+  const raw = settings.view in MAP_VIEWS;
+  renderer.toneMapping = raw ? THREE.NoToneMapping
+    : TONE_MAPPINGS[settings.toneMapping] ?? THREE.NeutralToneMapping;
+  gtao.enabled = settings.ao && !raw;
+}
+
+// Strength of the baked occlusion. Until the person sets it, it is weaker while SSAO darkens
+// the same places.
+const bakedAO = {
+  get value() { return settings.bakedAO ?? (settings.ao ? 0.5 : 1); },
+  set value(v) { settings.bakedAO = v; },
+};
+
+const isPbr = (material) => material.userData.maps === 'pbr';
+
+// Metal needs something to reflect. A material's own envMap, its intensity and its rotation
+// replace those of the scene, so objects without PBR maps keep the light they always had.
+function applyPbr() {
+  if (!model) return;
+  model.traverse((o) => {
+    const m = o.userData.material;
+    if (!m || !isPbr(m)) return;
+    m.envMap = !settings.environment ? null
+      : settings.pbrEnvironment === 'outdoor' ? outdoorEnvironment() : envMap;
+    m.envMapIntensity = settings.pbrEnvIntensity;
+    m.envMapRotation.y = THREE.MathUtils.degToRad(settings.pbrEnvRotation);
+    m.aoMapIntensity = bakedAO.value;
+  });
 }
 
 function placeSun() {
@@ -190,7 +282,8 @@ function applyShadows() {
     renderer.shadowMap.type = type;
     shadowTypeApplied = type;
     scene.traverse((o) => {
-      if (o.material) for (const m of [].concat(o.material)) m.needsUpdate = true;
+      // The model's own materials too: a view mode may have taken their place.
+      for (const m of new Set([o.material, o.userData.material].flat())) if (m) m.needsUpdate = true;
     });
     resetShadowMap();
   }
@@ -240,7 +333,9 @@ function applyGround() {
 }
 
 function applyAO() {
-  gtao.enabled = settings.ao;
+  applyEffects();
+  applyPbr();
+  bakedAOCtrl.updateDisplay();
   gtao.blendIntensity = settings.aoIntensity;
   gtao.output = settings.aoOnly ? GTAOPass.OUTPUT.Denoise : GTAOPass.OUTPUT.Default;
   gtao.updateGtaoMaterial({
@@ -252,18 +347,65 @@ function applyAO() {
   });
 }
 
+// The material of `mesh` in a view of a map; one per mesh, reused by the other views.
+function mapMaterial(mesh, view) {
+  const ud = mesh.userData;
+  const source = ud.material;
+  const { map, value, data = false, channel = -1 } = view(source);
+  ud.unlit ??= new THREE.ShaderMaterial({
+    uniforms: {
+      map: { value: null }, hasMap: { value: false }, value: { value: null },
+      data: { value: false }, channel: { value: -1 },
+    },
+    vertexShader: `
+      varying vec2 vMapUv;
+      void main() {
+        vMapUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    // The last pass encodes the whole image as sRGB, which gives colors their stored values
+    // back. Numbers are decoded here, for the same result.
+    fragmentShader: `
+      uniform sampler2D map;
+      uniform bool hasMap;
+      uniform vec3 value;
+      uniform bool data;
+      uniform int channel;
+      varying vec2 vMapUv;
+      void main() {
+        vec3 c = hasMap ? texture2D(map, vMapUv).rgb : value;
+        if (channel >= 0) c = vec3(channel == 0 ? c.r : channel == 1 ? c.g : c.b);
+        if (data) c = sRGBTransferEOTF(vec4(c, 1.0)).rgb;
+        gl_FragColor = vec4(c, 1.0);
+      }`,
+    side: source.side,
+    polygonOffset: true,
+    polygonOffsetFactor: source.polygonOffsetFactor,
+    polygonOffsetUnits: source.polygonOffsetUnits,
+  });
+  const u = ud.unlit.uniforms;
+  u.map.value = map;
+  u.hasMap.value = Boolean(map);
+  u.value.value = value;
+  u.data.value = data;
+  u.channel.value = channel;
+  return ud.unlit;
+}
+
 function applyView() {
   const mode = settings.view;
+  const mapView = MAP_VIEWS[mode];
+  applyEffects();
   // Dark lines over the shaded model, light ones when they are drawn alone.
   lineMaterial.color.set(mode.startsWith('shaded') ? settings.lineColor : settings.wireColor);
   if (!model) return;
   const lines = mode === 'shaded-wire' || mode === 'wire' ? 'wire'
     : mode === 'shaded-edges' || mode === 'edges' ? 'edges' : null;
-  const solid = mode.startsWith('shaded');
+  const solid = mode.startsWith('shaded') || Boolean(mapView);
   model.traverse((o) => {
     if (!o.isMesh || o.userData.overlay) return;
     const ud = o.userData;
-    o.material = solid ? ud.material : hiddenMaterial;
+    o.material = mapView ? mapMaterial(o, mapView) : solid ? ud.material : hiddenMaterial;
     o.castShadow = solid;
     for (const kind of ['wire', 'edges']) {
       if (kind === lines && !ud[kind]) {
@@ -291,6 +433,7 @@ function applyAll() {
 // ------------------------------------------------------------------ model
 
 const loader = new GLTFLoader();
+const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
 const stats = { faces: 0, triangles: 0, vertices: 0, meshes: 0, materials: 0 };
 let loadedKey = null; // what is on screen: objects with their version and revision
 let loading = false;
@@ -303,7 +446,9 @@ function disposeModel() {
     if (o.geometry) o.geometry.dispose();
     const ud = o.userData;
     for (const kind of ['wire', 'edges']) if (ud[kind]) ud[kind].geometry.dispose();
+    ud.unlit?.dispose();
     for (const m of [].concat(ud.material ?? [])) {
+      m.envMap = null; // shared by every model
       for (const v of Object.values(m)) if (v && v.isTexture) v.dispose();
       m.dispose();
     }
@@ -350,6 +495,10 @@ async function loadModel(key) {
         m.polygonOffset = true;
         m.polygonOffsetFactor = 1;
         m.polygonOffsetUnits = 1;
+        // Keep fine maps sharp at grazing angles.
+        if (isPbr(m)) {
+          for (const v of Object.values(m)) if (v && v.isTexture) v.anisotropy = maxAnisotropy;
+        }
       }
       o.userData.material = o.material;
       const g = o.geometry;
@@ -787,7 +936,7 @@ fModel.add({ reload: () => { loadedKey = null; sync(true); } }, 'reload').name('
 fModel.add({ shot: screenshot }, 'shot').name('Save screenshot');
 
 const fView = gui.addFolder('View');
-const viewCtrl = fView.add(settings, 'view', VIEW_MODES).name('Mode  (W)').onChange(onChange(applyView));
+const viewCtrl = fView.add(settings, 'view', { ...VIEW_MODES, ...MAP_MODES }).name('Mode  (W)').onChange(onChange(applyView));
 fView.addColor(settings, 'lineColor').name('Lines over shading').onChange(onChange(applyView));
 fView.addColor(settings, 'wireColor').name('Lines alone').onChange(onChange(applyView));
 fView.addColor(settings, 'background').name('Background').onChange(onChange(applyLighting));
@@ -805,6 +954,12 @@ fLight.add(settings, 'environment').name('Environment light').onChange(onChange(
 fLight.add(settings, 'envIntensity', 0, 3, 0.05).name('Environment intensity').onChange(onChange(applyLighting));
 fLight.add(settings, 'exposure', 0.1, 3, 0.05).name('Exposure').onChange(onChange(applyLighting));
 fLight.add(settings, 'toneMapping', Object.keys(TONE_MAPPINGS)).name('Tone mapping').onChange(onChange(applyLighting));
+
+const fPbr = gui.addFolder('PBR objects');
+fPbr.add(settings, 'pbrEnvironment', ENVIRONMENTS).name('Environment').onChange(onChange(applyPbr));
+fPbr.add(settings, 'pbrEnvIntensity', 0, 3, 0.05).name('Intensity').onChange(onChange(applyPbr));
+fPbr.add(settings, 'pbrEnvRotation', -180, 180, 1).name('Rotation °').onChange(onChange(applyPbr));
+const bakedAOCtrl = fPbr.add(bakedAO, 'value', 0, 1, 0.01).name('Baked occlusion').onChange(onChange(applyPbr));
 
 const fShadow = gui.addFolder('Cast shadow');
 fShadow.add(settings, 'shadows').name('Enabled').onChange(onChange(applyShadows));
@@ -847,7 +1002,7 @@ window.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'f' || e.key === 'F') frameModel();
   if (e.key === 'w' || e.key === 'W') {
-    const modes = Object.values(VIEW_MODES);
+    const modes = Object.values(VIEW_MODES); // from a view of a map, back to the first
     settings.view = modes[(modes.indexOf(settings.view) + 1) % modes.length];
     viewCtrl.updateDisplay();
     applyView();

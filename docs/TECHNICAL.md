@@ -111,7 +111,7 @@ forgeron-mcp preview house                    # opens a three.js viewer in your 
 forgeron-mcp preview --open false             # only print the URL
 ```
 
-The page shows the model as `export_glb` would write it and follows every edit as it is made, so you can watch an agent work. The parts an edit changed light up for a moment, and a list at the bottom left names the latest edits (tool, object, parts, version; click one to show its object); both can be turned off in the panel. The camera follows the model as it grows until you move it, then stays where you put it, even when the object is deleted and built again; `F` hands it back. Drag to orbit, right-drag to pan, scroll to zoom, `F` frames the model, `W` cycles the view modes (shaded, shaded with wireframe or polygon edges, wireframe, edges). The side panel sets the sun, sky and environment light, exposure and tone mapping, the cast shadow, the ground (solid, shadow only, none), SSAO (GTAO) and the grid; settings are remembered by the browser. The corner shows faces, triangles, vertices, and draw calls for the model and for the whole frame. Agents open the same page with the `preview` MCP tool.
+The page shows the model as `export_glb` would write it and follows every edit as it is made, so you can watch an agent work. The parts an edit changed light up for a moment, and a list at the bottom left names the latest edits (tool, object, parts, version; click one to show its object); both can be turned off in the panel. The camera follows the model as it grows until you move it, then stays where you put it, even when the object is deleted and built again; `F` hands it back. Drag to orbit, right-drag to pan, scroll to zoom, `F` frames the model, `W` cycles the view modes (shaded, shaded with wireframe or polygon edges, wireframe, edges). The list of modes in the panel also shows one map at a time, unlit and with its stored values: base color, normal, roughness, metallic, occlusion, emissive; an object without that map shows the value it has instead. The side panel sets the sun, sky and environment light, exposure and tone mapping, the cast shadow, the ground (solid, shadow only, none), SSAO (GTAO) and the grid; settings are remembered by the browser. Objects with `maps: "pbr"` have their own environment to reflect (a studio or an outdoor sky, both drawn by the page), with its rotation and intensity, and a strength for their baked occlusion, which is 0.5 while SSAO is on and 1 otherwise until you set it. Other objects keep the same light whatever these settings. The corner shows faces, triangles, vertices, and draw calls for the model and for the whole frame. Agents open the same page with the `preview` MCP tool.
 
 The viewer is served by the daemon on `127.0.0.1` under a random path, read-only, and only answers requests addressed to the loopback host. Its address is kept in `.forgeron-mcp/preview.json`, so a page left open reconnects by itself when the daemon restarts. three.js is loaded from the jsDelivr CDN (pinned to 0.187.0), so the page needs internet access. Set `FORGERON_MCP_NO_BROWSER=1` to never launch a browser.
 
@@ -182,6 +182,16 @@ render_texture {"object":"house"}
 ```
 
 Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the texture automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG.
+
+**Materials.** By default an object has one color texture, with edges and shadows painted into it, on a matte material. `maps: "pbr"` makes it out of metal, varnish, stone or light instead, in either paint mode:
+
+```text
+set_paint_mode {"object":"house","mode":"texture","maps":"pbr"}
+set_finish     {"object":"house","selector":{"group":"gutter"},"surface":{"metallic":1,"roughness":0.35}}
+set_finish     {"object":"house","edges":{"wear":0.4,"wear_metallic":1},"ao":{"strength":0.6}}
+```
+
+The GLB then also holds what the object uses of a metallic-roughness texture, an occlusion map (in the red channel of the same image) and an emissive map; a value that is the same everywhere is written as a number. Switching `maps` loses no setting.
 
 ## Conventions
 
