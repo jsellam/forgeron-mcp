@@ -411,11 +411,15 @@ mod tests {
         o.state.paint.finish.surface.roughness = 0.0;
         // The noise belongs to the metal, not to what fills the joints.
         o.state.paint.finish.surface.roughness_variation = 0.5;
+        o.state.paint.finish.surface.emissive = Rgba([255, 0, 0, 255]);
         let m = baked_maps(&o);
         let (f, orm) = (top(&o), m.orm.as_ref().unwrap());
         let (gap, cell) = (Vec3::new(0.0, 1.0, 0.25), Vec3::new(0.25, 1.0, 0.25));
         assert_eq!(texel(&o, orm, f, gap), MATTE);
         assert_eq!(texel(&o, orm, f, cell)[2], 255);
+        let glow = m.emissive.as_ref().unwrap();
+        assert_eq!(texel(&o, glow, f, gap), DARK, "nor do they glow");
+        assert_eq!(texel(&o, glow, f, cell), [255, 0, 0, 255]);
         assert_eq!(texel(&o, &m.color, f, gap), gap_color.0);
         assert_eq!(texel(&o, &m.color, f, cell), GREY);
     }

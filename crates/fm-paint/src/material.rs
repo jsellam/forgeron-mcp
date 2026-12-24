@@ -17,7 +17,7 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// Unpainted faces, and texels that show none.
+    /// Unpainted faces, joints of patterns, and texels that show no face.
     pub const MATTE: Surface = Surface {
         metallic: 0.0,
         roughness: 1.0,
@@ -143,14 +143,15 @@ pub(crate) fn lit(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, ao: f32) -> Lit {
     }
 }
 
-/// The surface the finish gives at world point `p`, before decals and wear. What fills a
-/// `joint` is neither metal nor glossy, whatever the finish.
+/// The surface the finish gives at world point `p`, before decals and wear. A `joint` is
+/// filled with another material: no metal, gloss or light, whatever the finish.
 fn base(f: &Finish, joint: bool, p: Vec3) -> Surface {
+    if joint {
+        return Surface::MATTE;
+    }
     let mut s = Surface::new(&f.surface);
     let v = f.surface.roughness_variation;
-    if joint {
-        (s.metallic, s.roughness) = (0.0, 1.0);
-    } else if v > 0.0 {
+    if v > 0.0 {
         let n = fbm(p / f.variation.scale.max(1e-4), 41) * 2.0 - 1.0;
         s.roughness = (s.roughness + v * n).clamp(0.0, 1.0);
     }
