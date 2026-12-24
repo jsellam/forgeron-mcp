@@ -1061,7 +1061,7 @@ No parameters.
 
 ### paint_material
 
-*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. It replaces the material the faces had (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
+*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

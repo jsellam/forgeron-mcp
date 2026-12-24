@@ -5,8 +5,8 @@ use super::paint::parse_color;
 use fm_core::selector::Selector;
 use fm_core::{ToolError, ToolResult};
 use fm_scene::paint::{
-    AoOverride, BevelCurve, EdgeOverride, Falloff, Finish, FinishOverride, Maps, ReliefOverride,
-    Rgba, SurfaceFinish, SurfaceOverride, VariationOverride,
+    AoOverride, BevelCurve, EdgeFinish, EdgeOverride, Falloff, Finish, FinishOverride, Maps,
+    ReliefOverride, Rgba, SurfaceFinish, SurfaceOverride, VariationOverride,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -380,33 +380,83 @@ pub(super) fn palette_material(s: &SurfaceFinish) -> SurfaceOverride {
     }
 }
 
+/// Write the plain value of the listed fields that `$set` leaves unset and where the object's
+/// default `$object` is another one: unset, they would follow the object.
+macro_rules! shield {
+    ($set:expr, $object:expr, $plain:expr, $($field:ident),+ $(,)?) => {
+        $(if $set.$field.is_none() && $object.$field != $plain.$field {
+            $set.$field = Some($plain.$field);
+        })+
+    };
+}
+
+/// Keep the object's current default surface from showing through an override. Fields where
+/// that default is plain stay unset.
+fn shield_surface(s: &mut SurfaceOverride, object: &SurfaceFinish) {
+    let plain = SurfaceFinish::default();
+    shield!(
+        s,
+        object,
+        plain,
+        metallic,
+        roughness,
+        roughness_variation,
+        emissive,
+        emissive_strength,
+    );
+}
+
+/// Same for every material setting of an override. The others keep following the object.
+pub(super) fn shield_material(o: &mut FinishOverride, object: &Finish) {
+    let plain = Finish::default();
+    shield_surface(&mut o.surface, &object.surface);
+    shield!(
+        o.relief,
+        object.relief,
+        plain.relief,
+        joint,
+        bevel,
+        bevel_curve,
+        grain,
+        grain_scale,
+        cavity,
+    );
+    shield!(
+        o.edges,
+        object.edges,
+        plain.edges,
+        wear,
+        wear_tint,
+        wear_metallic,
+        wear_roughness,
+        round,
+    );
+}
+
 /// The surface override that gives faces the material of a palette entry (`None` when it has
-/// none), on an object with these default surface settings. An unset field would follow the
-/// object: where its default is not the plain value, the plain value is written.
+/// none), on an object with these default surface settings.
 pub(super) fn entry_surface(
     entry: Option<&SurfaceOverride>,
     object: &SurfaceFinish,
 ) -> SurfaceOverride {
-    fn plain<T: PartialEq>(set: Option<T>, plain: T, object: T) -> Option<T> {
-        set.or((object != plain).then_some(plain))
-    }
-    let e = entry.copied().unwrap_or_default();
-    let d = SurfaceFinish::default();
-    SurfaceOverride {
-        metallic: plain(e.metallic, d.metallic, object.metallic),
-        roughness: plain(e.roughness, d.roughness, object.roughness),
-        roughness_variation: plain(
-            e.roughness_variation,
-            d.roughness_variation,
-            object.roughness_variation,
-        ),
-        emissive: plain(e.emissive, d.emissive, object.emissive),
-        emissive_strength: plain(
-            e.emissive_strength,
-            d.emissive_strength,
-            object.emissive_strength,
-        ),
-    }
+    let mut s = entry.copied().unwrap_or_default();
+    shield_surface(&mut s, object);
+    s
+}
+
+/// Whether the material settings of a resolved finish (surface, relief, wear, rounding)
+/// differ from the plain ones.
+pub(super) fn has_material(f: &Finish) -> bool {
+    let plain = Finish::default();
+    let edges = EdgeFinish {
+        wear: f.edges.wear,
+        wear_tint: f.edges.wear_tint,
+        wear_metallic: f.edges.wear_metallic,
+        wear_roughness: f.edges.wear_roughness,
+        round: f.edges.round,
+        ..plain.edges
+    };
+    (f.surface, f.relief, edges) != (plain.surface, plain.relief, plain.edges)
 }
 
 /// Whether nothing shows this setting with these maps.
@@ -422,21 +472,32 @@ fn unused(maps: Maps, sec: &str, field: &str) -> bool {
     }
 }
 
+/// The settings of `ov` that have no effect with `maps`, as (section, field).
+pub(super) fn unused_fields(
+    maps: Maps,
+    ov: &FinishOverride,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    set_fields(ov).filter(move |(sec, field)| unused(maps, sec, field))
+}
+
 /// The warning for settings of `ov` that have no effect with `maps`. It names them and the
 /// `maps` value that shows them.
 pub(super) fn unused_warning(maps: Maps, ov: &FinishOverride) -> Option<String> {
-    let fields: Vec<String> = set_fields(ov)
-        .filter(|(sec, field)| unused(maps, sec, field))
-        .map(|(sec, field)| format!("{sec}.{field}"))
-        .collect();
+    let names = unused_fields(maps, ov).map(|(sec, field)| format!("{sec}.{field}"));
+    names_warning(maps, &names.collect::<Vec<_>>())
+}
+
+/// The same warning for settings already named as the tool's caller knows them.
+pub(super) fn names_warning<S: AsRef<str>>(maps: Maps, names: &[S]) -> Option<String> {
     let (now, other) = match maps {
         Maps::Color => ("color", "pbr"),
         Maps::Pbr => ("pbr", "color"),
     };
-    (!fields.is_empty()).then(|| {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    (!names.is_empty()).then(|| {
         format!(
             "stored, but without effect while maps=\"{now}\": {}; set_paint_mode with maps=\"{other}\" shows them",
-            fields.join(", ")
+            names.join(", ")
         )
     })
 }

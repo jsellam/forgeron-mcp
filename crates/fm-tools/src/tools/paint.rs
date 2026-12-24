@@ -2,8 +2,9 @@
 
 use super::common::*;
 use super::finish::{
-    SetFinishParams, SurfaceParam, entry_surface, finish_json, material_json, opt_color,
-    override_json, palette_material, r3, unused_warning,
+    SetFinishParams, SurfaceParam, entry_surface, finish_json, has_material, material_json,
+    names_warning, opt_color, override_json, palette_material, r3, shield_material, unused_fields,
+    unused_warning,
 };
 use super::uv::AxisParam;
 use crate::context::ToolContext;
@@ -14,7 +15,7 @@ use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_paint::Channel;
 use fm_scene::paint::{
     Finish, FinishOverride, Maps, PALETTE_MAX, PaintKind, PaintMode, PaintOp, PaintSpace,
-    PatternKind, Rgba, SurfaceOverride, Texture,
+    PatternKind, Rgba, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{NodeId, Object};
 use glam::{Vec2, Vec3};
@@ -360,7 +361,7 @@ space=\"world\". Example: paint_pattern {\"object\":\"crate\",\"selector\":{\"al
             Object,
             "Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, \
 creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors \
-it, `scale` resizes it. It replaces the material the faces had (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
+it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
 set_finish. Example: paint_material {\"object\":\"crate\",\"selector\":{\"all\":true},\"preset\":\"wood_planks\",\"base\":\"#8B5A2B\"}",
             paint_material,
         ),
@@ -565,7 +566,7 @@ fn retarget(
 struct Painted {
     /// Other nodes sharing the mesh.
     instances: Vec<String>,
-    /// Whether a painted face kept material settings it had.
+    /// Whether a painted face shows a material it had before, its own or the object's.
     kept_material: bool,
 }
 
@@ -578,20 +579,22 @@ fn assign_op(
     op: PaintOp,
     surface: Option<SurfaceOverride>,
 ) -> ToolResult<Painted> {
-    let kept = |old: Option<&PaintOp>| {
-        let mut finish = old.map(|x| x.finish).unwrap_or_default();
-        if surface.is_some() {
-            finish.surface = SurfaceOverride::default();
-        }
-        finish
-    };
     let mesh = o.require_mesh(node)?;
+    let paint = &o.state.paint;
     let kept_material = faces.iter().any(|&f| {
         let slot = mesh.face(f).and_then(|x| x.paint);
-        kept(slot.and_then(|s| o.state.paint.ops.get(s as usize))).has_material()
+        let old = slot.and_then(|s| paint.ops.get(s as usize));
+        // Resolved: the material may be the object's, or be cancelled on these faces.
+        let mut kept = paint
+            .finish
+            .resolve(&old.map(|x| x.finish).unwrap_or_default());
+        if surface.is_some() {
+            kept.surface = SurfaceFinish::default();
+        }
+        has_material(&kept)
     });
     let instances = retarget(o, node, faces, |old| {
-        let mut finish = kept(old);
+        let mut finish = old.map(|x| x.finish).unwrap_or_default();
         if let Some(s) = surface {
             finish.surface = s;
         }
@@ -964,9 +967,10 @@ fn set_palette_color(ctx: &ToolContext, p: SetPaletteColorParams) -> ToolResult<
             )),
         );
     }
-    if let Some(w) = unused_warning(maps, &ov) {
-        // This tool has the fields of the section at its top level.
-        m.insert("warnings".into(), json!([w.replace("surface.", "")]));
+    // This tool has the fields of the section at its top level.
+    let unused: Vec<&str> = unused_fields(maps, &ov).map(|(_, field)| field).collect();
+    if let Some(w) = names_warning(maps, &unused) {
+        m.insert("warnings".into(), json!([w]));
     }
     Ok(ToolOutput::json(Value::Object(m)))
 }
@@ -1279,10 +1283,12 @@ fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolO
         require_texture(o, "paint_material")?;
         let id = o.resolve_node(p.node.as_deref())?;
         let faces = select(o, id, &p.selector)?;
+        let object = o.state.paint.finish;
         let instances = retarget(o, id, &faces, |old| {
             let mut finish = old.map(|x| x.finish).unwrap_or_default();
             finish.clear_material();
             finish.merge(&ov);
+            shield_material(&mut finish, &object);
             PaintOp {
                 node: Some(id),
                 kind: k.clone(),

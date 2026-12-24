@@ -501,6 +501,79 @@ fn a_new_color_keeps_the_metal_and_a_preset_replaces_it() {
 }
 
 #[test]
+fn kept_material_counts_the_defaults_of_the_object() {
+    let env = Env::new("m16-kept-defaults");
+    let faces = textured_box(&env, "pbr");
+    let finish = |args: Value| {
+        let mut a = args;
+        a["object"] = json!("box");
+        env.call("set_finish", a);
+    };
+    finish(json!({"surface": {"metallic": 1}}));
+    let r = paint(&env, faces["front"].clone(), json!({"color": "#6B4A30"}));
+    assert_eq!(r["kept_material"], true, "brown metal");
+
+    finish(json!({"selector": faces["top"], "surface": {"metallic": 0}}));
+    let r = paint(&env, faces["top"].clone(), json!({"color": "#6B4A30"}));
+    assert_eq!(r.get("kept_material"), None, "a plain face");
+
+    // An entry replaces the surface, whoever set it, and nothing else.
+    let entry = env.call(
+        "set_palette_color",
+        json!({"object": "box", "color": "#123456"}),
+    );
+    let i = json!({"palette_index": entry.json["index"]});
+    let r = paint(&env, faces["front"].clone(), i.clone());
+    assert_eq!(r.get("kept_material"), None, "the metal is gone");
+    for keep in [
+        json!({"edges": {"round": 0.01}}),
+        json!({"edges": {"wear": 0.5}}),
+        json!({"relief": {"grain": 0.001}}),
+    ] {
+        finish(json!({"reset": true}));
+        finish(keep.clone());
+        let r = paint(&env, faces["front"].clone(), i.clone());
+        assert_eq!(r["kept_material"], true, "{keep}");
+    }
+}
+
+#[test]
+fn a_preset_ignores_the_material_of_the_object() {
+    let env = Env::new("m16-preset-defaults");
+    let faces = textured_box(&env, "pbr");
+    env.call(
+        "set_finish",
+        json!({"object": "box", "surface": {"metallic": 1, "emissive": "#FF0000"},
+               "relief": {"grain": 0.01}, "edges": {"wear": 0.5, "round": 0.01, "angle": 50}}),
+    );
+    let r = env.call(
+        "paint_material",
+        json!({"object": "box", "selector": faces["top"], "preset": "fabric"}),
+    );
+    let (_, preset) = fm_tools::tools::presets::expand("fabric", None, 1.0, 0).unwrap();
+    let alone = Finish::default().resolve(&preset);
+    let shown = state(&env)
+        .0
+        .paint
+        .finish
+        .resolve(&op(&env, &faces["top"]).finish);
+    assert_eq!(shown.surface, alone.surface);
+    assert_eq!(shown.relief, alone.relief);
+    // The edges keep following the object for what is not material.
+    let edges = EdgeFinish {
+        angle: 50.0,
+        ..alone.edges
+    };
+    assert_eq!(shown.edges, edges);
+    // Only the preset's own finish is echoed, not the values that shield it.
+    assert_eq!(r.json["finish"].get("relief"), None);
+    let echoed = r.json["finish"].to_string();
+    for hidden in ["emissive", "round", "wear"] {
+        assert!(!echoed.contains(hidden), "{hidden} in {echoed}");
+    }
+}
+
+#[test]
 fn palette_entries_carry_their_material() {
     let env = Env::new("m16-palette");
     let faces = unwrapped_box(&env, 1);
