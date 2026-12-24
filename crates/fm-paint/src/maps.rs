@@ -1,6 +1,7 @@
 //! The set of maps an object's paint is baked into, in both paint modes.
 
 use crate::material::{Lit, Surface};
+use crate::relief::normal_stretch;
 use crate::{BakeStats, Baker, Channel, bake_channel, color, material};
 use fm_scene::Object;
 use fm_scene::paint::{
@@ -54,8 +55,17 @@ pub fn channel_texture(o: &Object, channel: Channel) -> Arc<Texture> {
             let p = &o.state.paint;
             Arc::new(bake_channel(o, p.resolution, p.padding, channel).0)
         }
+        Channel::Height => Arc::new(height_texture(o).0),
         _ => part(&baked_maps(o), channel),
     }
+}
+
+/// The heights of the object's surface at its own resolution, as an image to look at (see
+/// [`Channel::Height`]), and the largest height or depth in world meters: that of its
+/// white, or of its black. 0 when the maps show no relief.
+pub fn height_texture(o: &Object) -> (Texture, f32) {
+    let p = &o.state.paint;
+    Baker::new(o, p.resolution).heights(p.padding)
 }
 
 /// The image of `channel` in `maps`: the components of `orm` in grey, uniform when they are
@@ -83,11 +93,32 @@ pub(crate) fn part(maps: &MapSet, channel: Channel) -> Arc<Texture> {
             Some(t) => t.clone(),
             None => image(&|_| DARK),
         },
-        Channel::Color | Channel::Edges | Channel::Ao => maps.color.clone(),
+        Channel::Color | Channel::Edges | Channel::Ao | Channel::Height => maps.color.clone(),
     }
 }
 
 impl Baker<'_> {
+    /// See [`height_texture`].
+    pub(crate) fn heights(&self, padding: u32) -> (Texture, f32) {
+        let heights = self.shade(
+            0.0,
+            |mc, fc, s| {
+                let Some(r) = &mc.relief else { return 0.0 };
+                let world = r.at(s.face, s.local).local / normal_stretch(fc.world, fc.normal);
+                if world.is_finite() { world } else { 0.0 }
+            },
+            |v| (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32),
+        );
+        let largest = heights.iter().fold(0.0f32, |m, h| m.max(h.abs()));
+        let grey = |h: &f32| {
+            let v = if largest > 0.0 { h / largest } else { 0.0 };
+            let v = (128.0 + 127.0 * v).round() as u8;
+            [v, v, v, 255]
+        };
+        let rgba = heights.iter().map(grey).collect();
+        (self.texture(rgba, grey(&0.0), padding), largest)
+    }
+
     /// All the maps, from one pass over the samples.
     pub(crate) fn maps(&self, padding: u32) -> MapSet {
         if self.o.state.paint.maps == Maps::Color {
@@ -552,6 +583,95 @@ mod tests {
         let orm = m.orm.as_ref().unwrap();
         assert_eq!(texel(&o, orm, f, joint), [255, 255, 255, 255]);
         assert_eq!(texel(&o, &m.color, f, joint), [9, 9, 9, 255]);
+    }
+
+    /// The cube with an engraved square of half side 0.4 on its top, as deep as its bevel.
+    fn engraved(height: f32) -> Object {
+        let mut o = pbr(cube());
+        let mut d = square(&o, 0.4, None, Default::default());
+        (d.shapes[0].height, d.shapes[0].bevel) = (height, height.abs());
+        o.state.paint.decals = vec![d];
+        o
+    }
+
+    #[test]
+    fn cavities_darken_the_occlusion() {
+        let mut o = engraved(-0.1);
+        let (f, out) = (top(&o), Vec3::new(0.6, 1.0, 0.0));
+        let open = |o: &Object, p| {
+            let m = baked_maps(o);
+            assert_eq!(texel(o, &m.color, f, p), GREY, "not in the color");
+            m.orm.as_ref().map(|t| texel(o, t, f, p)[0])
+        };
+        // Half by default.
+        assert_eq!(open(&o, TOP), Some(128));
+        assert_eq!(open(&o, out), Some(255));
+        let slope = open(&o, Vec3::new(0.35, 1.0, 0.0)).unwrap();
+        assert!((150..230).contains(&slope), "{slope}");
+        o.state.paint.finish.relief.cavity = 1.0;
+        o.version += 1;
+        assert_eq!(open(&o, TOP), Some(0));
+        // What stands out is not a cavity, and neither is a flat surface.
+        assert_eq!(open(&engraved(0.1), TOP), None);
+        o = engraved(-0.1);
+        o.state.paint.finish.relief.cavity = 0.0;
+        assert_eq!(open(&o, TOP), None);
+        // Color maps have no occlusion.
+        o = engraved(-0.1);
+        o.state.paint.maps = Maps::Color;
+        assert_eq!(open(&o, TOP), None);
+    }
+
+    #[test]
+    fn cavities_multiply_the_other_shadows() {
+        let mut o = pbr(l_shape());
+        o.state.paint.finish.ao.strength = 1.0;
+        let corner = Vec3::new(-0.05, 0.5, 0.0);
+        let f = face_near(&o, Vec3::Y, Vec3::new(-0.5, 0.5, 0.0));
+        let open = |o: &Object| texel(o, baked_maps(o).orm.as_ref().unwrap(), f, corner)[0];
+        let before = open(&o);
+        assert!((20..200).contains(&before), "{before}");
+        let mut d = square(&o, 0.4, None, Default::default());
+        d.to_decal *= Mat4::from_translation(TOP - corner);
+        d.shapes[0].height = -0.01;
+        o.state.paint.decals = vec![d];
+        o.version += 1;
+        let after = open(&o);
+        assert!(after.abs_diff(before / 2) <= 1, "{before} {after}");
+    }
+
+    #[test]
+    fn heights_are_shown_in_world_meters() {
+        let mut o = engraved(-0.1);
+        let raised = {
+            let mut s = square(&o, 0.1, None, Default::default());
+            (s.shapes[0].height, s.shapes[0].bevel) = (0.05, 0.05);
+            s
+        };
+        o.state.paint.decals.push(raised);
+        let (f, out) = (top(&o), Vec3::new(0.6, 1.0, 0.0));
+        let (t, max) = height_texture(&o);
+        assert!((max - 0.1).abs() < 1e-6, "{max}");
+        assert_eq!(texel(&o, &t, f, out), [128, 128, 128, 255]);
+        assert_eq!(texel(&o, &t, f, Vec3::new(0.25, 1.0, 0.0))[0], 1);
+        assert_eq!(texel(&o, &t, f, TOP)[0], 65, "half as deep");
+        assert_eq!(t.rgba[0], [128, 128, 128, 255]);
+        assert_eq!(*channel_texture(&o, Channel::Height), t);
+        assert_eq!(bake_channel(&o, 256, 4, Channel::Height).0, t);
+
+        // The node is scaled: so is its relief.
+        let root = o.root();
+        o.node_mut(root)
+            .set_from_matrix(Mat4::from_scale(Vec3::splat(3.0)));
+        let (scaled, max) = height_texture(&o);
+        assert!((max - 0.3).abs() < 1e-6, "{max}");
+        assert_eq!(scaled, t);
+
+        // Nothing to show.
+        o.state.paint.decals.clear();
+        let (t, max) = height_texture(&o);
+        assert_eq!(max, 0.0);
+        assert!(t.rgba.iter().all(|p| *p == [128, 128, 128, 255]));
     }
 
     #[test]

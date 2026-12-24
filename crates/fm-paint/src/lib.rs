@@ -16,14 +16,16 @@ pub mod finish;
 pub mod generators;
 pub mod maps;
 pub mod material;
+pub mod relief;
 #[cfg(test)]
 mod testing;
 
 use edges::FaceEdges;
 use fm_scene::paint::Finish;
+use relief::HeightField;
 
 pub use generators::fbm;
-pub use maps::{bake_with_stats, baked, baked_maps, channel_texture};
+pub use maps::{bake_with_stats, baked, baked_maps, channel_texture, height_texture};
 pub use material::Surface;
 
 /// Encode an RGBA texture as PNG.
@@ -84,12 +86,18 @@ impl<'a> Evaluator<'a> {
 
     /// A local point and normal expressed in op `i`'s space.
     fn in_space(&self, i: usize, space: PaintSpace, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
+        let n = match space {
+            PaintSpace::Local => n,
+            PaintSpace::World => self.normal[i].transform_vector3(n).normalize_or_zero(),
+        };
+        (self.point_in_space(i, space, p), n)
+    }
+
+    /// The point of [`Self::in_space`] alone.
+    fn point_in_space(&self, i: usize, space: PaintSpace, p: Vec3) -> Vec3 {
         match space {
-            PaintSpace::Local => (p, n),
-            PaintSpace::World => (
-                self.world[i].transform_point3(p),
-                self.normal[i].transform_vector3(n).normalize_or_zero(),
-            ),
+            PaintSpace::Local => p,
+            PaintSpace::World => self.world[i].transform_point3(p),
         }
     }
 
@@ -240,6 +248,9 @@ pub enum Channel {
     Occlusion,
     /// Emitted light of the PBR maps, scaled so that the strongest is full.
     Emissive,
+    /// Relief of the PBR maps: grey 128 is the surface, lighter stands out, darker is
+    /// engraved, scaled so that the largest height or depth is full.
+    Height,
 }
 
 /// One covered texel: the surface point it shows.
@@ -268,6 +279,8 @@ struct MeshCtx<'a> {
     decals: decal::Decals<'a>,
     edges: Option<FaceEdges>,
     faces: BTreeMap<FaceId, FaceCtx>,
+    /// Heights of the surface, where the maps show any.
+    relief: Option<HeightField<'a>>,
 }
 
 impl MeshCtx<'_> {
@@ -337,6 +350,9 @@ fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a
         decals,
         edges: need_edges.then(|| FaceEdges::new(mesh)),
         faces,
+        relief: (o.state.paint.maps == Maps::Pbr)
+            .then(|| HeightField::new(o, mid))
+            .filter(|h| !h.is_flat()),
     }
 }
 
@@ -476,6 +492,7 @@ pub fn bake_channel(o: &Object, res: u32, padding: u32, channel: Channel) -> (Te
                 [g, g, g, 255]
             })
         }
+        Channel::Height => b.heights(padding).0,
         _ => Arc::unwrap_or_clone(maps::part(&b.maps(padding), channel)),
     };
     (tex, b.stats)

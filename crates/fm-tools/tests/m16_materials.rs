@@ -1302,6 +1302,7 @@ fn an_empty_shape_is_refused() {
     let m = err(small_square(json!({})));
     for field in [
         "fill",
+        "height (not 0)",
         "metallic",
         "roughness",
         "emissive",
@@ -1309,6 +1310,8 @@ fn an_empty_shape_is_refused() {
     ] {
         assert!(m.contains(field), "{field} missing from: {m}");
     }
+    let m = err(small_square(json!({"height": 0})));
+    assert!(m.contains("nothing to draw"), "{m}");
     // A strength of no light does nothing, with or without something else.
     for shape in [
         json!({"emissive_strength": 2}),
@@ -1344,6 +1347,7 @@ fn a_material_shape_in_color_maps_warns() {
         json!([
             small_square(json!({"metallic": 1})),
             small_square(json!({"metallic": 0.5, "emissive": "#FF0000"})),
+            small_square(json!({"height": -0.01, "bevel": 0.02})),
         ]),
     );
     let warnings = r["warnings"].as_array().unwrap();
@@ -1351,14 +1355,13 @@ fn a_material_shape_in_color_maps_warns() {
     let w = warnings[0].as_str().unwrap();
     // Each field once.
     assert!(
-        w.contains(": metallic, emissive;") && w.contains("maps=\"pbr\""),
+        w.contains(": metallic, emissive, height;") && w.contains("maps=\"pbr\""),
         "{w}"
     );
     // Stored, and nothing drawn.
-    assert_eq!(
-        state(&env).0.paint.decals[0].shapes[0].surface.metallic,
-        Some(1.0)
-    );
+    let shapes = &state(&env).0.paint.decals[0].shapes;
+    assert_eq!(shapes[0].surface.metallic, Some(1.0));
+    assert_eq!((shapes[2].height, shapes[2].bevel), (-0.01, 0.02));
     assert_eq!(maps_of(&env).color, before.color);
 }
 
@@ -1375,14 +1378,155 @@ fn list_decals_says_what_each_drawing_has() {
     assert_eq!(has(), json!(["material"]));
     mark(&env, top, json!([metal, fill]));
     assert_eq!(has(), json!(["color", "material"]));
-    // No tool sets a height yet.
-    env.engine
-        .mutate(&ToolContext::new(&env.engine), "box", |o| {
-            o.state.paint.decals[0].shapes[0].height = -0.001;
-            Ok(())
-        })
-        .unwrap();
+    mark(
+        &env,
+        top,
+        json!([
+            metal,
+            small_square(json!({"fill": "#FF0000", "height": -0.001}))
+        ]),
+    );
     assert_eq!(has(), json!(["color", "material", "relief"]));
+    mark(&env, top, json!([small_square(json!({"height": 0.001}))]));
+    assert_eq!(has(), json!(["relief"]));
+}
+
+#[test]
+fn a_shape_can_change_the_color_and_the_material() {
+    let env = Env::new("m16-decal-both");
+    let top = decal_box(&env, "pbr");
+    let both = small_square(json!({"fill": "#204060", "metallic": 1, "roughness": 0.2}));
+    let r = mark(&env, top, json!([both]));
+    assert_eq!(r.get("warnings"), None);
+    let maps = maps_of(&env);
+    let (inside, outside) = inside_and_outside(&env, top, &maps.color);
+    assert_eq!((inside, outside), ([32, 64, 96, 255], [128, 128, 128, 255]));
+    let (inside, outside) = inside_and_outside(&env, top, maps.orm.as_ref().unwrap());
+    assert_eq!((inside, outside), ([255, 51, 255, 255], [255, 255, 0, 255]));
+}
+
+#[test]
+fn a_shape_can_be_clipped_to_one_without_fill() {
+    let env = Env::new("m16-decal-clip");
+    let top = decal_box(&env, "pbr");
+    let wide = json!({"polygon": {"points": [[-0.45, -0.45], [0.45, -0.45], [0.45, 0.45], [-0.45, 0.45]]},
+                      "fill": "#FF0000", "clip": "frame"});
+    let frame = small_square(json!({"metallic": 1, "id": "frame"}));
+    mark(&env, top, json!([frame, wide]));
+    let maps = maps_of(&env);
+    let (inside, outside) = inside_and_outside(&env, top, &maps.color);
+    assert_eq!((inside, outside), ([255, 0, 0, 255], [128, 128, 128, 255]));
+    let (inside, outside) = inside_and_outside(&env, top, maps.orm.as_ref().unwrap());
+    assert_eq!((inside[2], outside[2]), (255, 0));
+}
+
+#[test]
+fn decal_heights_are_checked() {
+    let env = Env::new("m16-relief-values");
+    let top = decal_box(&env, "pbr");
+    let before = state(&env);
+    let err = |shape: Value| {
+        let args = json!({"object": "box", "name": "mark", "at": {"face": top},
+                          "shapes": [small_square(shape)]});
+        let e = env.err("paint_decal", args);
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "{}", e.message);
+        assert!(e.message.starts_with("shape 0"), "{}", e.message);
+        e.message
+    };
+    for (field, bad) in [
+        ("height", json!(1.5)),
+        ("height", json!(-1.01)),
+        ("height", json!(1e300)),
+        ("bevel", json!(0)),
+        ("bevel", json!(-0.001)),
+        // Too large, and too small, for the precision that is stored.
+        ("bevel", json!(1e300)),
+        ("bevel", json!(1e-300)),
+    ] {
+        let mut shape = json!({"fill": "#FF0000", "height": 0.01});
+        shape[field] = bad;
+        let m = err(shape);
+        assert!(m.contains(field), "{field} missing from: {m}");
+    }
+    // A slope of nothing.
+    for shape in [
+        json!({"bevel": 0.01}),
+        json!({"bevel": 0.01, "fill": "#FF0000"}),
+        json!({"bevel": 0.01, "height": 0, "fill": "#FF0000"}),
+        json!({"bevel_curve": "linear", "metallic": 1}),
+    ] {
+        let m = err(shape);
+        assert!(m.contains("set `height` too"), "{m}");
+    }
+    assert_eq!(state(&env), before);
+}
+
+#[test]
+fn a_shape_can_engrave_without_repainting() {
+    let env = Env::new("m16-engrave");
+    let top = decal_box(&env, "pbr");
+    let before = maps_of(&env);
+    let shapes = json!([
+        small_square(json!({"height": -0.02})),
+        small_square(json!({"height": -0.02, "bevel": 0.05, "bevel_curve": "circ_out"})),
+        small_square(json!({"height": 0, "fill": "#808080"})),
+    ]);
+    let r = mark(&env, top, shapes);
+    assert_eq!(r.get("warnings"), None);
+    let (s, _) = state(&env);
+    let stored: Vec<_> = s.paint.decals[0]
+        .shapes
+        .iter()
+        .map(|s| (s.height, s.bevel, s.bevel_curve))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            // The slope is as wide as the height unless given.
+            (-0.02, 0.02, BevelCurve::Smoothstep),
+            (-0.02, 0.05, BevelCurve::CircOut),
+            (0.0, 0.0, BevelCurve::Smoothstep),
+        ]
+    );
+    let after = maps_of(&env);
+    assert_eq!(after.color, before.color);
+    // The floor of an engraving is a cavity.
+    let (inside, outside) = inside_and_outside(&env, top, after.orm.as_ref().unwrap());
+    assert_eq!((inside[0], outside[0]), (128, 255));
+}
+
+#[test]
+fn render_texture_shows_the_heights() {
+    let env = Env::new("m16-height-channel");
+    let top = decal_box(&env, "pbr");
+    let args = json!({"object": "box", "channel": "height", "show_islands": false});
+    let r = env.call("render_texture", args.clone()).json;
+    assert_eq!(r["max_height"], json!(0.0));
+    mark(&env, top, json!([small_square(json!({"height": -0.0025}))]));
+    let r = env.call("render_texture", args.clone());
+    assert_eq!(r.json["max_height"], json!(0.0025));
+    let image = fm_render::image::decode(&r.images[0].png).unwrap();
+    let shown: BTreeSet<[u8; 4]> = image.px.into_iter().collect();
+    assert!(shown.contains(&[1, 1, 1, 255]) && shown.contains(&[128, 128, 128, 255]));
+    assert!(shown.iter().all(|p| p[0] <= 128), "nothing stands out");
+    // Other channels have no such value.
+    let color = env.call("render_texture", json!({"object": "box"})).json;
+    assert_eq!(color.get("max_height"), None);
+
+    let refused = |hint: &str| {
+        let e = env.err("render_texture", args.clone());
+        assert_eq!(e.code, ErrorCode::ModeUnsupported);
+        let given = e.hint.unwrap_or_default();
+        assert!(given.contains(hint), "{given}");
+    };
+    let set = |mode: &str, maps: &str| {
+        let a = json!({"object": "box", "mode": mode, "maps": maps});
+        env.call("set_paint_mode", a);
+    };
+    set("texture", "color");
+    refused("maps=\"pbr\"");
+    set("palette", "pbr");
+    refused("mode=\"texture\"");
 }
 
 /// Export the box and check every triangle at its UV centroid: the material that the images

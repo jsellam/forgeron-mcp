@@ -3,8 +3,8 @@
 use super::common::*;
 use super::finish::{
     SetFinishParams, SurfaceParam, entry_surface, finish_json, has_material, material_json,
-    names_warning, opt_color, override_json, palette_material, r3, shield_material, unused_fields,
-    unused_warning,
+    names_warning, opt_color, override_json, palette_material, r3, r6, shield_material,
+    unused_fields, unused_warning,
 };
 use super::uv::AxisParam;
 use crate::context::ToolContext;
@@ -248,7 +248,7 @@ pub struct BakeParams {
 #[serde(deny_unknown_fields)]
 pub struct RenderTextureParams {
     pub object: String,
-    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion". In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
+    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
     #[serde(default)]
     pub channel: Channel,
     /// Outline UV islands (texture mode, default true).
@@ -375,7 +375,7 @@ ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), 
 emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps=\"pbr\"; highlight and the shadow tints need maps=\"color\" (set_paint_mode): \
 a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets \
 the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps \
-overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"emissive\". \
+overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"height\", \"emissive\". \
 Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}; \
 with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,\"roughness\":0.35},\"edges\":{\"round\":0.004}}",
             set_finish,
@@ -1484,17 +1484,24 @@ fn check_channel(o: &Object, channel: Channel) -> ToolResult<()> {
         .hint("call set_paint_mode with maps=\"pbr\"")),
         // Every corner of a face shares one point of the palette texture.
         Channel::Occlusion => require_texture(o, "render_texture with the occlusion channel"),
+        Channel::Height => require_texture(o, "render_texture with the height channel"),
         Channel::Roughness | Channel::Metallic | Channel::Emissive => Ok(()),
     }
 }
 
 fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolOutput> {
-    let (tex, mode, edges, version) = ctx.engine.read(&p.object, |o| {
+    let (tex, max_height, mode, edges, version) = ctx.engine.read(&p.object, |o| {
         let mode = o.state.paint.mode;
         check_channel(o, p.channel)?;
-        let tex = fm_paint::channel_texture(o, p.channel);
+        let (tex, max_height) = match p.channel {
+            Channel::Height => {
+                let (tex, max) = fm_paint::height_texture(o);
+                (Arc::new(tex), Some(max))
+            }
+            c => (fm_paint::channel_texture(o, c), None),
+        };
         let edges = (mode == PaintMode::Texture && p.show_islands).then(|| island_edges(o));
-        Ok((tex, mode, edges, o.version))
+        Ok((tex, max_height, mode, edges, o.version))
     })?;
     let png = preview_image(&tex, edges.as_ref());
     let mut m = resp(&p.object, None, version);
@@ -1504,6 +1511,9 @@ fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolO
         "texture".into(),
         json!({ "width": tex.width, "height": tex.height }),
     );
+    if let Some(h) = max_height {
+        m.insert("max_height".into(), json!(r6(h)));
+    }
     if mode == PaintMode::Palette {
         m.insert(
             "note".into(),

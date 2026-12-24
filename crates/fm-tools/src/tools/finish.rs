@@ -109,10 +109,10 @@ pub(super) struct SurfaceParam {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReliefParam {
-    /// Depth of a pattern's joints in meters, 0-1 (default 0: flat).
+    /// Depth of a pattern's joints in meters, 0-1 (default 0: flat). It is shading, not geometry: the silhouette does not change.
     #[serde(default)]
     pub joint: Option<f32>,
-    /// Width in meters, 0-1, of the slope between a joint and the top of the cell, measured from the joint inward (default 0: as wide as the joint is deep).
+    /// Width in meters, 0-1, of the slope between a joint and the top of the cell, measured from the joint inward (default 0: no slope, a sharp step).
     #[serde(default)]
     pub bevel: Option<f32>,
     /// Shape of that slope, from the joint inward to the top of the cell (default "smoothstep").
@@ -155,7 +155,7 @@ pub(super) struct SetFinishParams {
     pub reset: bool,
 }
 
-fn check_range(
+pub(super) fn check_range(
     v: Option<f32>,
     field: &str,
     lo: f32,
@@ -262,7 +262,7 @@ pub(super) fn r3(v: f32) -> f64 {
 }
 
 /// Relief is often under a millimeter: micrometers are kept.
-fn r6(v: f32) -> f64 {
+pub(super) fn r6(v: f32) -> f64 {
     (v as f64 * 1e6).round() / 1e6
 }
 

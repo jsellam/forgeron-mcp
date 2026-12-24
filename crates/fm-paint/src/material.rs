@@ -136,9 +136,13 @@ pub(crate) fn lit(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, ao: f32) -> Lit {
     };
     let mut color = color::mix(finish::vary(c, &f.variation, p), f.edges.wear_tint, wear);
     color.0[3] = c.0[3];
+    let cavity = match &mc.relief {
+        Some(r) if f.relief.cavity > 0.0 => f.relief.cavity * r.at(s.face, s.local).sunk,
+        _ => 0.0,
+    };
     Lit {
         color: color.0,
-        open: (1.0 - f.ao.strength * ao) * (1.0 - f.edges.crease * crease),
+        open: (1.0 - f.ao.strength * ao) * (1.0 - f.edges.crease * crease) * (1.0 - cavity),
         surface: decals(base(f, joint, p)).mix(worn, wear),
     }
 }

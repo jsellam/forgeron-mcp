@@ -15,7 +15,8 @@ fn segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
 }
 
 /// Signed distance from `p` to the outline of `g`: negative inside. Exact for polygons,
-/// first order (exact on the outline) for ellipses and tapered strokes.
+/// first order (exact on the outline) for ellipses and tapered strokes. Colors use it as it
+/// is; relief needs [`crate::relief::ellipse_distance`].
 pub fn distance(g: &DecalGeom, p: Vec2) -> f32 {
     match g {
         DecalGeom::Ellipse {
@@ -81,8 +82,8 @@ fn over(dst: Rgba, src: Rgba, a: f32) -> Rgba {
 }
 
 /// One placement of a decal (the drawing or its mirrored copy).
-struct Placed<'a> {
-    decal: &'a Decal,
+pub(crate) struct Placed<'a> {
+    pub decal: &'a Decal,
     to_decal: Mat4,
     /// Normals: local → drawing space.
     normal: Mat4,
@@ -92,7 +93,44 @@ struct Placed<'a> {
     mirrored: bool,
 }
 
+/// The placements of a decal: the drawing, then its mirrored copy if it has one.
+pub(crate) fn placements(d: &Decal) -> impl Iterator<Item = Placed<'_>> {
+    let (mut lo, mut hi) = d.bounds();
+    if d.shapes.iter().any(|s| !s.flip) {
+        // Shapes that keep their side may leave the bounds of the copy.
+        let m = Vec2::new(hi.x - lo.x, 0.0);
+        (lo, hi) = (lo - m, hi + m);
+    }
+    let place = move |to_decal: Mat4, mirrored| Placed {
+        decal: d,
+        to_decal,
+        normal: to_decal.inverse().transpose(),
+        lo,
+        hi,
+        min_facing: d.max_angle.to_radians().cos(),
+        mirrored,
+    };
+    std::iter::once(place(d.to_decal, false)).chain(d.mirrored.map(|m| place(m, true)))
+}
+
 impl Placed<'_> {
+    /// Local point `p` of a face of local normal `n`, in the drawing, and that normal there
+    /// (not of unit length). `None` where the drawing does not reach: too far along its
+    /// direction, more than `margin` out of its bounds, or on a face turned away.
+    pub fn reach(&self, p: Vec3, n: Vec3, margin: f32) -> Option<(Vec2, Vec3)> {
+        let q = self.to_decal.transform_point3(p);
+        let xy = q.truncate();
+        let margin = Vec2::splat(margin);
+        if q.z.abs() > self.decal.depth
+            || xy.cmplt(self.lo - margin).any()
+            || xy.cmpgt(self.hi + margin).any()
+        {
+            return None;
+        }
+        let n = self.normal.transform_vector3(n);
+        (n.normalize_or_zero().z >= self.min_facing).then_some((xy, n))
+    }
+
     /// Coverage (0-1) of shape `i` at `p`, its clip shapes included.
     fn coverage(&self, i: usize, p: Vec2, texel: f32) -> f32 {
         let s: &DecalShape = &self.decal.shapes[i];
@@ -113,7 +151,7 @@ impl Placed<'_> {
     /// `p` as seen by a shape: shapes that do not flip are undone in the mirrored copy.
     /// Their place is mirrored, not their drawing, so they turn around the clip shape's
     /// center (or the drawing's origin).
-    fn at(&self, s: &DecalShape, p: Vec2) -> Vec2 {
+    pub fn at(&self, s: &DecalShape, p: Vec2) -> Vec2 {
         if self.mirrored && !s.flip {
             let c = s.clip.map_or(0.0, |k| {
                 let (lo, hi) = self.decal.shapes[k as usize].geom.bounds();
@@ -132,29 +170,7 @@ pub struct Decals<'a>(Vec<Placed<'a>>);
 impl<'a> Decals<'a> {
     pub fn new(o: &'a Object, mesh: MeshId) -> Decals<'a> {
         let decals = o.state.paint.decals.iter().filter(|d| d.mesh == mesh);
-        Decals(
-            decals
-                .flat_map(|d| {
-                    let (mut lo, mut hi) = d.bounds();
-                    if d.shapes.iter().any(|s| !s.flip) {
-                        // Shapes that keep their side may leave the bounds of the copy.
-                        let m = Vec2::new(hi.x - lo.x, 0.0);
-                        (lo, hi) = (lo - m, hi + m);
-                    }
-                    let place = move |to_decal: Mat4, mirrored| Placed {
-                        decal: d,
-                        to_decal,
-                        normal: to_decal.inverse().transpose(),
-                        lo,
-                        hi,
-                        min_facing: d.max_angle.to_radians().cos(),
-                        mirrored,
-                    };
-                    std::iter::once(place(d.to_decal, false))
-                        .chain(d.mirrored.map(|m| place(m, true)))
-                })
-                .collect(),
-        )
+        Decals(decals.flat_map(placements).collect())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -196,16 +212,9 @@ impl<'a> Decals<'a> {
     /// placement, the shape's index and the point in the drawing.
     fn each_shape(&self, p: Vec3, n: Vec3, texel: f32, mut f: impl FnMut(&Placed, usize, Vec2)) {
         for d in &self.0 {
-            let q = d.to_decal.transform_point3(p);
-            let xy = q.truncate();
-            let margin = Vec2::splat(texel);
-            if q.z.abs() > d.decal.depth
-                || xy.cmplt(d.lo - margin).any()
-                || xy.cmpgt(d.hi + margin).any()
-                || d.normal.transform_vector3(n).normalize_or_zero().z < d.min_facing
-            {
+            let Some((xy, _)) = d.reach(p, n, texel) else {
                 continue;
-            }
+            };
             for i in 0..d.decal.shapes.len() {
                 f(d, i, xy);
             }

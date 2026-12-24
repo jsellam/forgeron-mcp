@@ -1,7 +1,7 @@
 //! Decal tools: vector drawings projected on a node and baked into its texture.
 
 use super::common::*;
-use super::finish::{SurfaceParam, names_warning, unused_fields};
+use super::finish::{SurfaceParam, check_range, names_warning, unused_fields};
 use super::paint::{check_positive, check_unit, parse_color, require_texture};
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
@@ -77,7 +77,7 @@ pub enum FillParam {
     Radial { radial: Vec<String> },
 }
 
-/// One shape of the drawing: exactly one of ellipse, polygon or stroke, with a `fill`, material fields (metallic, roughness, emissive), or both. Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
+/// One shape of the drawing: exactly one of ellipse, polygon or stroke, with at least one of a `fill`, a `height` and material fields (metallic, roughness, emissive). Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShapeParam {
@@ -87,9 +87,18 @@ pub struct ShapeParam {
     pub polygon: Option<PolygonParam>,
     #[serde(default)]
     pub stroke: Option<StrokeParam>,
-    /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}. Leave it out to change only the material.
+    /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}. Leave it out to change only the relief or the material.
     #[serde(default)]
     pub fill: Option<FillParam>,
+    /// How far the shape stands out in meters, -1 to 1: 0.002 is raised by 2 mm, -0.002 is engraved (default 0: flat). It is shading, not geometry: the silhouette does not change. Heights of overlapping shapes add up, so letters engraved in a raised plate work; consecutive shapes with the same height, bevel, bevel_curve and clip join into one outline, so crossing strokes make no bump. Needs maps="pbr" (set_paint_mode).
+    #[serde(default)]
+    pub height: Option<f32>,
+    /// Width in meters, above 0, of the slope from the outline inward to the full height (default: the absolute height). A line narrower than two bevels never reaches the full height: it becomes a V-shaped groove or ridge. Needs `height`.
+    #[serde(default)]
+    pub bevel: Option<f32>,
+    /// Shape of that slope, from the outline inward (default "smoothstep"). "circ_out" with a bevel as wide as the radius of a disc makes a dome. Needs `height`.
+    #[serde(default)]
+    pub bevel_curve: Option<BevelCurve>,
     /// 0 = not a metal, 1 = bare metal (default: as under the shape). Needs maps="pbr" (set_paint_mode).
     #[serde(default)]
     pub metallic: Option<f32>,
@@ -108,10 +117,10 @@ pub struct ShapeParam {
     /// Only show inside the earlier shape with this id.
     #[serde(default)]
     pub clip: Option<String>,
-    /// 0-1 (default 1).
+    /// 0-1 (default 1), of the color and material; `height` is not affected.
     #[serde(default)]
     pub opacity: Option<f32>,
-    /// Width of the border's fade in meters (default 0: crisp and antialiased).
+    /// Width of the border's fade in meters (default 0: crisp and antialiased), of the color and material; `height` has `bevel`.
     #[serde(default)]
     pub softness: Option<f32>,
     /// With `mirror`: false keeps this shape unflipped in the mirrored copy (light reflections, letters), within its `clip` shape. Default true.
@@ -211,7 +220,7 @@ pub fn tools() -> Vec<ToolSpec> {
             "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and \
 brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
 Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. \
-With maps=\"pbr\" a shape can also set metallic, roughness and emissive, with or without a `fill`. Small drawings need pixels: \
+With maps=\"pbr\" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. Small drawings need pixels: \
 the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. \
 Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\"at\":{\"point\":[0,1.2,0.1],\"normal\":[0,0,1]},\
 \"shapes\":[{\"id\":\"disc\",\"ellipse\":{\"size\":[0.3,0.3]},\"fill\":\"#F5F0E0\"},\
@@ -402,12 +411,28 @@ fn material(s: &ShapeParam, what: &str) -> ToolResult<SurfaceOverride> {
             "{what}: emissive_strength has no effect alone: set `emissive` too"
         )));
     }
-    if s.fill.is_none() && surface.is_empty() {
-        return Err(ToolError::invalid(format!(
-            "{what}: nothing to draw: give fill, metallic, roughness, emissive or emissive_strength"
-        )));
-    }
     Ok(surface)
+}
+
+/// The relief a shape sets, validated: height, bevel and curve. The bevel is stored as it
+/// is used, so that 0 only goes with a flat shape.
+fn relief(s: &ShapeParam, what: &str) -> ToolResult<(f32, f32, BevelCurve)> {
+    let height = check_range(s.height, &format!("{what}: height"), -1.0, 1.0, false)?;
+    let bevel = s
+        .bevel
+        .map(|b| check_positive(b, &format!("{what}: bevel")));
+    let bevel = bevel.transpose()?;
+    match height.filter(|h| *h != 0.0) {
+        Some(h) => Ok((
+            h,
+            bevel.unwrap_or(h.abs()),
+            s.bevel_curve.unwrap_or_default(),
+        )),
+        None if bevel.is_some() || s.bevel_curve.is_some() => Err(ToolError::invalid(format!(
+            "{what}: bevel and bevel_curve have no effect on a flat shape: set `height` too"
+        ))),
+        None => Ok((0.0, 0.0, BevelCurve::default())),
+    }
 }
 
 fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
@@ -446,6 +471,12 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
             )));
         }
         let surface = material(s, &what)?;
+        let (height, bevel, bevel_curve) = relief(s, &what)?;
+        if s.fill.is_none() && height == 0.0 && surface.is_empty() {
+            return Err(ToolError::invalid(format!(
+                "{what}: nothing to draw: give fill, height (not 0), metallic, roughness or emissive (with an optional emissive_strength)"
+            )));
+        }
         let fill = s.fill.as_ref().map(|f| fill(f, &geom, &what)).transpose()?;
         out.push(DecalShape {
             id: s.id.clone(),
@@ -455,17 +486,17 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
             softness,
             clip,
             flip: s.flip,
-            height: 0.0,
-            bevel: 0.0,
-            bevel_curve: BevelCurve::default(),
+            height,
+            bevel,
+            bevel_curve,
             surface,
         });
     }
     Ok(out)
 }
 
-/// The warning for materials that the maps of the object do not show.
-fn material_warning(maps: Maps, shapes: &[DecalShape]) -> Option<String> {
+/// The warning for materials and heights that the maps of the object do not show.
+fn unused_warning(maps: Maps, shapes: &[DecalShape]) -> Option<String> {
     // Each field once, whatever the number of shapes that set it.
     let mut set = FinishOverride::default();
     for s in shapes {
@@ -474,7 +505,10 @@ fn material_warning(maps: Maps, shapes: &[DecalShape]) -> Option<String> {
             ..Default::default()
         });
     }
-    let names: Vec<&str> = unused_fields(maps, &set).map(|(_, field)| field).collect();
+    let mut names: Vec<&str> = unused_fields(maps, &set).map(|(_, field)| field).collect();
+    if maps == Maps::Color && shapes.iter().any(|s| s.height != 0.0) {
+        names.push("height");
+    }
     names_warning(maps, &names)
 }
 
@@ -746,7 +780,7 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         out.insert("face".into(), json!(fr.face));
         let thin = describe(o, &d, &mut out);
         let mut warnings = Vec::new();
-        warnings.extend(material_warning(o.state.paint.maps, &d.shapes));
+        warnings.extend(unused_warning(o.state.paint.maps, &d.shapes));
         if out["faces_touched"] == json!(0) {
             warnings.push(
                 "no face is under the drawing: check the anchor, `depth` and `max_angle_deg`"
@@ -851,4 +885,32 @@ fn remove_decal(ctx: &ToolContext, p: RemoveDecalParams) -> ToolResult<ToolOutpu
     let mut m = resp(&p.object, Some(&name), version);
     m.insert("removed".into(), json!(p.name));
     Ok(ToolOutput::json(Value::Object(m)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_that_are_not_numbers_are_refused() {
+        // JSON cannot carry them, but a tool call in Rust can.
+        let shape = |height, bevel| -> ShapeParam {
+            let s = json!({"ellipse": {"size": [1, 1]}, "fill": "#FF0000"});
+            ShapeParam {
+                height: Some(height),
+                bevel: Some(bevel),
+                ..serde_json::from_value(s).unwrap()
+            }
+        };
+        assert!(build_shapes(&[shape(0.01, 0.01)]).is_ok());
+        for (h, b, field) in [
+            (f32::NAN, 0.01, "height"),
+            (0.01, f32::NAN, "bevel"),
+            (0.01, f32::INFINITY, "bevel"),
+        ] {
+            let e = build_shapes(&[shape(h, b)]).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidArgument);
+            assert!(e.message.contains(field), "{}", e.message);
+        }
+    }
 }
