@@ -532,6 +532,57 @@ mod tests {
     }
 
     #[test]
+    fn a_decal_brings_its_material_over_a_joint() {
+        let mut o = pbr(cube());
+        o.state.paint.ops[0].kind = PaintKind::Pattern {
+            pattern: PatternKind::Tiles,
+            size: Vec2::splat(0.5),
+            gap: 0.1,
+            gap_color: Rgba([9, 9, 9, 255]),
+            colors: vec![Rgba(GREY)],
+            grain: 0.0,
+            offset: None,
+            axis: Vec3::X,
+            space: PaintSpace::Local,
+            seed: 1,
+        };
+        o.state.paint.decals = vec![square(&o, 0.4, None, metal(1.0))];
+        let m = baked_maps(&o);
+        let (f, joint) = (top(&o), Vec3::new(0.0, 1.0, 0.25));
+        let orm = m.orm.as_ref().unwrap();
+        assert_eq!(texel(&o, orm, f, joint), [255, 255, 255, 255]);
+        assert_eq!(texel(&o, &m.color, f, joint), [9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn wear_goes_over_a_decal_material() {
+        let mut o = pbr(cube());
+        hard_edges(&mut o, 0.1);
+        o.state.paint.finish.edges.wear = 1.0;
+        // Over the whole face, edges included.
+        o.state.paint.decals = vec![square(&o, 1.0, None, glow([0, 255, 0], 1.0))];
+        let (f, edge) = (top(&o), Vec3::new(0.0, 1.0, 0.97));
+        let m = baked_maps(&o);
+        let light = m.emissive.as_ref().unwrap();
+        assert_eq!(texel(&o, light, f, TOP), [0, 255, 0, 255]);
+        assert_eq!(texel(&o, light, f, edge), [0, 0, 0, 255]);
+        let orm = m.orm.as_ref().unwrap();
+        assert_eq!(texel(&o, orm, f, edge), [255, 89, 255, 255]);
+
+        // Half worn: halfway from what is under it, decal included.
+        o.state.paint.finish.edges.wear = 0.5;
+        o.version += 1;
+        let m = baked_maps(&o);
+        let orm = m.orm.as_ref().unwrap();
+        assert_eq!(texel(&o, orm, f, edge), [255, 172, 128, 255]);
+        let light = m.emissive.as_ref().unwrap();
+        assert_eq!(texel(&o, light, f, edge), [0, 188, 0, 255]);
+        let tint = o.state.paint.finish.edges.wear_tint;
+        let half = color::mix(Rgba(GREY), tint, 0.5);
+        assert_eq!(texel(&o, &m.color, f, edge), half.0);
+    }
+
+    #[test]
     fn palette_maps_follow_entries() {
         let mut o = pbr(cube());
         let f = top(&o);

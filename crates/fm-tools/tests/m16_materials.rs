@@ -10,8 +10,8 @@ use fm_scene::decal::{
 use fm_scene::history::Checkpoint;
 use fm_scene::object::ObjectState;
 use fm_scene::paint::{
-    BevelCurve, EdgeFinish, EdgeOverride, Finish, FinishOverride, Maps, PaintKind, PaintOp,
-    ReliefFinish, ReliefOverride, SurfaceFinish, SurfaceOverride,
+    BevelCurve, EdgeFinish, EdgeOverride, Finish, FinishOverride, MapSet, Maps, PaintKind, PaintOp,
+    ReliefFinish, ReliefOverride, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{Object, Rgba};
 use fm_tools::{ErrorCode, ToolContext};
@@ -954,4 +954,183 @@ fn render_texture_shows_the_material_channels() {
     assert!(shown("emissive").contains(&[0, 255, 0, 255]));
     set("texture", "color");
     all.iter().for_each(|ch| refused(ch, "maps=\"pbr\""));
+}
+
+/// The textured box with these maps at 256 px, and the face on its top.
+fn decal_box(env: &Env, maps: &str) -> u32 {
+    let faces = textured_box(env, maps);
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 256}),
+    );
+    IdList::parse(faces["top"].as_str().unwrap())
+        .unwrap()
+        .sorted()[0]
+}
+
+/// Draw "mark" on the middle of the face `top`, facing up: x right, y towards -Z.
+fn mark(env: &Env, top: u32, shapes: Value) -> Value {
+    let args = json!({"object": "box", "name": "mark", "at": {"face": top}, "shapes": shapes});
+    env.call("paint_decal", args).json
+}
+
+/// A square of half side 0.2 m in the middle of the drawing, with these other fields.
+fn small_square(with: Value) -> Value {
+    let mut s =
+        json!({"polygon": {"points": [[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]]}});
+    s.as_object_mut()
+        .unwrap()
+        .extend(with.as_object().unwrap().clone());
+    s
+}
+
+fn maps_of(env: &Env) -> Arc<MapSet> {
+    env.engine
+        .read("box", |o| Ok(fm_paint::baked_maps(o)))
+        .unwrap()
+}
+
+/// The texels of a map in the middle of the face `top`, inside the square, and near a
+/// corner of that face, outside it.
+fn inside_and_outside(env: &Env, top: u32, t: &Texture) -> ([u8; 4], [u8; 4]) {
+    let (s, _) = state(env);
+    let face = s.meshes.values().next().unwrap().face(top).unwrap();
+    let uv = face.uvs.as_ref().unwrap();
+    // The face is a square: blends of its corners.
+    let middle: Vec2 = uv.iter().copied().sum::<Vec2>() / uv.len() as f32;
+    (
+        t.sample_nearest(middle),
+        t.sample_nearest(middle.lerp(uv[0], 0.8)),
+    )
+}
+
+#[test]
+fn a_shape_can_change_only_the_material() {
+    let env = Env::new("m16-decal-material");
+    let top = decal_box(&env, "pbr");
+    let before = maps_of(&env);
+    let r = mark(&env, top, json!([small_square(json!({"metallic": 1}))]));
+    assert_eq!(r.get("warnings"), None);
+    let after = maps_of(&env);
+    assert_eq!(after.color, before.color);
+    let (inside, outside) = inside_and_outside(&env, top, after.orm.as_ref().unwrap());
+    assert_eq!((inside[2], outside[2]), (255, 0));
+    // Only what is given changes: the roughness stays.
+    assert_eq!((inside[1], outside[1]), (255, 255));
+}
+
+#[test]
+fn a_glowing_shape_exports_emissive() {
+    let env = Env::new("m16-decal-glow");
+    let top = decal_box(&env, "pbr");
+    let square = small_square(json!({"emissive": "#00FF00", "emissive_strength": 4}));
+    mark(&env, top, json!([square]));
+    let r = env.call("bake_texture", json!({"object": "box"})).json;
+    assert!(
+        r["maps"].as_array().unwrap().contains(&json!("emissive")),
+        "{r}"
+    );
+    let maps = maps_of(&env);
+    assert_eq!(maps.emissive_strength, 4.0);
+    let (inside, outside) = inside_and_outside(&env, top, maps.emissive.as_ref().unwrap());
+    assert_eq!((inside, outside), ([0, 255, 0, 255], [0, 0, 0, 255]));
+}
+
+#[test]
+fn an_empty_shape_is_refused() {
+    let env = Env::new("m16-decal-empty");
+    let top = decal_box(&env, "pbr");
+    let before = state(&env);
+    let err = |shape: Value| {
+        let args = json!({"object": "box", "name": "mark", "at": {"face": top},
+                          "shapes": [small_square(json!({"fill": "#FF0000"})), shape]});
+        let e = env.err("paint_decal", args);
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "{}", e.message);
+        assert!(e.message.starts_with("shape 1"), "{}", e.message);
+        e.message
+    };
+    let m = err(small_square(json!({})));
+    for field in [
+        "fill",
+        "metallic",
+        "roughness",
+        "emissive",
+        "emissive_strength",
+    ] {
+        assert!(m.contains(field), "{field} missing from: {m}");
+    }
+    // A strength of no light does nothing, with or without something else.
+    for shape in [
+        json!({"emissive_strength": 2}),
+        json!({"emissive_strength": 2, "fill": "#FF0000"}),
+        json!({"emissive_strength": 2, "metallic": 1}),
+    ] {
+        let m = err(small_square(shape));
+        assert!(m.contains("set `emissive` too"), "{m}");
+    }
+    for (field, bad) in [
+        ("metallic", json!(1.5)),
+        ("roughness", json!(-0.1)),
+        ("roughness", json!(1e300)),
+        ("emissive", json!("red")),
+        ("emissive_strength", json!(101)),
+    ] {
+        let mut shape = json!({"emissive": "#FFFFFF"});
+        shape[field] = bad;
+        let m = err(small_square(shape));
+        assert!(m.contains(field), "{field} missing from: {m}");
+    }
+    assert_eq!(state(&env), before);
+}
+
+#[test]
+fn a_material_shape_in_color_maps_warns() {
+    let env = Env::new("m16-decal-color");
+    let top = decal_box(&env, "color");
+    let before = maps_of(&env);
+    let r = mark(
+        &env,
+        top,
+        json!([
+            small_square(json!({"metallic": 1})),
+            small_square(json!({"metallic": 0.5, "emissive": "#FF0000"})),
+        ]),
+    );
+    let warnings = r["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let w = warnings[0].as_str().unwrap();
+    // Each field once.
+    assert!(
+        w.contains(": metallic, emissive;") && w.contains("maps=\"pbr\""),
+        "{w}"
+    );
+    // Stored, and nothing drawn.
+    assert_eq!(
+        state(&env).0.paint.decals[0].shapes[0].surface.metallic,
+        Some(1.0)
+    );
+    assert_eq!(maps_of(&env).color, before.color);
+}
+
+#[test]
+fn list_decals_says_what_each_drawing_has() {
+    let env = Env::new("m16-decal-list");
+    let top = decal_box(&env, "pbr");
+    let has = || env.call("list_decals", json!({"object": "box"})).json["decals"][0]["has"].clone();
+    let fill = small_square(json!({"fill": "#FF0000"}));
+    let metal = small_square(json!({"metallic": 1}));
+    mark(&env, top, json!([fill]));
+    assert_eq!(has(), json!(["color"]));
+    mark(&env, top, json!([metal]));
+    assert_eq!(has(), json!(["material"]));
+    mark(&env, top, json!([metal, fill]));
+    assert_eq!(has(), json!(["color", "material"]));
+    // No tool sets a height yet.
+    env.engine
+        .mutate(&ToolContext::new(&env.engine), "box", |o| {
+            o.state.paint.decals[0].shapes[0].height = -0.001;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(has(), json!(["color", "material", "relief"]));
 }

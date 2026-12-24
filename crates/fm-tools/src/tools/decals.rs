@@ -1,13 +1,14 @@
 //! Decal tools: vector drawings projected on a node and baked into its texture.
 
 use super::common::*;
+use super::finish::{SurfaceParam, names_warning, unused_fields};
 use super::paint::{check_positive, check_unit, parse_color, require_texture};
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
-use fm_scene::paint::{BevelCurve, Rgba, SurfaceOverride};
+use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
 use glam::{Mat4, Vec2, Vec3};
 use schemars::JsonSchema;
@@ -76,7 +77,7 @@ pub enum FillParam {
     Radial { radial: Vec<String> },
 }
 
-/// One shape of the drawing: exactly one of ellipse, polygon or stroke. Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
+/// One shape of the drawing: exactly one of ellipse, polygon or stroke, with a `fill`, material fields (metallic, roughness, emissive), or both. Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShapeParam {
@@ -86,8 +87,21 @@ pub struct ShapeParam {
     pub polygon: Option<PolygonParam>,
     #[serde(default)]
     pub stroke: Option<StrokeParam>,
-    /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}.
-    pub fill: FillParam,
+    /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}. Leave it out to change only the material.
+    #[serde(default)]
+    pub fill: Option<FillParam>,
+    /// 0 = not a metal, 1 = bare metal (default: as under the shape). Needs maps="pbr" (set_paint_mode).
+    #[serde(default)]
+    pub metallic: Option<f32>,
+    /// 0 = mirror, 1 = matte (default: as under the shape). Needs maps="pbr".
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// Color of the light the shape gives off; "#000000" turns off the light under it (default: as under the shape). Needs maps="pbr".
+    #[serde(default)]
+    pub emissive: Option<String>,
+    /// Multiplier of the shape's `emissive`, 0-100 (default 1). Needs `emissive`, and maps="pbr".
+    #[serde(default)]
+    pub emissive_strength: Option<f32>,
     /// Name for `clip`.
     #[serde(default)]
     pub id: Option<String>,
@@ -196,7 +210,8 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and \
 brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
-Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. Small drawings need pixels: \
+Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. \
+With maps=\"pbr\" a shape can also set metallic, roughness and emissive, with or without a `fill`. Small drawings need pixels: \
 the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. \
 Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\"at\":{\"point\":[0,1.2,0.1],\"normal\":[0,0,1]},\
 \"shapes\":[{\"id\":\"disc\",\"ellipse\":{\"size\":[0.3,0.3]},\"fill\":\"#F5F0E0\"},\
@@ -208,7 +223,7 @@ Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\
             "paint",
             Read,
             Object,
-            "List the drawings of an object: name, node, size in meters and in texels, number of shapes. \
+            "List the drawings of an object: name, node, size in meters and in texels, number of shapes, and what they set (`has`: color, material, relief). \
 Example: list_decals {\"object\":\"clock\"}",
             list_decals,
         ),
@@ -371,6 +386,30 @@ fn fill(f: &FillParam, g: &DecalGeom, what: &str) -> ToolResult<DecalFill> {
     })
 }
 
+/// The material a shape sets, validated. `what` names the shape in errors.
+fn material(s: &ShapeParam, what: &str) -> ToolResult<SurfaceOverride> {
+    let surface = SurfaceParam {
+        metallic: s.metallic,
+        roughness: s.roughness,
+        roughness_variation: None,
+        emissive: s.emissive.clone(),
+        emissive_strength: s.emissive_strength,
+    }
+    .to_override(&format!("{what}: "))?;
+    // The strength goes with the color: what is under the shape keeps its own.
+    if surface.emissive_strength.is_some() && surface.emissive.is_none() {
+        return Err(ToolError::invalid(format!(
+            "{what}: emissive_strength has no effect alone: set `emissive` too"
+        )));
+    }
+    if s.fill.is_none() && surface.is_empty() {
+        return Err(ToolError::invalid(format!(
+            "{what}: nothing to draw: give fill, metallic, roughness, emissive or emissive_strength"
+        )));
+    }
+    Ok(surface)
+}
+
 fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
     if !(1..=MAX_SHAPES).contains(&params.len()) {
         return Err(ToolError::invalid(format!(
@@ -406,9 +445,11 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
                 "{what}: softness must be a size in meters, 0 or more"
             )));
         }
+        let surface = material(s, &what)?;
+        let fill = s.fill.as_ref().map(|f| fill(f, &geom, &what)).transpose()?;
         out.push(DecalShape {
             id: s.id.clone(),
-            fill: Some(fill(&s.fill, &geom, &what)?),
+            fill,
             geom,
             opacity: check_unit(s.opacity.unwrap_or(1.0), &format!("{what}: opacity"))?,
             softness,
@@ -417,10 +458,24 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
             height: 0.0,
             bevel: 0.0,
             bevel_curve: BevelCurve::default(),
-            surface: SurfaceOverride::default(),
+            surface,
         });
     }
     Ok(out)
+}
+
+/// The warning for materials that the maps of the object do not show.
+fn material_warning(maps: Maps, shapes: &[DecalShape]) -> Option<String> {
+    // Each field once, whatever the number of shapes that set it.
+    let mut set = FinishOverride::default();
+    for s in shapes {
+        set.merge(&FinishOverride {
+            surface: s.surface,
+            ..Default::default()
+        });
+    }
+    let names: Vec<&str> = unused_fields(maps, &set).map(|(_, field)| field).collect();
+    names_warning(maps, &names)
 }
 
 // ---------------------------------------------------------------- placement
@@ -634,6 +689,19 @@ fn describe(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Option<f32> {
         .reduce(f32::min)
 }
 
+/// What the shapes of a drawing set.
+fn contents(d: &Decal) -> Vec<&'static str> {
+    let any = |f: fn(&DecalShape) -> bool| d.shapes.iter().any(f);
+    [
+        ("color", any(|s| s.fill.is_some())),
+        ("material", any(|s| !s.surface.is_empty())),
+        ("relief", any(|s| s.height != 0.0)),
+    ]
+    .into_iter()
+    .filter_map(|(name, has)| has.then_some(name))
+    .collect()
+}
+
 fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput> {
     validate_name("decal", &p.name)?;
     let shapes = build_shapes(&p.shapes)?;
@@ -678,6 +746,7 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         out.insert("face".into(), json!(fr.face));
         let thin = describe(o, &d, &mut out);
         let mut warnings = Vec::new();
+        warnings.extend(material_warning(o.state.paint.maps, &d.shapes));
         if out["faces_touched"] == json!(0) {
             warnings.push(
                 "no face is under the drawing: check the anchor, `depth` and `max_angle_deg`"
@@ -752,6 +821,7 @@ fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput>
                     .collect();
                 m.insert("nodes".into(), json!(nodes));
                 describe(o, d, &mut m);
+                m.insert("has".into(), json!(contents(d)));
                 Value::Object(m)
             })
             .collect();
