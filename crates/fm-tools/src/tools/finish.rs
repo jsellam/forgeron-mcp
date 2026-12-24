@@ -380,6 +380,35 @@ pub(super) fn palette_material(s: &SurfaceFinish) -> SurfaceOverride {
     }
 }
 
+/// The surface override that gives faces the material of a palette entry (`None` when it has
+/// none), on an object with these default surface settings. An unset field would follow the
+/// object: where its default is not the plain value, the plain value is written.
+pub(super) fn entry_surface(
+    entry: Option<&SurfaceOverride>,
+    object: &SurfaceFinish,
+) -> SurfaceOverride {
+    fn plain<T: PartialEq>(set: Option<T>, plain: T, object: T) -> Option<T> {
+        set.or((object != plain).then_some(plain))
+    }
+    let e = entry.copied().unwrap_or_default();
+    let d = SurfaceFinish::default();
+    SurfaceOverride {
+        metallic: plain(e.metallic, d.metallic, object.metallic),
+        roughness: plain(e.roughness, d.roughness, object.roughness),
+        roughness_variation: plain(
+            e.roughness_variation,
+            d.roughness_variation,
+            object.roughness_variation,
+        ),
+        emissive: plain(e.emissive, d.emissive, object.emissive),
+        emissive_strength: plain(
+            e.emissive_strength,
+            d.emissive_strength,
+            object.emissive_strength,
+        ),
+    }
+}
+
 /// Whether nothing shows this setting with these maps.
 fn unused(maps: Maps, sec: &str, field: &str) -> bool {
     match (maps, sec) {

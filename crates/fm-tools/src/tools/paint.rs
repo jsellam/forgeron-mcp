@@ -2,8 +2,8 @@
 
 use super::common::*;
 use super::finish::{
-    SetFinishParams, SurfaceParam, finish_json, material_json, opt_color, override_json,
-    palette_material, r3, unused_warning,
+    SetFinishParams, SurfaceParam, entry_surface, finish_json, material_json, opt_color,
+    override_json, palette_material, r3, unused_warning,
 };
 use super::uv::AxisParam;
 use crate::context::ToolContext;
@@ -713,8 +713,8 @@ fn paint_flat(
             PaintMode::Texture => {
                 // An entry is a color and its material, which may be none.
                 let surface = palette_index.map(|i| {
-                    let entries = &o.state.paint.palette_surface;
-                    entries.get(&i).copied().unwrap_or_default()
+                    let d = &o.state.paint;
+                    entry_surface(d.palette_surface.get(&i), &d.finish.surface)
                 });
                 let op = PaintOp::new(Some(id), PaintKind::Fill { color });
                 (
@@ -754,16 +754,15 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
                     )));
                 }
                 // Palette entry i becomes op i: face slots stay as they are.
-                let ops = o
-                    .state
-                    .paint
+                let d = &o.state.paint;
+                let ops = d
                     .palette
                     .iter()
                     .enumerate()
                     .map(|(i, &c)| {
                         let mut op = PaintOp::new(None, PaintKind::Fill { color: c });
-                        let surface = o.state.paint.palette_surface.get(&(i as u16));
-                        op.finish.surface = surface.copied().unwrap_or_default();
+                        let entry = d.palette_surface.get(&(i as u16));
+                        op.finish.surface = entry_surface(entry, &d.finish.surface);
                         op
                     })
                     .collect();
@@ -900,7 +899,7 @@ fn set_palette_color(ctx: &ToolContext, p: SetPaletteColorParams) -> ToolResult<
         surface: given.to_override("")?,
         ..Default::default()
     };
-    let ((idx, material, maps), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+    let ((idx, first, material, maps), version) = ctx.engine.mutate(ctx, &p.object, |o| {
         let n = o.state.paint.palette.len();
         let i = match p.index {
             Some(i) if (i as usize) < n => {
@@ -945,13 +944,25 @@ fn set_palette_color(ctx: &ToolContext, p: SetPaletteColorParams) -> ToolResult<
                 entries.insert(i, material);
             }
         }
-        Ok((i, material_json(entries.get(&i)), o.state.paint.maps))
+        let d = &o.state.paint;
+        let first = d.palette.iter().position(|&c| c == color);
+        let material = material_json(d.palette_surface.get(&i));
+        Ok((i, first, material, d.maps))
     })?;
     let mut m = resp(&p.object, None, version);
     m.insert("index".into(), json!(idx));
     m.insert("color".into(), json!(color.hex()));
     if let Some(material) = material {
         m.insert("material".into(), material);
+    }
+    if let Some(first) = first.filter(|&f| f < idx as usize) {
+        m.insert(
+            "note".into(),
+            json!(format!(
+                "in palette mode, paint_faces with color {} uses entry {first}, which has the same color; palette_index {idx} selects this one",
+                color.hex()
+            )),
+        );
     }
     if let Some(w) = unused_warning(maps, &ov) {
         // This tool has the fields of the section at its top level.

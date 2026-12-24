@@ -534,6 +534,15 @@ fn palette_entries_carry_their_material() {
     let plain = set_color(json!({"color": "#C0C0C0", "metallic": 0}));
     assert_ne!(plain["index"], metal);
     assert_eq!(plain.get("material"), None);
+    // Painting by color finds the metal, which came first: the response says so.
+    assert_eq!(r.get("note"), None);
+    let note = plain["note"].as_str().unwrap();
+    assert!(
+        note.contains("uses entry 0") && note.contains("palette_index 1"),
+        "{note}"
+    );
+    let r = paint(&env, faces["bottom"].clone(), json!({"color": "#C0C0C0"}));
+    assert_eq!(r["palette_index"], metal);
     // An index changes what is given and keeps the rest; default values are no material.
     let r = set_color(
         json!({"index": 2, "color": "#FF8000", "emissive": "#FF8000", "emissive_strength": 5}),
@@ -650,6 +659,46 @@ fn object_defaults_reach_the_palette() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn a_plain_entry_stays_plain_on_a_metal_object() {
+    let env = Env::new("m16-palette-plain");
+    let faces = textured_box(&env, "pbr");
+    let metal = json!({"metallic": 1, "roughness": 0.2, "roughness_variation": 0.1,
+                       "emissive": "#FF0000", "emissive_strength": 3});
+    env.call("set_finish", json!({"object": "box", "surface": metal}));
+    let plain = json!({"metallic": 0, "roughness": 1, "roughness_variation": 0,
+                       "emissive": "#000000", "emissive_strength": 1});
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": faces["top"], "surface": plain}),
+    );
+    let surface = |ids: &Value| {
+        let op = op(&env, ids);
+        state(&env).0.paint.finish.resolve(&op.finish).surface
+    };
+    let metal = SurfaceFinish {
+        // An entry has no roughness variation.
+        roughness_variation: 0.0,
+        ..surface(&faces["front"])
+    };
+    assert_eq!(metal.metallic, 1.0);
+    for mode in ["palette", "texture"] {
+        env.call("set_paint_mode", json!({"object": "box", "mode": mode}));
+    }
+    assert_eq!(surface(&faces["top"]), SurfaceFinish::default());
+    assert_eq!(surface(&faces["front"]), metal);
+
+    let i = env
+        .call(
+            "set_palette_color",
+            json!({"object": "box", "color": "#123456"}),
+        )
+        .json["index"]
+        .clone();
+    paint(&env, faces["front"].clone(), json!({"palette_index": i}));
+    assert_eq!(surface(&faces["front"]), SurfaceFinish::default());
 }
 
 #[test]
