@@ -89,6 +89,45 @@ pub fn build_car(env: &Env) {
     }
 }
 
+/// The scene of the version 3 and 4 fixtures (`tests/fixtures`): an unwrapped 1 m crate
+/// painted with two materials and a decal, a checkpoint "before", then a second box.
+pub fn old_scene(env: &Env) {
+    env.call("create_object", json!({"object": "old"}));
+    let b = env.call(
+        "create_box",
+        json!({"object": "old", "size": [1, 1, 1], "center": [0, 0.5, 0]}),
+    );
+    let unwrap = json!({"object": "old", "method": "box", "options": {"resolution": 256}});
+    env.call("unwrap", unwrap.clone());
+    env.call(
+        "set_paint_mode",
+        json!({"object": "old", "mode": "texture", "resolution": 256}),
+    );
+    env.call(
+        "paint_material",
+        json!({"object": "old", "selector": {"all": true}, "preset": "wood_planks"}),
+    );
+    env.call(
+        "paint_material",
+        json!({"object": "old", "selector": b.json["faces"]["top"], "preset": "stone_bricks"}),
+    );
+    env.call(
+        "paint_decal",
+        json!({"object": "old", "name": "badge",
+        "at": {"point": [0, 0.5, 0.5], "normal": [0, 0, 1]},
+        "shapes": [
+            {"ellipse": {"size": [0.5, 0.4]}, "fill": "#C0392B"},
+            {"stroke": {"points": [[-0.18, 0], [0.18, 0]], "width": 0.08}, "fill": "#F4F1E8"},
+        ]}),
+    );
+    env.call("checkpoint", json!({"object": "old", "name": "before"}));
+    env.call(
+        "create_box",
+        json!({"object": "old", "size": [0.5, 0.5, 0.5], "center": [1.2, 0.25, 0]}),
+    );
+    env.call("unwrap", unwrap);
+}
+
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let dec = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut r = dec.read_info().unwrap();
