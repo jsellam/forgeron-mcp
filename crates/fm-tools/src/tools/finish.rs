@@ -112,7 +112,7 @@ pub(super) struct ReliefParam {
     /// Depth of a pattern's joints in meters, 0-1 (default 0: flat). It is shading, not geometry: the silhouette does not change.
     #[serde(default)]
     pub joint: Option<f32>,
-    /// Width in meters, 0-1, of the slope between a joint and the top of the cell, measured from the joint inward (default 0: no slope, a sharp step).
+    /// Width in meters, 0-1, of the slope between a joint and the top of the cell, measured from the joint inward (default 0: as wide as the joint is deep).
     #[serde(default)]
     pub bevel: Option<f32>,
     /// Shape of that slope, from the joint inward to the top of the cell (default "smoothstep").

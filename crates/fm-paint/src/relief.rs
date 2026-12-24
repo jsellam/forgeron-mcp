@@ -42,6 +42,11 @@ fn rise(inside: f32, bevel: f32, c: BevelCurve) -> f32 {
     }
 }
 
+/// The width of a bevel stored as `bevel`: 0 means as wide as its shape is high or deep.
+fn bevel_width(bevel: f32, height: f32) -> f32 {
+    if bevel > 0.0 { bevel } else { height.abs() }
+}
+
 /// Height at the distance `inside` the outline (positive inside, negative outside) of a
 /// shape of full `height`. A negative one goes down along the same curve.
 pub fn profile(inside: f32, height: f32, bevel: f32, c: BevelCurve) -> f32 {
@@ -94,7 +99,8 @@ pub fn ellipse_distance(p: Vec2, radii: Vec2) -> f32 {
 }
 
 /// Signed distance to the outline of a shape, like [`decal::distance`] but exact for
-/// ellipses too.
+/// ellipses too. Tapered strokes keep the first order: where the width changes fast, their
+/// bevel is slightly uneven.
 fn distance(g: &DecalGeom, p: Vec2) -> f32 {
     match g {
         DecalGeom::Ellipse {
@@ -165,12 +171,7 @@ impl<'a> DecalRelief<'a> {
     fn new(d: &'a Decal) -> Option<DecalRelief<'a>> {
         let mut groups: Vec<Group> = Vec::new();
         for (i, s) in d.shapes.iter().enumerate() {
-            // As documented on the field, 0 means the absolute height.
-            let bevel = if s.bevel > 0.0 {
-                s.bevel
-            } else {
-                s.height.abs()
-            };
+            let bevel = bevel_width(s.bevel, s.height);
             if let Some(g) = groups.last_mut()
                 && (g.height, g.bevel, g.curve, g.clip) == (s.height, bevel, s.bevel_curve, s.clip)
             {
@@ -348,7 +349,11 @@ impl<'a> HeightField<'a> {
                 let Some(cell) = pattern_cell(kind, q, f.op_normal) else {
                     return;
                 };
-                top = rise(cell.border - half_gap(*gap), r.bevel, r.bevel_curve);
+                // The border is the one of the color. In `cells` it is not a true distance
+                // (half the difference between the two nearest sites), so the slope is
+                // wider in some places than in others.
+                let bevel = bevel_width(r.bevel, r.joint);
+                top = rise(cell.border - half_gap(*gap), bevel, r.bevel_curve);
                 if r.joint != 0.0 {
                     h.add(-r.joint * (1.0 - top) * f.stretch, 1.0 - top);
                 }
@@ -798,7 +803,6 @@ mod tests {
                         assert_eq!(h.sunk, 0.0);
                         tops += 1;
                     } else {
-                        assert!(bevel > 0.0, "a step has no slope");
                         assert!(h.local > -0.003 && h.local < 0.0, "{h:?}");
                         near(h.sunk, -h.local / 0.003);
                         slopes += 1;
@@ -807,6 +811,33 @@ mod tests {
             }
             assert!(joints > 50 && slopes > 50 && tops > 50, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_joint_alone_slopes_as_wide_as_it_is_deep() {
+        let joint = |bevel| ReliefFinish {
+            joint: 0.02,
+            bevel,
+            bevel_curve: BevelCurve::Linear,
+            ..Default::default()
+        };
+        // A joint runs along y = 0, from -0.025 to 0.025; the cells are 0.25 high.
+        let tiles = pattern(PatternKind::Tiles, 0.05, PaintSpace::Local);
+        let at = |bevel, y| top(&painted(tiles.clone(), joint(bevel)), 0.2, y);
+        for (y, h) in [(0.0, -0.02), (0.024, -0.02), (0.035, -0.01), (0.046, 0.0)] {
+            near(at(0.0, y).local, h);
+            assert_eq!(at(0.0, y), at(0.02, y));
+        }
+        // Far wider than the cell: the top is never reached.
+        let h = at(100.0, 0.125);
+        assert!(h.local > -0.02 && h.local < -0.0199, "{h:?}");
+        // Without a joint there is nothing to slope from: the grain stops at the gap.
+        let mut o = painted(tiles, joint(0.0));
+        let r = &mut o.state.paint.finish.relief;
+        (r.joint, r.grain) = (0.0, 0.01);
+        assert_eq!(top(&o, 0.2, 0.024), Height::default());
+        let h = top(&o, 0.2, 0.026);
+        assert!(h.local.is_finite() && h.local != 0.0, "{h:?}");
     }
 
     #[test]
@@ -919,9 +950,12 @@ mod tests {
         ];
         for kind in kinds {
             o.state.paint.ops[0].kind = kind;
-            for size in sizes {
+            for (size, joint) in sizes
+                .iter()
+                .flat_map(|s| [(*s, 1.0), (*s, 0.0), (*s, 1e-45)])
+            {
                 o.state.paint.finish.relief = ReliefFinish {
-                    joint: 1.0,
+                    joint,
                     bevel: size,
                     grain: 1.0,
                     grain_scale: size,
