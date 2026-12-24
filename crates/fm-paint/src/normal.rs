@@ -105,9 +105,8 @@ pub(crate) fn weights(tri: &[TriCorner], p: Vec3) -> [f32; 3] {
 fn shown(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, tri: &[TriCorner]) -> Vec3 {
     let f = frame(tri, weights(tri, s.local));
     let mut n = f.n;
-    if let (Some(fin), Some(e)) = (&fc.finish, &mc.edges) {
-        let (edges, e) = (e.of(s.face), &fin.edges);
-        n = edges::rounded(edges, n, e.round, e.angle, fc.world, s.local);
+    if let (Some(fin), Some(around)) = (&fc.finish, mc.around.get(&s.face)) {
+        n = edges::rounded(around, n, fin.edges.round, fc.world, s.local);
     }
     if let Some(r) = &mc.relief
         && fc.local_texel > 0.0
@@ -131,7 +130,7 @@ impl Baker<'_> {
         let corners: BTreeMap<MeshId, Vec<TriCorner>> = self
             .meshes
             .iter()
-            .filter(|(_, mc)| mc.relief.is_some() || mc.rounded)
+            .filter(|(_, mc)| mc.relief.is_some() || !mc.around.is_empty())
             .map(|(mid, _)| {
                 let mesh = &self.o.state.meshes[mid];
                 let uv = corner_uvs(&self.o.state.paint, mesh, self.res, self.res);

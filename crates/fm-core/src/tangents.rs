@@ -164,6 +164,7 @@ mod tests {
         let corners = triangle_corners(&mesh, &one_point, true);
         assert!(corners.iter().all(|c| c.tangent.w == 1.0), "{corners:?}");
     }
+
     #[test]
     fn corners_come_in_face_then_triangle_order() {
         // The bake finds a triangle by its index here, so faces without UVs count too, and
