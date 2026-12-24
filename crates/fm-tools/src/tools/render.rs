@@ -6,7 +6,10 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::math::round_vec;
 use fm_core::{FaceId, Mesh, ToolError, ToolResult};
-use fm_render::{Overlays, Pivot, RenderItem, RenderOptions, Style, View, Window};
+use fm_render::{
+    MaterialSample, Overlays, Pivot, RenderItem, RenderOptions, Style, View, Window, pbr,
+};
+use fm_scene::paint::{MapSet, Maps, PaintMode, Texture};
 use fm_scene::{NodeId, Object, PaintData};
 use glam::{Mat4, Vec2, Vec3};
 use schemars::JsonSchema;
@@ -23,7 +26,9 @@ pub struct SceneSnapshot {
     pub pivots: Vec<(String, Mat4)>,
     pub paint: PaintData,
     /// Baked texture (texture paint mode).
-    pub texture: Option<Arc<fm_scene::paint::Texture>>,
+    pub texture: Option<Arc<Texture>>,
+    /// The maps to light the object with; `None` with maps="color", which is only colored.
+    pub maps: Option<Arc<MapSet>>,
     pub bounds: Option<(Vec3, Vec3)>,
 }
 
@@ -55,14 +60,17 @@ pub fn snapshot(
             items.push((o.node_name(id).to_string(), mesh, world));
         }
     }
+    let paint = &o.state.paint;
+    let textured = paint.mode == PaintMode::Texture;
+    let maps = (textured || paint.maps == Maps::Pbr).then(|| fm_paint::baked_maps(o));
     SceneSnapshot {
         object: o.name.clone(),
         version: o.version,
         items,
         pivots,
-        paint: o.state.paint.clone(),
-        texture: (o.state.paint.mode == fm_scene::paint::PaintMode::Texture)
-            .then(|| fm_paint::baked(o)),
+        paint: paint.clone(),
+        texture: maps.as_ref().filter(|_| textured).map(|m| m.color.clone()),
+        maps: maps.filter(|_| paint.maps == Maps::Pbr),
         bounds,
     }
 }
@@ -88,6 +96,41 @@ pub fn paint_shade<'a>(
         }),
         None => Box::new(palette_shade(&snap.paint, mesh)),
     }
+}
+
+/// Face material as exported: the maps at the point where the exported face samples them,
+/// which is its swatch in palette mode, and texel (0,0) for a face without UVs. `None` for
+/// objects with maps="color".
+pub fn paint_material<'a>(
+    snap: &'a SceneSnapshot,
+    mesh: &'a Mesh,
+) -> Option<Box<dyn Fn(FaceId, Option<Vec2>) -> MaterialSample + Sync + 'a>> {
+    let maps = snap.maps.as_ref()?;
+    let palette = snap.texture.is_none();
+    Some(Box::new(move |f, uv| {
+        let at = if palette {
+            PaintData::palette_uv(mesh.face(f).and_then(|x| x.paint))
+        } else {
+            uv.unwrap_or(Vec2::ZERO)
+        };
+        let orm = maps
+            .orm
+            .as_ref()
+            .map_or([255; 4], |t| t.sample_bilinear(at));
+        let [occlusion, roughness, metallic, _] = orm.map(|v| v as f32 / 255.0);
+        let emissive = maps.emissive.as_ref().map_or(Vec3::ZERO, |t| {
+            let [r, g, b, _] = t.sample_decoded(at, |c| c.map(pbr::linear));
+            Vec3::new(r, g, b) * maps.emissive_strength
+        });
+        MaterialSample {
+            base: maps.color.sample_bilinear(at),
+            metallic: metallic * maps.metallic,
+            roughness: roughness * maps.roughness,
+            occlusion,
+            emissive,
+            normal: None,
+        }
+    }))
 }
 
 /// Face color from palette paint data.
@@ -501,15 +544,25 @@ pub fn with_items<R>(
             }
         })
         .collect();
+    // The checker and the smoothing groups are diagrams: they stay under the plain light.
+    let materials: Vec<_> = snap
+        .items
+        .iter()
+        .map(|(_, m, _)| match colors {
+            FaceColors::Paint => paint_material(snap, m),
+            FaceColors::Checker | FaceColors::Smoothing => None,
+        })
+        .collect();
     let items: Vec<RenderItem> = snap
         .items
         .iter()
-        .zip(&shades)
-        .map(|((name, mesh, world), shade)| RenderItem {
+        .zip(shades.iter().zip(&materials))
+        .map(|((name, mesh, world), (shade, material))| RenderItem {
             name: name.clone(),
             mesh,
             world: *world,
             shade: shade.as_ref(),
+            material: material.as_deref(),
         })
         .collect();
     let pivots: Vec<Pivot> = snap

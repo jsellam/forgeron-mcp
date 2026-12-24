@@ -14,6 +14,7 @@ use fm_scene::paint::{
     ReliefFinish, ReliefOverride, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{Object, Rgba};
+use fm_tools::tools::render::{paint_material, snapshot};
 use fm_tools::{ErrorCode, ToolContext};
 use glam::{Mat4, Vec2};
 use serde_json::{Value, json};
@@ -1382,4 +1383,223 @@ fn list_decals_says_what_each_drawing_has() {
         })
         .unwrap();
     assert_eq!(has(), json!(["color", "material", "relief"]));
+}
+
+/// Export the box and check every triangle at its UV centroid: the material that the images
+/// and factors of the GLB give there is the one `render` lights.
+fn assert_render_samples_the_glb(env: &Env) {
+    let glb = export(
+        env,
+        "export_glb",
+        json!({"object": "box", "path": "box.glb"}),
+    );
+    let material = &glb.json["materials"][0];
+    let pbr = &material["pbrMetallicRoughness"];
+    let (doc, buffers, _) = gltf::import_slice(&glb.file).expect("valid glb");
+    let texture = |info: &Value| {
+        let image = &glb.json["images"][glb.image(info)];
+        let listed = glb.answer["textures"].as_array().unwrap();
+        let t = listed.iter().find(|t| t["name"] == image["name"]).unwrap();
+        let size = |k: &str| t[k].as_u64().unwrap() as u32;
+        Texture {
+            width: size("width"),
+            height: size("height"),
+            rgba: glb
+                .pixels(info)
+                .chunks(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect(),
+        }
+    };
+    let color = texture(&pbr["baseColorTexture"]);
+    let orm = texture(&pbr["metallicRoughnessTexture"]);
+    let emissive = texture(&material["emissiveTexture"]);
+    let factor = |k: &str| pbr[k].as_f64().unwrap() as f32;
+    let glow = strength(material).unwrap_or(1.0) as f32;
+    let linear = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+
+    let snap = env
+        .engine
+        .read("box", |o| {
+            Ok(snapshot(o, o.root(), false, &Default::default()))
+        })
+        .unwrap();
+    let (_, mesh, _) = &snap.items[0];
+    let shown = paint_material(&snap, mesh).expect("pbr objects have a material");
+    let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+    let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+    let uvs: Vec<[f32; 2]> = reader.read_tex_coords(0).unwrap().into_f32().collect();
+    let indices: Vec<u32> = reader.read_indices().unwrap().into_u32().collect();
+    let mut triangles = indices.chunks(3);
+    let mut seen = BTreeSet::new();
+    for (f, face) in mesh.faces() {
+        for t in fm_core::triangulate::triangulate(&mesh.face_points(face)) {
+            let corners = triangles.next().unwrap().iter();
+            let at = corners
+                .map(|&i| Vec2::from_array(uvs[i as usize]))
+                .sum::<Vec2>()
+                / 3.0;
+            let uv = face.uvs.as_ref();
+            let m = shown(f, uv.map(|u| (u[t[0]] + u[t[1]] + u[t[2]]) / 3.0));
+            let near = |a: f32, b: f32, what: &str| {
+                assert!((a - b).abs() < 0.01, "face {f}, {what}: {a}, not {b}");
+            };
+            let want = color.sample_bilinear(at);
+            for (a, b) in m.base.into_iter().zip(want) {
+                near(a as f32 / 255.0, b as f32 / 255.0, "color");
+            }
+            let want = orm.sample_bilinear(at).map(|v| v as f32 / 255.0);
+            near(m.occlusion, want[0], "occlusion");
+            near(
+                m.roughness,
+                want[1] * factor("roughnessFactor"),
+                "roughness",
+            );
+            near(m.metallic, want[2] * factor("metallicFactor"), "metallic");
+            // The centroids are away from the borders of the glowing faces.
+            let want = emissive.sample_nearest(at);
+            for (a, b) in m.emissive.to_array().into_iter().zip(want) {
+                near(a, linear(b) * glow, "emissive");
+            }
+            assert_eq!(m.normal, None);
+            seen.insert((want, m.metallic > 0.5));
+        }
+    }
+    assert!(triangles.next().is_none());
+    assert!(seen.len() > 1, "one material everywhere proves little");
+}
+
+#[test]
+fn render_samples_the_exported_maps() {
+    let env = Env::new("m16-render-maps");
+    glowing_metal_crate(&env, 4.0);
+    // Faces without UVs show the texel (0,0).
+    let bare = json!({"object": "box", "size": [1, 1, 1], "center": [2, 0, 0]});
+    env.call("create_box", bare.clone());
+    assert_render_samples_the_glb(&env);
+
+    let env = Env::new("m16-render-swatches");
+    unwrapped_box(&env, 1);
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "palette", "maps": "pbr"}),
+    );
+    env.call(
+        "set_palette_color",
+        json!({"object": "box", "color": "#C0C0C0", "metallic": 1, "roughness": 0.2,
+               "emissive": "#00FF00", "emissive_strength": 3}),
+    );
+    paint(&env, json!({"all": true}), json!({"palette_index": 0}));
+    env.call("create_box", bare);
+    assert_render_samples_the_glb(&env);
+}
+
+#[test]
+fn light_is_blended_after_decoding() {
+    let env = Env::new("m16-render-glow");
+    let top = decal_box(&env, "pbr");
+    mark(
+        &env,
+        top,
+        json!([small_square(json!({"emissive": "#FFFFFF"}))]),
+    );
+    let maps = maps_of(&env);
+    let emissive = maps.emissive.as_ref().unwrap();
+    // Two texels side by side, one dark and one white.
+    let w = emissive.width as usize;
+    let i = (0..emissive.rgba.len() - 1)
+        .find(|i| (i + 1) % w != 0 && emissive.rgba[*i][0] == 0 && emissive.rgba[i + 1][0] == 255)
+        .expect("a sharp border");
+    let between = Vec2::new((i % w + 1) as f32, (i / w) as f32 + 0.5) / w as f32;
+    let snap = env
+        .engine
+        .read("box", |o| {
+            Ok(snapshot(o, o.root(), false, &Default::default()))
+        })
+        .unwrap();
+    let shown = paint_material(&snap, &snap.items[0].1).unwrap()(top, Some(between));
+    assert!((shown.emissive.x - 0.5).abs() < 0.01, "{}", shown.emissive);
+}
+
+#[test]
+fn only_pbr_objects_are_lit_by_their_material() {
+    let env = Env::new("m16-render-switch");
+    textured_box(&env, "pbr");
+    env.call(
+        "set_finish",
+        json!({"object": "box", "surface": {"metallic": 1, "roughness": 0.3}}),
+    );
+    let shots = |mode: &str, maps: &str| {
+        env.call(
+            "set_paint_mode",
+            json!({"object": "box", "mode": mode, "maps": maps}),
+        );
+        [
+            json!({}),
+            json!({"checker": true}),
+            json!({"smoothing": true}),
+        ]
+        .map(|overlays| {
+            let args = json!({"object": "box", "cell_size": 128, "overlays": overlays});
+            env.call("render", args).images[0].png.clone()
+        })
+    };
+    let (pbr, color) = (shots("texture", "pbr"), shots("texture", "color"));
+    assert!(pbr[0] != color[0], "the metal does not show");
+    // The checker and the smoothing groups are diagrams.
+    assert!(pbr[1..] == color[1..]);
+    for mode in ["texture", "palette"] {
+        shots(mode, "color");
+        env.engine
+            .read("box", |o| {
+                let snap = snapshot(o, o.root(), false, &Default::default());
+                assert!(paint_material(&snap, &snap.items[0].1).is_none(), "{mode}");
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+/// Two crates with recessed panels, of the same steel grey: the left one is matte, the right
+/// one is metal. Looked at before it was blessed.
+#[test]
+fn metal_crate_golden() {
+    let env = Env::new("m16-golden");
+    env.call("create_object", json!({"object": "box"}));
+    for x in [-0.7, 0.7] {
+        let b = env.call(
+            "create_box",
+            json!({"object": "box", "size": [1, 1, 1], "center": [x, 0.5, 0]}),
+        );
+        for side in ["front", "right"] {
+            env.call(
+                "inset",
+                json!({"object": "box", "selector": b.json["faces"][side],
+                       "thickness": 0.12, "depth": -0.05}),
+            );
+        }
+    }
+    env.call("unwrap", json!({"object": "box", "method": "box"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 512, "maps": "pbr"}),
+    );
+    paint(&env, json!({"all": true}), json!({"color": "#A8ACB2"}));
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": {"position": {"axis": "x", "min": 0}},
+               "surface": {"metallic": 1, "roughness": 0.3}}),
+    );
+    let r = env.call(
+        "render",
+        json!({"object": "box", "camera": "three_quarter", "cell_size": 768}),
+    );
+    check_golden("m16_metal_crate", &r.images[0].png);
 }

@@ -169,6 +169,7 @@ fn id_buffer(snap: &SceneSnapshot, view: View) -> ToolResult<(Vec<u64>, u32, u32
             mesh,
             world: *world,
             shade,
+            material: None,
         })
         .collect();
     Ok(fm_render::view_ids(&items, bounds, view, 512, Window::FULL))

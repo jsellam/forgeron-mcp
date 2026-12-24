@@ -537,6 +537,12 @@ impl Texture {
 
     /// Bilinear sample at a UV (v down), clamped to the edge like the glTF export sampler.
     pub fn sample_bilinear(&self, uv: Vec2) -> [u8; 4] {
+        self.sample_decoded(uv, |t| t.map(f32::from))
+            .map(|v| v.round() as u8)
+    }
+
+    /// As [`Self::sample_bilinear`], but `decode` turns each texel into the values to blend.
+    pub fn sample_decoded(&self, uv: Vec2, decode: impl Fn([u8; 4]) -> [f32; 4]) -> [f32; 4] {
         let (w, h) = (self.width as i64, self.height as i64);
         let x = uv.x * self.width as f32 - 0.5;
         let y = uv.y * self.height as f32 - 0.5;
@@ -544,7 +550,7 @@ impl Texture {
         let (fx, fy) = (x - x0, y - y0);
         let px = |xi: i64, yi: i64| {
             let (xi, yi) = (xi.clamp(0, w - 1), yi.clamp(0, h - 1));
-            self.rgba[(yi * w + xi) as usize]
+            decode(self.rgba[(yi * w + xi) as usize])
         };
         let (x0, y0) = (x0 as i64, y0 as i64);
         let (a, b, c, d) = (
@@ -554,9 +560,9 @@ impl Texture {
             px(x0 + 1, y0 + 1),
         );
         std::array::from_fn(|k| {
-            let top = a[k] as f32 * (1.0 - fx) + b[k] as f32 * fx;
-            let bot = c[k] as f32 * (1.0 - fx) + d[k] as f32 * fx;
-            (top * (1.0 - fy) + bot * fy).round() as u8
+            let top = a[k] * (1.0 - fx) + b[k] * fx;
+            let bot = c[k] * (1.0 - fx) + d[k] * fx;
+            top * (1.0 - fy) + bot * fy
         })
     }
 }

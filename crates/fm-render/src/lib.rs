@@ -4,12 +4,14 @@
 pub mod canvas;
 pub mod fit;
 pub mod image;
+pub mod pbr;
 pub mod text;
 pub mod uvmap;
 
 use canvas::{Canvas, Color, PixelId, SVert, line, line_depth, pack_id, triangle, unpack_id};
 use fm_core::{FaceId, Mesh, Topology};
 use glam::{Mat3, Mat4, Vec2, Vec3};
+pub use pbr::{MaterialFn, MaterialSample};
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,9 @@ pub struct RenderItem<'a> {
     pub mesh: &'a Mesh,
     pub world: Mat4,
     pub shade: &'a ShadeFn<'a>,
+    /// Lights the front faces with their material, in the shaded style. With `None` they show
+    /// the color of `shade` under a plain matte light, as back faces always do.
+    pub material: Option<&'a MaterialFn<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +199,8 @@ impl Framing {
     }
 }
 
+/// See [`Proj::to_eye`].
+const EYE_EXTENTS: f32 = 2.5;
 const BG: Color = [236, 236, 236, 255];
 const CAPTION_H: u32 = 20;
 const GAP: u32 = 2;
@@ -331,6 +338,16 @@ impl Proj {
         }
     }
 
+    /// Direction from `p` toward the eye, for reflections. A view without perspective is lit
+    /// as if seen from some `extent`s away: from infinity, a flat face would reflect a
+    /// single point of the environment, and metal would look like paint.
+    fn to_eye(&self, p: Vec3, extent: f32) -> Vec3 {
+        match self.persp {
+            Some(_) => -self.view_dir(p),
+            None => (self.center - self.fwd * (EYE_EXTENTS * extent) - p).normalize_or(-self.fwd),
+        }
+    }
+
     /// Whether a projected point is in front of the near plane.
     fn visible_depth(&self, v: &SVert) -> bool {
         self.persp.is_none_or(|ps| v.z >= ps.near)
@@ -394,6 +411,8 @@ fn draw(
             }
             let centroid = pts.iter().copied().sum::<Vec3>() / pts.len().max(1) as f32;
             let back = fnrm.dot(pj.view_dir(centroid)) > 1e-4;
+            // ID colors say nothing of the material, and back faces are a warning.
+            let material = it.material.filter(|_| !back && !ids_style);
             let cn: Vec<Vec3> = normals[&fid]
                 .iter()
                 .map(|n| (nm * *n).normalize_or_zero())
@@ -408,6 +427,7 @@ fn draw(
                 }
                 let uvs = f.uvs.as_ref().map(|u| [u[t[0]], u[t[1]], u[t[2]]]);
                 let ns = [cn[t[0]], cn[t[1]], cn[t[2]]];
+                let ps = [pts[t[0]], pts[t[1]], pts[t[2]]];
                 let smooth = f.smooth;
                 triangle(&mut cv, tri, id, |_, _, b| {
                     let mut n = if smooth {
@@ -418,14 +438,20 @@ fn draw(
                     if back {
                         n = -n;
                     }
+                    let uv = || uvs.map(|u| u[0] * b[0] + u[1] * b[1] + u[2] * b[2]);
+                    if let Some(material) = material {
+                        let p = ps[0] * b[0] + ps[1] * b[1] + ps[2] * b[2];
+                        let [r, g, b] =
+                            pbr::shade(&material(fid, uv()), n, pj.to_eye(p, extent), light);
+                        return Some([r, g, b, 255]);
+                    }
                     let lam = n.dot(light).max(0.0);
                     // In ID style the color is a grey intensity, tinted after
                     // the screen-space coloring pass below.
                     let (base, intensity) = if ids_style {
                         ([255, 255, 255, 255], 0.8 + 0.2 * lam)
                     } else {
-                        let uv = uvs.map(|u| u[0] * b[0] + u[1] * b[1] + u[2] * b[2]);
-                        ((it.shade)(fid, uv), 0.38 + 0.62 * lam)
+                        ((it.shade)(fid, uv()), 0.38 + 0.62 * lam)
                     };
                     let mut c = [0u8; 4];
                     for k in 0..3 {
@@ -1048,6 +1074,7 @@ mod tests {
             mesh: &m,
             world: Mat4::IDENTITY,
             shade: &shade,
+            material: None,
         }];
         let b = m.bounds().unwrap();
         let o1 = render(&items, &[], b, &RenderOptions::default());
@@ -1073,6 +1100,7 @@ mod tests {
             mesh: &m,
             world: Mat4::IDENTITY,
             shade: &shade,
+            material: None,
         }];
         let b = m.bounds().unwrap();
         let opts = RenderOptions::default();
@@ -1112,5 +1140,73 @@ mod tests {
         let f = m.face(r.visible[0][0].0).unwrap();
         assert!(m.face_normal(f).x > 0.99);
         assert!((r.setup.right - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
+    }
+
+    fn metal(_f: FaceId, _uv: Option<Vec2>) -> MaterialSample {
+        MaterialSample {
+            base: [200, 200, 200, 255],
+            metallic: 1.0,
+            roughness: 0.3,
+            occlusion: 1.0,
+            emissive: Vec3::ZERO,
+            normal: None,
+        }
+    }
+
+    #[test]
+    fn a_material_lights_only_the_front_faces_of_shaded_views() {
+        let mut m = Mesh::new();
+        create_box(&mut m, Mat4::IDENTITY, [1.0, 1.0, 1.0], [1, 1, 1]).unwrap();
+        let mut flipped = m.clone();
+        let all = flipped.face_ids().into_iter().collect();
+        fm_core::ops::flip_normals(&mut flipped, &all).unwrap();
+        let shade = |_f: FaceId, _uv: Option<Vec2>| [200, 200, 200, 255];
+        let views = |mesh: &Mesh, material: Option<&MaterialFn>, style: Style| {
+            let item = RenderItem {
+                name: "box".into(),
+                mesh,
+                world: Mat4::IDENTITY,
+                shade: &shade,
+                material,
+            };
+            let opts = RenderOptions {
+                cell: 64,
+                style,
+                ..Default::default()
+            };
+            render(&[item], &[], m.bounds().unwrap(), &opts).png
+        };
+        let same = |mesh, style| views(mesh, Some(&metal), style) == views(mesh, None, style);
+        assert!(!same(&m, Style::Shaded));
+        assert!(same(&m, Style::Ids));
+        assert!(same(&flipped, Style::Shaded));
+    }
+
+    #[test]
+    fn a_flat_metal_face_varies_in_a_view_without_perspective() {
+        let mut m = Mesh::new();
+        create_box(&mut m, Mat4::IDENTITY, [1.0, 1.0, 1.0], [1, 1, 1]).unwrap();
+        let shade = |_f: FaceId, _uv: Option<Vec2>| [200, 200, 200, 255];
+        let items = [RenderItem {
+            name: "box".into(),
+            mesh: &m,
+            world: Mat4::IDENTITY,
+            shade: &shade,
+            material: Some(&metal),
+        }];
+        let fr = Framing::new(m.bounds().unwrap(), 128);
+        let opts = RenderOptions {
+            overlays: Overlays::default(),
+            ..Default::default()
+        };
+        let (cv, _) = render_view(&items, &[], fr, View::Front, 128, Window::FULL, &opts);
+        let at = |x: u32, y: u32| cv.color[(y * cv.w + x) as usize][1];
+        // The sky is reflected above the horizon, the ground below.
+        assert!(
+            at(64, 30) > at(64, 98) + 40,
+            "{} {}",
+            at(64, 30),
+            at(64, 98)
+        );
     }
 }

@@ -30,12 +30,14 @@ fn main() {
             mesh: &m,
             world: Mat4::IDENTITY,
             shade: &shade,
+            material: None,
         },
         RenderItem {
             name: "wheel".into(),
             mesh: &wheel,
             world: wm,
             shade: &wshade,
+            material: None,
         },
     ];
     let mut b = (Vec3::new(-1.0, -0.8, -0.75), Vec3::new(1.2, 1.1, 0.8));
