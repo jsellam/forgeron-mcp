@@ -1,6 +1,6 @@
 //! Export tools (§12, §14.10).
 
-use super::finish::scale_warnings;
+use super::finish::scale_warning;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -333,8 +333,8 @@ fn textures(stats: &ExportStats) -> Value {
         .collect()
 }
 
-/// Warnings on the nodes of an exported object whose relief viewers may show wrong.
-fn relief_warnings(o: &Object, include_hidden: bool) -> Vec<String> {
+/// The warning on the nodes of an exported object whose relief viewers may show wrong.
+fn relief_warning(o: &Object, include_hidden: bool) -> Option<String> {
     let issues = fm_paint::relief_issues(o);
     let written = |nodes: Vec<String>| -> Vec<String> {
         let shown = |n: &String| {
@@ -343,7 +343,7 @@ fn relief_warnings(o: &Object, include_hidden: bool) -> Vec<String> {
         };
         nodes.into_iter().filter(shown).collect()
     };
-    scale_warnings(&written(issues.mirrored), &written(issues.stretched))
+    scale_warning(o, &written(issues.mirrored), &written(issues.stretched))
 }
 
 /// Add `warnings` to an export's response, if there are any.
@@ -364,7 +364,8 @@ fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
             )));
         }
         let (b, s) = do_export(&[o], p.include_hidden, p.texture_filter, false, p.tangents)?;
-        Ok((b, s, relief_warnings(o, p.include_hidden), o.version))
+        let warnings = Vec::from_iter(relief_warning(o, p.include_hidden));
+        Ok((b, s, warnings, o.version))
     })?;
     write_atomic(&path, &bytes)?;
     let answer = json!({
@@ -394,10 +395,9 @@ fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolO
         .collect();
     let objs: Vec<&Object> = guards.iter().map(|g| &**g).collect();
     let (bytes, stats) = do_export(&objs, false, p.texture_filter, true, p.tangents)?;
-    let warnings = objs.iter().flat_map(|o| {
-        let of_object = relief_warnings(o, false).into_iter();
-        of_object.map(|w| format!("{}: {w}", o.name))
-    });
+    let warnings = objs
+        .iter()
+        .filter_map(|o| Some(format!("{}: {}", o.name, relief_warning(o, false)?)));
     let warnings = warnings.collect();
     drop(guards);
     write_atomic(&path, &bytes)?;

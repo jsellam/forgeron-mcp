@@ -4,7 +4,7 @@
 use crate::decal::{self, Placed};
 use crate::edges::FaceEdges;
 use crate::relief::{bevel_width, has_relief, space};
-use crate::{Evaluator, texel_size};
+use crate::{Evaluator, texel_size, uv_area};
 use fm_core::{Face, Mesh};
 use fm_scene::decal::DecalGeom;
 use fm_scene::paint::{Finish, Maps, PaintKind, PaintMode, PaintSpace, PatternKind};
@@ -20,6 +20,19 @@ const MIN_BEVEL: f32 = 2.0;
 const MAX_RESOLUTION: u32 = 4096;
 /// Largest over smallest scale of a node from which its relief looks wrong.
 const MAX_STRETCH: f64 = 1.05;
+/// The largest weight that pack_uvs takes.
+const MAX_WEIGHT: f32 = 20.0;
+/// Share of the texture that a new packing fills for sure, or almost: two squares of different
+/// sizes fill half of it.
+const FILLED: f32 = 0.5;
+
+/// What a drawing has too thin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawnPart {
+    Line,
+    Ellipse,
+    Bevel,
+}
 
 /// Relief too small for the texture.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +45,11 @@ pub struct FineRelief {
     pub texels: f32,
     /// The smallest resolution that is enough, 0 when even the largest is not.
     pub resolution: u32,
+    /// The weight in pack_uvs that is enough without a larger texture (at 4096 when
+    /// `resolution` is 0). `None` when no weight is, as for the only mesh of an object.
+    pub weight: Option<u32>,
+    /// The drawing it belongs to, and which part of it.
+    pub drawing: Option<(String, DrawnPart)>,
 }
 
 /// What the normal map of an object cannot show right. Empty when it has none.
@@ -58,12 +76,19 @@ pub fn relief_issues(o: &Object) -> ReliefIssues {
         let (Some(first), Some(thin)) = (users.first(), scan(o, *mid, mesh)) else {
             continue;
         };
-        for (what, (texels, enough)) in thin {
+        for (what, t) in thin {
+            let resolution = resolution(paint.resolution, t.texels, t.enough);
+            let at = match resolution {
+                0 => MAX_RESOLUTION / paint.resolution.max(1),
+                _ => 1,
+            };
             out.fine.push(FineRelief {
                 node: o.node_name(*first).to_string(),
                 what,
-                texels,
-                resolution: resolution(paint.resolution, texels, enough),
+                texels: t.texels,
+                resolution,
+                weight: weight(o, *mid, t.density, t.enough / (t.texels * at as f32)),
+                drawing: t.drawing,
             });
         }
         for n in users {
@@ -92,6 +117,33 @@ fn resolution(mut res: u32, mut texels: f32, enough: f32) -> u32 {
     res
 }
 
+/// The weight in pack_uvs that gives `mid` `missing` times the texels per meter of a face with
+/// now `density` (UV area over local area). `None` when it would leave nothing to the other meshes, or when there are none.
+fn weight(o: &Object, mid: MeshId, density: f32, missing: f32) -> Option<u32> {
+    // Area of the faces with UVs, at the scale that pack_uvs gives each mesh, and that scale.
+    let areas = |id: MeshId| {
+        let mesh = &o.state.meshes[&id];
+        let faces = mesh.faces().filter(|(_, f)| f.uvs.is_some());
+        let surface: f32 = faces.map(|(_, f)| mesh.face_area(f)).sum();
+        let scale = o.mesh_users(id).first().map_or(1.0, |n| {
+            Mat3::from_mat4(o.world_matrix(*n)).determinant().abs()
+        });
+        let scale = scale.powf(2.0 / 3.0);
+        (surface * scale, scale)
+    };
+    let (ours, scale) = areas(mid);
+    let others = o.state.meshes.keys().filter(|id| **id != mid);
+    let others: f32 = others.map(|id| areas(*id).0).sum();
+    if others <= 0.0 {
+        return None;
+    }
+    // Weight w gives a density of w^2 * FILLED / (w^2 * ours + others).
+    let wanted = density / scale * missing.powi(2);
+    let left = FILLED - wanted * ours;
+    let w = (wanted * others / left).sqrt().ceil();
+    (left > 0.0 && w <= MAX_WEIGHT).then_some(w as u32)
+}
+
 /// Whether `m` scales by more in one direction than in another, along any axis: a shear does.
 fn is_uneven(m: Mat3) -> bool {
     // The squared scales are the eigenvalues of m^T m, a symmetric matrix: here by the
@@ -112,20 +164,56 @@ fn is_uneven(m: Mat3) -> bool {
     largest > MAX_STRETCH * MAX_STRETCH * smallest
 }
 
-/// What is too thin, with its width in texels and the width it needs.
+/// Something too thin, where it is the worst.
+struct Worst {
+    texels: f32,
+    enough: f32,
+    /// UV area over local area of the face there.
+    density: f32,
+    drawing: Option<(String, DrawnPart)>,
+}
+
+/// What is too thin, by name.
 #[derive(Default)]
-struct Thin(BTreeMap<String, (f32, f32)>);
+struct Thin {
+    found: BTreeMap<String, Worst>,
+    /// Of the face being checked, as in [`Worst`].
+    density: f32,
+}
 
 impl Thin {
     fn check(&mut self, what: &str, width: f32, texel: f32, enough: f32) {
+        self.check_part(what, width, texel, enough, None);
+    }
+
+    /// The same for a part of the drawing `of`.
+    fn check_part(
+        &mut self,
+        what: &str,
+        width: f32,
+        texel: f32,
+        enough: f32,
+        of: Option<(&str, DrawnPart)>,
+    ) {
         let texels = width / texel;
         // Sizes that overflow are not thin.
         if texels.is_nan() || texels >= enough {
             return;
         }
-        match self.0.get_mut(what) {
-            Some(worst) => worst.0 = worst.0.min(texels),
-            None => _ = self.0.insert(what.to_string(), (texels, enough)),
+        let density = self.density;
+        match self.found.get_mut(what) {
+            Some(w) if w.texels <= texels => {}
+            Some(w) => (w.texels, w.density) = (texels, density),
+            None => {
+                let drawing = of.map(|(name, part)| (name.to_string(), part));
+                let worst = Worst {
+                    texels,
+                    enough,
+                    density,
+                    drawing,
+                };
+                self.found.insert(what.to_string(), worst);
+            }
         }
     }
 }
@@ -135,7 +223,7 @@ struct Mark {
     lo: Vec2,
     hi: Vec2,
     /// Its name and its width, for shapes that can be thin all along.
-    line: Option<(String, f32)>,
+    line: Option<(String, DrawnPart, f32)>,
     bevel: f32,
 }
 
@@ -156,10 +244,12 @@ impl<'a> Drawing<'a> {
             let line = match &s.geom {
                 DecalGeom::Stroke { points } => {
                     let half = points.iter().map(|p| p.z).fold(0.0, f32::max);
-                    Some((format!("line in drawing '{name}'"), half * 2.0))
+                    let what = format!("line in drawing '{name}'");
+                    Some((what, DrawnPart::Line, half * 2.0))
                 }
                 DecalGeom::Ellipse { radii, .. } => Some((
                     format!("ellipse in drawing '{name}'"),
+                    DrawnPart::Ellipse,
                     radii.min_element() * 2.0,
                 )),
                 DecalGeom::Polygon { .. } | DecalGeom::Image { .. } => None,
@@ -203,10 +293,12 @@ impl<'a> Drawing<'a> {
             let mut triangles = triangles.iter().map(|t| t.map(|i| points[i].truncate()));
             if triangles.any(|t| overlap(t, m.lo, m.hi)) {
                 any = true;
-                if let Some((what, width)) = &m.line {
-                    thin.check(what, *width, texel, MIN_LINE);
+                let name = d.decal.name.as_str();
+                if let Some((what, part, width)) = &m.line {
+                    thin.check_part(what, *width, texel, MIN_LINE, Some((name, *part)));
                 }
-                thin.check(&self.bevel, m.bevel, texel, MIN_BEVEL);
+                let bevel = Some((name, DrawnPart::Bevel));
+                thin.check_part(&self.bevel, m.bevel, texel, MIN_BEVEL, bevel);
             }
         }
         any
@@ -244,9 +336,8 @@ fn joint_names(p: PatternKind) -> (&'static str, &'static str) {
     }
 }
 
-/// What is too thin on a mesh, with its width in texels and the width it needs. `None` when
-/// the normal map shows nothing on it.
-fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, (f32, f32)>> {
+/// What is too thin on a mesh. `None` when the normal map shows nothing on it.
+fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, Worst>> {
     let paint = &o.state.paint;
     let res = paint.resolution;
     let ev = Evaluator::new(o, mid);
@@ -263,6 +354,7 @@ fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, (f32, f
     let (mut any, mut thin) = (false, Thin::default());
     for (id, face) in mesh.faces().filter(|(_, f)| f.uvs.is_some()) {
         let texel = |m| texel_size(mesh, face, m, res);
+        thin.density = face.uvs.as_deref().map_or(0.0, uv_area) / mesh.face_area(face);
         if let Some((kind, f)) = face.paint.and_then(|i| ops.get(i as usize)) {
             if has_relief(kind, &f.relief) {
                 any |= texel(Mat4::IDENTITY).is_some();
@@ -301,7 +393,7 @@ fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, (f32, f
             }
         }
     }
-    any.then_some(thin.0)
+    any.then_some(thin.found)
 }
 
 #[cfg(test)]
@@ -522,6 +614,41 @@ mod tests {
                 assert_eq!(fine(&o)[0].2, want);
             }
         }
+    }
+
+    #[test]
+    fn a_weight_is_only_suggested_when_other_nodes_can_give_texels() {
+        let (mut o, t) = pbr_cube();
+        draw(&mut o, Vec2::ZERO, line(1.5 * t), t);
+        let of = |o: &Object| relief_issues(o).fine;
+        // The thinnest first, each with the drawing it belongs to.
+        let parts: Vec<_> = of(&o).into_iter().map(|f| f.drawing.unwrap()).collect();
+        let logo = |part| ("logo".to_string(), part);
+        assert_eq!(parts, [logo(DrawnPart::Bevel), logo(DrawnPart::Line)]);
+        assert!(of(&o).iter().all(|f| f.weight.is_none()));
+        // An instance has the same texels: there is still one mesh.
+        let (root, mesh) = (o.root(), o.node(o.root()).mesh);
+        let twin = o.add_node("twin", root).unwrap();
+        o.node_mut(twin).mesh = mesh;
+        assert!(of(&o).iter().all(|f| f.weight.is_none()));
+        // Another mesh gives a part of its own. A line that lacks too much would need all of
+        // the texture. Here each face had the whole texture: give it a fifth, on each side.
+        let mesh = Arc::make_mut(o.state.meshes.get_mut(&mesh.unwrap()).unwrap());
+        for f in mesh.face_ids() {
+            let uvs = mesh.face_mut(f).unwrap().uvs.as_mut().unwrap();
+            uvs.iter_mut().for_each(|uv| *uv *= 0.2);
+        }
+        let t = t * 5.0;
+        o.make_unique(twin).unwrap();
+        o.node_mut(twin).scale = Vec3::splat(3.0);
+        let weight = |o: &mut Object, width: f32| {
+            draw(o, Vec2::ZERO, line(width * t), 1.0);
+            of(o)[0].weight
+        };
+        let (near, far) = (weight(&mut o, 2.9), weight(&mut o, 0.01));
+        assert!(near.is_some_and(|w| (1..=20).contains(&w)), "{near:?}");
+        assert_eq!(far, None);
+        assert!(weight(&mut o, 2.0) >= near);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, ToolError, ToolResult};
+use fm_paint::DrawnPart;
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
 use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
@@ -663,7 +664,7 @@ fn round(v: f32, k: f64) -> f64 {
 }
 
 /// Size of a decal: meters, and texels at the density of the faces it covers.
-/// Also the width in texels of its thinnest line or shape.
+/// Returns the size of these texels in meters.
 fn describe(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Option<f32> {
     let (lo, hi) = d.bounds();
     let size = hi - lo;
@@ -709,8 +710,12 @@ fn describe(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Option<f32> {
     }
     let px = size / texel;
     m.insert("size_px".into(), json!([px.x.round(), px.y.round()]));
-    d.shapes
-        .iter()
+    Some(texel)
+}
+
+/// Width in texels of the thinnest of `shapes`.
+fn thinnest<'a>(shapes: impl Iterator<Item = &'a DecalShape>, texel: f32) -> Option<f32> {
+    shapes
         .map(|s| match &s.geom {
             DecalGeom::Stroke { points } => {
                 points.iter().map(|p| p.z).fold(0.0, f32::max) * 2.0 / texel
@@ -778,7 +783,7 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         let mut out = Map::new();
         out.insert("decal".into(), json!(d.name));
         out.insert("face".into(), json!(fr.face));
-        let thin = describe(o, &d, &mut out);
+        let texel = describe(o, &d, &mut out);
         let mut warnings = Vec::new();
         warnings.extend(unused_warning(o.state.paint.maps, &d.shapes));
         if out["faces_touched"] == json!(0) {
@@ -789,14 +794,6 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         }
         if out.contains_key("faces_without_uvs") {
             warnings.push("some faces under the drawing have no UVs: unwrap again".to_string());
-        }
-        if let Some(t) = thin.filter(|t| *t < 2.0) {
-            warnings.push(format!(
-                "the thinnest shape is {t:.1} texels wide and will look blurred: raise this node's density with pack_uvs `weights`, or the resolution"
-            ));
-        }
-        if !warnings.is_empty() {
-            out.insert("warnings".into(), json!(warnings));
         }
         let decals = &mut o.state.paint.decals;
         let old = decals
@@ -816,12 +813,28 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         // Of this drawing only: an object can have many.
         let mut fine = fm_paint::relief_issues(o).fine;
         let users = o.mesh_users(mid);
-        let ours = format!("drawing '{}'", p.name);
-        fine.retain(|f| f.what.ends_with(&ours) && f.node == o.node_name(users[0]));
-        if !fine.is_empty() {
-            let list = out.entry("warnings").or_insert_with(|| json!([]));
-            let list = list.as_array_mut().expect("a list of warnings");
-            list.extend(fine_warnings(&fine).into_iter().map(Value::from));
+        fine.retain(|f| {
+            f.node == o.node_name(users[0]) && f.drawing.as_ref().is_some_and(|d| d.0 == p.name)
+        });
+        // A line whose relief is reported as too fine needs no second warning.
+        let reported = |part| fine.iter().any(|f| f.drawing.as_ref().unwrap().1 == part);
+        let others = shapes.iter().filter(|s| {
+            let part = match &s.geom {
+                DecalGeom::Stroke { .. } => DrawnPart::Line,
+                DecalGeom::Ellipse { .. } => DrawnPart::Ellipse,
+                DecalGeom::Polygon { .. } | DecalGeom::Image { .. } => return true,
+            };
+            s.height == 0.0 || !reported(part)
+        });
+        let thin = texel.and_then(|t| thinnest(others, t));
+        if let Some(t) = thin.filter(|t| *t < 2.0) {
+            warnings.push(format!(
+                "the thinnest shape is {t:.1} texels wide and will look blurred: raise this node's density with pack_uvs `weights`, or the resolution"
+            ));
+        }
+        warnings.extend(fine_warnings(&fine));
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
         }
         let shared: Vec<String> = users
             .into_iter()

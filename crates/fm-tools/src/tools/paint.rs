@@ -4,7 +4,7 @@ use super::common::*;
 use super::finish::{
     SetFinishParams, SurfaceParam, digits4, entry_surface, fine_warnings, finish_json,
     has_material, material_json, names_warning, opt_color, override_json, palette_material, r3,
-    scale_warnings, shield_material, unused_fields, unused_warning,
+    scale_warning, shield_material, unused_fields, unused_warning,
 };
 use super::uv::AxisParam;
 use crate::context::ToolContext;
@@ -377,7 +377,7 @@ a setting the current maps do not use is stored and reported in `warnings`. With
 the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps \
 overrides). Warns when the band is under 1.5 texels, or relief too fine for the texture. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"height\", \"normal\", \"emissive\". \
 Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}; \
-with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,\"roughness\":0.35},\"edges\":{\"round\":0.004}}",
+with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,\"roughness\":0.35},\"edges\":{\"round\":0.01}}",
             set_finish,
         ),
         ToolSpec::new(
@@ -1430,11 +1430,13 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
             Ok(())
         })?;
     }
-    let (maps, stats, issues, version, padding) = ctx.engine.read(&p.object, |o| {
+    let (maps, stats, relief, version, padding) = ctx.engine.read(&p.object, |o| {
         check(o)?;
         let (m, s) = fm_paint::bake_with_stats(o);
         let issues = fm_paint::relief_issues(o);
-        Ok((m, s, issues, o.version, o.state.paint.padding))
+        let mut relief = fine_warnings(&issues.fine);
+        relief.extend(scale_warning(o, &issues.mirrored, &issues.stretched));
+        Ok((m, s, relief, o.version, o.state.paint.padding))
     })?;
     let tex = &maps.color;
     let total = (tex.width * tex.height) as f64;
@@ -1449,8 +1451,7 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
         json!((stats.texels_painted as f64 / total * 1000.0).round() / 10.0),
     );
     let mut warnings = Vec::from_iter(thin_warning(&stats.thin_edge_nodes));
-    warnings.extend(fine_warnings(&issues.fine));
-    warnings.extend(scale_warnings(&issues.mirrored, &issues.stretched));
+    warnings.extend(relief);
     if !warnings.is_empty() {
         m.insert("warnings".into(), json!(warnings));
     }

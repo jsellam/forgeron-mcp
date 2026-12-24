@@ -5,10 +5,12 @@ use super::paint::parse_color;
 use fm_core::selector::Selector;
 use fm_core::{ToolError, ToolResult};
 use fm_paint::FineRelief;
+use fm_scene::Object;
 use fm_scene::paint::{
     AoOverride, BevelCurve, EdgeFinish, EdgeOverride, Falloff, Finish, FinishOverride, Maps,
     ReliefOverride, Rgba, SurfaceFinish, SurfaceOverride, VariationOverride,
 };
+use glam::Vec3;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -522,12 +524,16 @@ pub(super) fn fine_warnings(fine: &[FineRelief]) -> Vec<String> {
                 t if t < 0.1 => "under 0.1".to_string(),
                 t => format!("{t:.1}"),
             };
-            let fix = match f.resolution {
-                0 => format!(
-                    "no resolution up to 4096 is enough, so make it wider, or give the node more texels than the others with pack_uvs `weights` {{\"{}\":3}}",
-                    f.node
+            let weights = f
+                .weight
+                .map(|w| format!("pack_uvs `weights` {{\"{}\":{w}}}", f.node));
+            let fix = match (f.resolution, weights) {
+                (0, None) => "no resolution up to 4096 is enough: make it wider".to_string(),
+                (0, Some(w)) => format!(
+                    "no resolution up to 4096 is enough alone: make it wider, or use 4096 with {w}"
                 ),
-                r => format!("resolution {r} is enough (bake_texture), or pack_uvs `weights`"),
+                (r, None) => format!("resolution {r} is enough (bake_texture)"),
+                (r, Some(w)) => format!("resolution {r} is enough (bake_texture), or {w}"),
             };
             format!(
                 "relief too fine for the normal map: {} on node '{}', {texels} texels wide; {fix}",
@@ -544,22 +550,99 @@ pub(super) fn fine_warnings(fine: &[FineRelief]) -> Vec<String> {
     out
 }
 
-/// The warnings for nodes with relief whose scale changes how viewers show it.
-pub(super) fn scale_warnings(mirrored: &[String], stretched: &[String]) -> Vec<String> {
+/// The warning for nodes with relief whose scale changes how viewers show it, with the calls
+/// that apply the scale to the mesh and keep the drawings in place.
+pub(super) fn scale_warning(
+    o: &Object,
+    mirrored: &[String],
+    stretched: &[String],
+) -> Option<String> {
+    let mut nodes: Vec<&String> = mirrored.iter().collect();
+    nodes.extend(stretched.iter().filter(|n| !mirrored.contains(n)));
+    if nodes.is_empty() {
+        return None;
+    }
     let mut out = Vec::new();
     if !mirrored.is_empty() {
         out.push(format!(
-            "relief on nodes mirrored by a negative scale: {}; viewers do not agree on it and some show it inverted: join_nodes into a node that is not mirrored turns them into plain geometry",
+            "relief on nodes mirrored by a negative scale: {}; viewers do not agree on it and some show it inverted",
             mirrored.join(", ")
         ));
     }
     if !stretched.is_empty() {
         out.push(format!(
-            "relief on nodes with an uneven scale: {}; viewers show it too steep or too flat: apply the scale to the mesh with join_nodes into an evenly scaled node (add_node makes one), or set the node's scale to 1 and resize its vertices with scale",
+            "relief on nodes with an uneven scale: {}; viewers show it too steep or too flat",
             stretched.join(", ")
         ));
     }
-    out
+
+    let id = |n: &str| o.resolve_node(Some(n)).ok();
+    let free = |name: &str| {
+        let more = (2..).map(|i| format!("{name}_{i}"));
+        let mut names = std::iter::once(name.to_string()).chain(more);
+        names.find(|n| id(n).is_none()).unwrap_or_default()
+    };
+    let (even, copy) = (free("even"), free("copy"));
+    // Any node inherits the scale of the root, so the new one has to undo it.
+    let root = o.node(o.root());
+    let mut add = json!({"object": o.name, "node": even});
+    let s = root.scale;
+    if s != Vec3::splat(s.x.abs()) {
+        add["transform"] = json!({"scale": s.to_array().map(|v| digits4(1.0 / v))});
+    }
+    let mut calls = vec![("add_node", add)];
+    // The root cannot be joined: a node that shares its mesh is, and the root is emptied.
+    let of_root = nodes.iter().any(|n| **n == root.name);
+    if of_root {
+        let args = json!({"object": o.name, "source": root.name, "node": copy});
+        calls.push(("instance_node", args));
+    }
+    let sources: Vec<&str> = nodes
+        .iter()
+        .map(|n| if **n == root.name { &copy } else { *n })
+        .map(String::as_str)
+        .collect();
+    calls.push((
+        "join_nodes",
+        json!({"object": o.name, "target": even, "nodes": sources}),
+    ));
+    let mut notes = Vec::new();
+    if nodes.len() > 1 {
+        notes.push(
+            "Joined nodes no longer move apart: give each part that moves a new node of its own"
+                .to_string(),
+        );
+    }
+    if let Some(mesh) = root.mesh.filter(|_| of_root) {
+        let args = json!({"object": o.name, "node": root.name});
+        if o.mesh_users(mesh).len() > 1 {
+            calls.push(("make_unique", args.clone()));
+        }
+        let mut delete = args;
+        delete["faces"] = json!({"all": true});
+        calls.push(("delete", delete));
+        if o.state.paint.decals.iter().any(|d| d.mesh == mesh) {
+            notes.push(format!(
+                "The drawings moved too: remove_decal those left on the empty '{}'",
+                root.name
+            ));
+        }
+    }
+    let hidden = |n: &&String| id(n).is_some_and(|n| !o.effective_visible(n));
+    if nodes.iter().any(hidden) {
+        notes.push("Call set_visibility first: join_nodes leaves hidden nodes out".into());
+    }
+    let calls: Vec<String> = calls.iter().map(|(t, a)| format!("{t} {a}")).collect();
+    let mut out = format!(
+        "{}. To apply the scale to the mesh, call {}",
+        out.join("; "),
+        calls.join(", then ")
+    );
+    for n in notes {
+        out.push_str(". ");
+        out.push_str(&n);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

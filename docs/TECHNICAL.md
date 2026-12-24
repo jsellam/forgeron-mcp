@@ -197,9 +197,11 @@ The GLB then also holds what the object uses of a normal map (relief of patterns
 
 | Warning | When | Tools |
 |---|---|---|
-| Relief too fine | a line or joint under 3 texels, a bevel or rounded edge under 2; names the resolution that is enough, or suggests `pack_uvs` weights when 4096 is not | `set_finish`, `paint_material`, `paint_decal`, `bake_texture` |
+| Relief too fine | a line or joint under 3 texels, a bevel or rounded edge under 2; names the resolution that is enough, and the `pack_uvs` weight when other nodes can give up texels | `set_finish`, `paint_material`, `paint_decal`, `bake_texture` |
 | Mirrored nodes | relief on a node with a negative scale: some viewers show it inverted | `bake_texture`, `export_glb`, `export_scene_glb` |
 | Uneven scale | relief on a node whose largest world scale is over 1.05 times its smallest: it looks too steep or too flat | `bake_texture`, `export_glb`, `export_scene_glb` |
+
+The last two give the calls that apply the scale to the mesh and keep the drawings where they are.
 
 ## Conventions
 

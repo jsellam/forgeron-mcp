@@ -2171,13 +2171,131 @@ fn too_fine_relief_is_reported() {
     draw_line(&env, "scratch", 0.0002, 0.01);
     let w = warnings(&draw_line(&env, "logo", 0.05, 0.02));
     assert_eq!(about(&w, "drawing"), 0, "{w:?}");
-    // No texture is large enough for the scratch.
+    // No texture is large enough for the scratch, and the plate already has all of it.
     let w = warnings(&bake(2048));
     let scratch = w.iter().find(|w| w.contains("scratch")).unwrap();
     assert!(
-        scratch.contains("pack_uvs") && scratch.contains("weights"),
+        scratch.contains("make it wider") && !scratch.contains("pack_uvs"),
         "{scratch}"
     );
+}
+
+/// The calls written in a warning, such as `join_nodes {...}`.
+fn calls(warning: &str) -> Vec<(String, Value)> {
+    let starts = warning.match_indices(" {\"");
+    let call = |(at, _): (usize, &str)| {
+        let tool = warning[..at].rsplit(' ').next().unwrap();
+        let args = serde_json::Deserializer::from_str(&warning[at..]).into_iter();
+        (tool.to_string(), args.map(Result::unwrap).next().unwrap())
+    };
+    // What is not a tool is an argument.
+    let tools = |(t, _): &(String, Value)| !t.starts_with('`');
+    starts.map(call).filter(tools).collect()
+}
+
+/// The `weights` a warning suggests for pack_uvs.
+fn weights_in(warning: &str) -> Option<Value> {
+    let (_, rest) = warning.split_once("pack_uvs `weights` ")?;
+    let mut json = serde_json::Deserializer::from_str(rest).into_iter();
+    json.next().map(Result::unwrap)
+}
+
+#[test]
+fn the_weight_suggested_is_enough() {
+    let env = Env::new("m16-fine-weight");
+    plate(&env, "pbr");
+    let dial = json!({"object": "plate", "node": "dial", "parent": "plate", "size": [0.2, 0.2],
+                      "center": [2, 0, 0]});
+    env.call("create_plane", dial);
+    env.call("unwrap", json!({"object": "plate", "method": "planar"}));
+    env.call("pack_uvs", json!({"object": "plate"}));
+    env.call(
+        "paint_faces",
+        json!({"object": "plate", "node": "dial", "selector": {"all": true}, "color": "#808080"}),
+    );
+    // A texel is a bit over 2 mm at 512 px.
+    let look = |r: u32| {
+        let args = json!({"object": "plate", "mode": "texture", "resolution": r});
+        env.call("set_paint_mode", args);
+        warnings(
+            &env.call(
+                "set_finish",
+                json!({"object": "plate", "ao": {"strength": 0.1}}),
+            )
+            .json,
+        )
+    };
+    for (width, alone) in [(0.003, true), (0.0004, false)] {
+        env.call(
+            "paint_decal",
+            json!({"object": "plate", "node": "dial", "name": "tick",
+                   "at": {"point": [2, 0, 0], "normal": [0, 1, 0]},
+                   "shapes": [{"stroke": {"points": [[-0.05, 0], [0.05, 0]], "width": width},
+                               "height": -0.001, "bevel": 0.05}]}),
+        );
+        let resolution = if alone { 512 } else { 4096 };
+        env.call("pack_uvs", json!({"object": "plate"}));
+        let w = look(resolution);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].contains("no resolution up to 4096"), !alone, "{w:?}");
+        let weights = weights_in(&w[0]).unwrap_or_else(|| panic!("{w:?}"));
+        env.call("pack_uvs", json!({"object": "plate", "weights": weights}));
+        assert_eq!(look(resolution), [""; 0], "{weights}");
+        // Not far more than needed: half of it is not enough.
+        let half = json!({"dial": weights["dial"].as_f64().unwrap() / 2.0});
+        env.call("pack_uvs", json!({"object": "plate", "weights": half}));
+        assert_eq!(look(resolution).len(), 1, "{weights}");
+    }
+}
+
+#[test]
+fn a_thin_line_is_reported_once() {
+    let env = Env::new("m16-fine-once");
+    plate(&env, "pbr");
+    let w = warnings(&draw_line(&env, "logo", 0.002, 0.01));
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("line in drawing 'logo'"), "{w:?}");
+    // A line without relief beside it is another problem.
+    let line = |y: f32, more: Value| {
+        let mut s = json!({"stroke": {"points": [[-0.3, y], [0.3, y]], "width": 0.002}});
+        s.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        s
+    };
+    let relief = line(0.0, json!({"height": -0.001, "bevel": 0.01}));
+    let args = json!({"object": "plate", "name": "logo", "at": {"point": [0, 0, 0], "normal": [0, 1, 0]},
+                      "shapes": [relief, line(0.1, json!({"fill": "#FF0000"}))]});
+    let w = warnings(&env.call("paint_decal", args).json);
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains("the thinnest shape is 1.0 texels"), "{w:?}");
+}
+
+#[test]
+fn the_example_of_set_finish_gives_no_warning() {
+    let env = Env::new("m16-example");
+    let reg = fm_tools::registry();
+    let mut tools = reg.tools().iter();
+    let about = tools.find(|t| t.name == "set_finish").unwrap();
+    let example = calls(about.description).pop().unwrap().1;
+    assert_eq!(example["object"], "crate");
+    assert!(example["edges"]["round"].is_number(), "{example}");
+    env.call("create_object", json!({"object": "crate"}));
+    env.call("create_box", json!({"object": "crate", "size": [1, 1, 1]}));
+    for method in ["auto", "box"] {
+        env.call("unwrap", json!({"object": "crate", "method": method}));
+        env.call("pack_uvs", json!({"object": "crate"}));
+        env.call(
+            "set_paint_mode",
+            json!({"object": "crate", "mode": "texture", "resolution": 1024, "maps": "pbr"}),
+        );
+        env.call(
+            "paint_faces",
+            json!({"object": "crate", "selector": {"all": true}, "color": "#808080"}),
+        );
+        let r = env.call("set_finish", example.clone()).json;
+        assert_eq!(r.get("warnings"), None, "{method}");
+    }
 }
 
 #[test]
@@ -2218,11 +2336,11 @@ fn a_long_list_of_fine_relief_is_cut() {
     assert!(w[5].starts_with("and 3 more"), "{w:?}");
 }
 
-/// The warnings of the tools that write maps, for the object "plate".
-fn map_warnings(env: &Env) -> [Vec<String>; 3] {
+/// The warnings of the tools that write maps.
+fn map_warnings(env: &Env, object: &str) -> [Vec<String>; 3] {
     [
-        env.call("bake_texture", json!({"object": "plate"})),
-        env.call("export_glb", json!({"object": "plate", "path": "a.glb"})),
+        env.call("bake_texture", json!({"object": object})),
+        env.call("export_glb", json!({"object": object, "path": "a.glb"})),
         env.call("export_scene_glb", json!({"path": "b.glb"})),
     ]
     .map(|r| warnings(&r.json))
@@ -2238,9 +2356,12 @@ fn mirrored_nodes_are_reported() {
                "transform": {"position": [2, 0, 0], "scale": [-1, 1, 1]}}),
     );
     // Without relief there is nothing to get wrong.
-    assert_eq!(map_warnings(&env), [[], [], []] as [[String; 0]; 3]);
+    assert_eq!(
+        map_warnings(&env, "plate"),
+        [[], [], []] as [[String; 0]; 3]
+    );
     draw_line(&env, "logo", 0.05, 0.02);
-    for w in map_warnings(&env) {
+    for w in map_warnings(&env, "plate") {
         assert_eq!(w.len(), 1, "{w:?}");
         // Only that node is listed.
         assert!(
@@ -2253,10 +2374,132 @@ fn mirrored_nodes_are_reported() {
         "set_visibility",
         json!({"object": "plate", "node": "other", "visible": false}),
     );
-    let [baked, exported, scene] = map_warnings(&env);
+    let [baked, exported, scene] = map_warnings(&env, "plate");
     assert_eq!((baked.len(), exported.len(), scene.len()), (1, 0, 0));
     let args = json!({"object": "plate", "path": "a.glb", "include_hidden": true});
     assert_eq!(warnings(&env.call("export_glb", args).json).len(), 1);
+}
+
+/// Do what the warning of `bake_texture` about the scale of "object" says, call by call.
+fn follow_scale_advice(env: &Env, object: &str) {
+    let [baked, exported, scene] = map_warnings(env, object);
+    assert_eq!(baked.len(), 1, "{baked:?}");
+    assert_eq!(exported, baked);
+    assert_eq!(scene, [format!("{object}: {}", baked[0])]);
+    let calls = calls(&baked[0]);
+    assert!(calls.len() > 1, "{baked:?}");
+    for (tool, args) in calls {
+        env.call(&tool, args);
+    }
+    assert_eq!(map_warnings(env, object), [[], [], []] as [[String; 0]; 3]);
+}
+
+#[test]
+fn the_advice_on_scales_keeps_the_relief_in_place() {
+    // A raised disc of 50 cm, away from the middle of a box of 1 m that is then scaled.
+    for (node, scale, x) in [
+        ("box", [3, 1, 1], 0.8),
+        ("box", [-1, 1, 1], 0.2),
+        ("part", [3, 1, 1], 0.8),
+        ("part", [-1, 1, 1], 0.2),
+    ] {
+        let env = Env::new(&format!("m16-advice-{node}-{x}"));
+        env.call("create_object", json!({"object": "box"}));
+        let mut args = json!({"object": "box", "node": node, "size": [1, 1, 1]});
+        if node != "box" {
+            args["parent"] = json!("box");
+        }
+        env.call("create_box", args);
+        env.call("unwrap", json!({"object": "box", "method": "box"}));
+        env.call(
+            "set_paint_mode",
+            json!({"object": "box", "mode": "texture", "resolution": 1024, "maps": "pbr"}),
+        );
+        env.call(
+            "paint_faces",
+            json!({"object": "box", "node": node, "selector": {"all": true}, "color": "#808080"}),
+        );
+        env.call(
+            "set_transform",
+            json!({"object": "box", "node": node, "scale": scale}),
+        );
+        env.call(
+            "paint_decal",
+            json!({"object": "box", "node": node, "name": "disc",
+                   "at": {"point": [x, 0, 0.5], "normal": [0, 0, 1]},
+                   "shapes": [{"ellipse": {"size": [0.5, 0.5]}, "height": 0.05, "bevel": 0.08}]}),
+        );
+        follow_scale_advice(&env, "box");
+        if node == "box" {
+            // The drawing left behind, on the empty root.
+            env.call("remove_decal", json!({"object": "box", "name": "disc"}));
+        }
+        let v = Front::of(&env);
+        let r = 0.21;
+        let rim = |x: f32| [v.at(x, r), v.at(x, -r), v.at(x + r, 0.0), v.at(x - r, 0.0)];
+        let [top, bottom, right, left] = rim(x);
+        assert!(
+            top > bottom + 30 && right > left + 10,
+            "{node} {scale:?}: {top} {bottom} {right} {left}"
+        );
+        // Nothing where a drawing that did not follow the mesh would be.
+        let wrong = if x > 0.5 { x / 3.0 } else { -x };
+        let flat = v.at(wrong - 0.27, 0.4);
+        for y in [r, -r] {
+            let there = v.at(wrong - 0.05, y);
+            assert!(
+                (there - flat).abs() < 15,
+                "{node} {scale:?}: {there} {flat}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_advice_on_scales_spares_the_other_nodes() {
+    let env = Env::new("m16-advice-shared");
+    plate(&env, "pbr");
+    let scale = json!({"object": "plate", "scale": [4, 1, 1], "rotation_deg": [0, 30, 0]});
+    env.call("set_transform", scale);
+    // Both use the mesh of the root. The first makes up for its scale, the second is mirrored.
+    for (node, scale) in [("kept", [0.25, 1.0, 1.0]), ("other", [-1.0, 1.0, 1.0])] {
+        env.call(
+            "instance_node",
+            json!({"object": "plate", "source": "plate", "node": node,
+                   "transform": {"position": [0, 1, 0], "scale": scale}}),
+        );
+    }
+    draw_line(&env, "logo", 0.05, 0.02);
+    let look = || {
+        let r = env.call("describe", json!({"object": "plate"})).json;
+        (r["bounds"].clone(), r["faces"].clone())
+    };
+    let before = look();
+    follow_scale_advice(&env, "plate");
+    assert_eq!(look(), before);
+    let kept = env.call("list_decals", json!({"object": "plate", "node": "kept"}));
+    assert_eq!(kept.json["decals"][0]["faces_touched"], 1, "{}", kept.json);
+}
+
+#[test]
+fn hidden_nodes_have_to_be_shown_before_they_are_joined() {
+    let env = Env::new("m16-advice-hidden");
+    plate(&env, "pbr");
+    env.call(
+        "instance_node",
+        json!({"object": "plate", "source": "plate", "node": "other",
+               "transform": {"position": [2, 0, 0], "scale": [-1, 1, 1]}}),
+    );
+    draw_line(&env, "logo", 0.05, 0.02);
+    let shown = map_warnings(&env, "plate")[0][0].clone();
+    assert!(!shown.contains("hidden"), "{shown}");
+    let hide = json!({"object": "plate", "node": "other", "visible": false});
+    env.call("set_visibility", hide);
+    let hidden = map_warnings(&env, "plate")[0][0].clone();
+    assert!(
+        hidden.contains("join_nodes leaves hidden nodes out"),
+        "{hidden}"
+    );
 }
 
 #[test]
@@ -2269,7 +2512,7 @@ fn stretched_nodes_are_reported() {
         json!({"object": "plate", "source": "plate", "node": "long", "parent": "plate",
                "transform": {"position": [3, 0, 0], "scale": [4, 1, 1]}}),
     );
-    for w in map_warnings(&env) {
+    for w in map_warnings(&env, "plate") {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("an uneven scale: long;"), "{w:?}");
         assert!(w[0].contains("join_nodes"), "{w:?}");
@@ -2280,7 +2523,10 @@ fn stretched_nodes_are_reported() {
         "join_nodes",
         json!({"object": "plate", "target": "even", "nodes": ["long"]}),
     );
-    assert_eq!(map_warnings(&env), [[], [], []] as [[String; 0]; 3]);
+    assert_eq!(
+        map_warnings(&env, "plate"),
+        [[], [], []] as [[String; 0]; 3]
+    );
     let decals = env.call("list_decals", json!({"object": "plate", "node": "even"}));
     assert_eq!(
         decals.json["decals"].as_array().unwrap().len(),

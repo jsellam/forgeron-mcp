@@ -348,8 +348,8 @@ outline matches from the reference's camera, and the remaining differences are d
   - Heights add up: a plate drawn over planks still shows their joints. Give the plate its own faces or geometry, or
     paint those faces with a plain color first. Likewise, two engraved strokes are twice as deep where they cross.
   - Put UV seams on hard edges (`mark_seams`), never across a smooth surface with relief.
-  - Follow the `warnings`: a line or joint needs 3 texels, a bevel 2. A negative or uneven scale spoils relief: apply
-    it with `join_nodes`.
+  - Follow the `warnings`: a line or joint needs 3 texels, a bevel 2. A negative or uneven scale spoils relief: the
+    warning gives the calls that apply it to the mesh and keep the drawings in place.
   - Check with `render`, then with `render_texture` channel `normal` or the Normal view of the preview.
 - **Match the reference's value pattern** (where it is light, mid and dark) before matching
   exact hues. Lights and screens: saturated, bright colors on their own group.

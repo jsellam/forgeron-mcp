@@ -27,7 +27,7 @@ use fm_scene::paint::Finish;
 use relief::HeightField;
 
 pub use generators::fbm;
-pub use issues::{FineRelief, ReliefIssues, relief_issues};
+pub use issues::{DrawnPart, FineRelief, ReliefIssues, relief_issues};
 pub use maps::{bake_with_stats, baked, baked_maps, channel_texture, height_texture};
 pub use material::Surface;
 
