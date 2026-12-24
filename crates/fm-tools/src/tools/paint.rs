@@ -1162,6 +1162,7 @@ impl SetFinishParams {
                 angle: check_range(e.angle, "edges.angle", 0.0, 180.0, false)?,
                 irregularity: check_range(e.irregularity, "edges.irregularity", 0.0, 1.0, false)?,
                 falloff: e.falloff,
+                ..Default::default()
             };
         }
         if let Some(a) = &self.ao {

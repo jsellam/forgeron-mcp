@@ -66,6 +66,7 @@ fn finish(e: Edges, ao: (f32, f32), variation: Option<(f32, f32, f32)>, s: f32) 
             },
             None => VariationOverride::default(),
         },
+        ..Default::default()
     }
 }
 

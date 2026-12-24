@@ -3,9 +3,19 @@
 
 mod common;
 use common::*;
-use fm_scene::Object;
+use fm_scene::decal::{
+    Decal, DecalFill, DecalGeom, DecalImage, DecalShape, ImageMode, ImageSamples,
+};
+use fm_scene::history::Checkpoint;
+use fm_scene::paint::{
+    BevelCurve, EdgeFinish, EdgeOverride, Finish, FinishOverride, Maps, PaintKind, PaintOp,
+    ReliefFinish, ReliefOverride, SurfaceFinish, SurfaceOverride,
+};
+use fm_scene::{Object, Rgba};
+use glam::{Mat4, Vec2};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Face count of the fixtures, and of their checkpoint "before".
 const FACES: usize = 12;
@@ -119,4 +129,149 @@ fn version_3_and_4_files_load_with_their_checkpoints() {
             })
             .unwrap();
     }
+}
+
+/// A decal of one shape that shows an image and sets every relief and material field.
+fn image_decal(name: &str, mesh: u32, image: u64) -> Decal {
+    Decal {
+        name: name.into(),
+        mesh,
+        to_decal: Mat4::IDENTITY,
+        mirrored: None,
+        depth: 0.1,
+        max_angle: 80.0,
+        shapes: vec![DecalShape {
+            id: Some("logo".into()),
+            geom: DecalGeom::Image {
+                image,
+                size: Vec2::new(0.2, 0.1),
+                mode: ImageMode::Height,
+                invert: true,
+                smooth: 1.5,
+            },
+            fill: None,
+            opacity: 0.9,
+            softness: 0.001,
+            clip: None,
+            flip: true,
+            height: -0.002,
+            bevel: 0.001,
+            bevel_curve: BevelCurve::CircOut,
+            surface: SurfaceOverride {
+                metallic: Some(0.8),
+                roughness: Some(0.3),
+                roughness_variation: Some(0.1),
+                emissive: Some(Rgba([9, 8, 7, 255])),
+                emissive_strength: Some(4.0),
+            },
+        }],
+    }
+}
+
+#[test]
+fn version_5_round_trips() {
+    let mut o = fixture(4);
+    let mesh = *o.state.meshes.keys().next().unwrap();
+    let shown = o.add_image(b"shown now".to_vec());
+    let kept = o.add_image(b"shown in a checkpoint".to_vec());
+    let unused = o.add_image(b"not shown".to_vec());
+
+    let mut state = o.state.clone();
+    state.paint.decals.push(image_decal("old_logo", mesh, kept));
+    let checkpoint = Checkpoint { state, version: 7 };
+    o.history.checkpoints.insert("logo".into(), checkpoint);
+
+    let steel = Rgba([1, 2, 3, 255]);
+    let surface = SurfaceOverride {
+        metallic: Some(0.1),
+        roughness: Some(0.2),
+        roughness_variation: Some(0.3),
+        emissive: Some(steel),
+        emissive_strength: Some(5.0),
+    };
+    let p = &mut o.state.paint;
+    p.maps = Maps::Pbr;
+    p.finish = Finish {
+        edges: EdgeFinish {
+            wear: 0.1,
+            wear_tint: steel,
+            wear_metallic: 0.2,
+            wear_roughness: 0.3,
+            round: 0.004,
+            ..p.finish.edges
+        },
+        surface: SurfaceFinish {
+            metallic: 0.4,
+            roughness: 0.5,
+            roughness_variation: 0.6,
+            emissive: steel,
+            emissive_strength: 7.0,
+        },
+        relief: ReliefFinish {
+            joint: 0.001,
+            bevel: 0.002,
+            bevel_curve: BevelCurve::CubicIn,
+            grain: 0.003,
+            grain_scale: 0.02,
+            cavity: 0.7,
+        },
+        ..p.finish
+    };
+    let mut op = PaintOp::new(None, PaintKind::Fill { color: steel });
+    op.finish = FinishOverride {
+        edges: EdgeOverride {
+            wear: Some(0.6),
+            wear_tint: Some(steel),
+            wear_metallic: Some(0.7),
+            wear_roughness: Some(0.8),
+            round: Some(0.009),
+            ..Default::default()
+        },
+        surface,
+        relief: ReliefOverride {
+            joint: Some(0.01),
+            bevel: Some(0.02),
+            bevel_curve: Some(BevelCurve::Linear),
+            grain: Some(0.03),
+            grain_scale: Some(0.04),
+            cavity: Some(0.05),
+        },
+        ..Default::default()
+    };
+    p.ops.push(op);
+    p.find_or_add_material(steel, &surface).unwrap();
+    p.decals.push(image_decal("logo", mesh, shown));
+    let mut painted = image_decal("painted", mesh, shown);
+    painted.shapes[0].fill = Some(DecalFill::Flat(steel));
+    p.decals.push(painted);
+
+    let bytes = fm_tools::store::encode(&o).unwrap();
+    assert_eq!(bytes[8..12], 5u32.to_le_bytes());
+    // Undo may still bring the unused image back in the live object.
+    assert!(o.images.contains_key(&unused));
+
+    let back = fm_tools::store::decode(&bytes, "test").unwrap();
+    assert_eq!(back.state, o.state);
+    assert_eq!(back.history.checkpoints.len(), o.history.checkpoints.len());
+    for (name, c) in &o.history.checkpoints {
+        let b = &back.history.checkpoints[name];
+        assert_eq!((&b.state, b.version), (&c.state, c.version), "{name}");
+    }
+    assert_eq!(back.images.len(), 2);
+    assert_eq!(back.images[&shown], o.images[&shown]);
+    assert_eq!(back.images[&kept], o.images[&kept]);
+}
+
+#[test]
+fn decoded_pixels_are_not_part_of_an_image() {
+    let a = DecalImage::new(b"png".to_vec());
+    let b = a.clone();
+    let samples = ImageSamples {
+        w: 1,
+        h: 1,
+        v: vec![1.0],
+        distance: vec![0.0],
+    };
+    a.samples.set(Arc::new(samples)).unwrap();
+    assert_eq!(a, b);
 }

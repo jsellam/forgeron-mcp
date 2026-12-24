@@ -265,30 +265,23 @@ fn a_panic_in_an_edit_leaves_the_object_unchanged() {
 #[test]
 fn version_3_files_are_converted_with_their_checkpoints() {
     let p = Project::new("v3");
-    let e = p.open();
-    e.cube("chest");
-    e.call("checkpoint", json!({"object": "chest", "name": "before"}));
-    e.call(
-        "create_box",
-        json!({"object": "chest", "size": [1, 1, 1], "center": [3, 0, 0]}),
-    );
-    let faces = e.faces("chest");
-    e.close();
-
-    // Rewrite the file as the previous version did.
-    let path = p.file("chest");
-    let o = fm_tools::store::decode(&std::fs::read(&path).unwrap(), "chest").unwrap();
-    let mut old = b"MFOBJ\0\0\0".to_vec();
-    old.extend_from_slice(&3u32.to_le_bytes());
-    old.extend(postcard::to_stdvec(&fm_scene::v3::downgrade(&o)).unwrap());
-    std::fs::write(&path, old).unwrap();
+    let path = p.file("old");
+    // Written by a version 3 build: 12 faces, 6 in its checkpoint "before".
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v3.mfo");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(old, &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap()[8], 3);
 
     let e = p.open();
     assert!(e.errors.is_empty(), "{:?}", e.errors);
-    assert_eq!(e.faces("chest"), faces);
-    e.call("rollback", json!({"object": "chest", "name": "before"}));
-    assert_eq!(e.faces("chest"), faces - 6);
+    assert_eq!(e.faces("old"), 12);
+    e.call("rollback", json!({"object": "old", "name": "before"}));
+    assert_eq!(e.faces("old"), 6);
     e.close();
-    // Saved again in the current version.
-    assert_eq!(std::fs::read(&path).unwrap()[8], 4);
+    // Saved again in the current version, which reads back.
+    assert_eq!(std::fs::read(&path).unwrap()[8], 5);
+    let e = p.open();
+    assert!(e.errors.is_empty(), "{:?}", e.errors);
+    assert_eq!(e.faces("old"), 6);
+    e.close();
 }

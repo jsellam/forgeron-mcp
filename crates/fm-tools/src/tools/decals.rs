@@ -7,7 +7,7 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
-use fm_scene::paint::Rgba;
+use fm_scene::paint::{BevelCurve, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
 use glam::{Mat4, Vec2, Vec3};
 use schemars::JsonSchema;
@@ -408,12 +408,16 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
         }
         out.push(DecalShape {
             id: s.id.clone(),
-            fill: fill(&s.fill, &geom, &what)?,
+            fill: Some(fill(&s.fill, &geom, &what)?),
             geom,
             opacity: check_unit(s.opacity.unwrap_or(1.0), &format!("{what}: opacity"))?,
             softness,
             clip,
             flip: s.flip,
+            height: 0.0,
+            bevel: 0.0,
+            bevel_curve: BevelCurve::default(),
+            surface: SurfaceOverride::default(),
         });
     }
     Ok(out)

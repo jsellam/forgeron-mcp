@@ -1,11 +1,12 @@
 //! Objects and nodes (§4.1).
 
+use crate::decal::{DecalGeom, DecalImage};
 use crate::history::History;
 use crate::paint::PaintData;
 use fm_core::{ErrorCode, IdCounters, Mesh, ToolError, ToolResult};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub type NodeId = u32;
@@ -139,6 +140,18 @@ pub struct Object {
     /// UVs, transforms, resolution, AO radii), so repainting does not recompute it.
     #[serde(skip)]
     pub ao_cache: Arc<std::sync::Mutex<Option<(u64, Arc<Vec<f32>>)>>>,
+    /// Images of the decals, by the key their shapes hold. They are outside the state, so
+    /// snapshots stay small. None is dropped while the object is in memory, since undo may
+    /// bring its shape back; those nothing uses are left out of the saved file.
+    pub images: BTreeMap<u64, Arc<DecalImage>>,
+}
+
+/// 64-bit FNV-1a. Its result is stored, so it must be the same in every build, which the
+/// standard library's hasher does not promise.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 impl Object {
@@ -164,6 +177,7 @@ impl Object {
             owner_seen: None,
             bake_cache: Default::default(),
             ao_cache: Default::default(),
+            images: BTreeMap::new(),
         })
     }
 
@@ -177,6 +191,36 @@ impl Object {
         o.history.redo.clear();
         o.bake_cache = Default::default();
         o
+    }
+
+    // ------------------------------------------------------------ images
+
+    /// Keep an image and return its key. Equal images are stored once.
+    pub fn add_image(&mut self, png: Vec<u8>) -> u64 {
+        let mut key = fnv1a(&png);
+        // Another image may have the same hash: take the next free key.
+        while let Some(i) = self.images.get(&key) {
+            if i.png == png {
+                return key;
+            }
+            key = key.wrapping_add(1);
+        }
+        self.images.insert(key, Arc::new(DecalImage::new(png)));
+        key
+    }
+
+    /// Keys of the images that the decals of the object or of its checkpoints show.
+    pub fn used_images(&self) -> BTreeSet<u64> {
+        let checkpoints = self.history.checkpoints.values().map(|c| &c.state);
+        std::iter::once(&self.state)
+            .chain(checkpoints)
+            .flat_map(|s| &s.paint.decals)
+            .flat_map(|d| &d.shapes)
+            .filter_map(|s| match s.geom {
+                DecalGeom::Image { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------ nodes
@@ -901,5 +945,24 @@ mod tests {
         o.restore(before);
         let v2 = o.mesh_mut(r).add_vertex(Vec3::ONE);
         assert!(v2 > v);
+    }
+
+    #[test]
+    fn equal_images_are_stored_once() {
+        let mut o = Object::new("x").unwrap();
+        let a = o.add_image(b"one".to_vec());
+        let b = o.add_image(b"two".to_vec());
+        assert_ne!(a, b);
+        assert_eq!(o.add_image(b"one".to_vec()), a);
+        assert_eq!(o.images.len(), 2);
+
+        // Another image already has the key: the next free one is taken, and found again.
+        let taken = Arc::new(DecalImage::new(b"other".to_vec()));
+        o.images.insert(a, taken.clone());
+        let c = o.add_image(b"one".to_vec());
+        assert_ne!(c, a);
+        assert_eq!(o.add_image(b"one".to_vec()), c);
+        assert_eq!(o.images[&a], taken);
+        assert_eq!(o.images[&c].png, b"one");
     }
 }

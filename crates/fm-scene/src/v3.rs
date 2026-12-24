@@ -1,25 +1,24 @@
-//! Objects as saved in format version 3 (before decals), and their conversion.
-//! postcard is not self-describing: the old layout has to be spelled out.
+//! Objects as saved in format version 3 (before decals), converted to version 4.
 
-use crate::history::{Checkpoint, History};
-use crate::object::{Counters, MeshId, Node, NodeId, Object, ObjectState};
-use crate::paint::{Finish, PaintData, PaintMode, PaintOp, Rgba};
+use crate::object::{Counters, MeshId, Node, NodeId};
+use crate::paint::{PaintMode, Rgba};
+use crate::v4::{CheckpointV4, FinishV4, HistoryV4, ObjectV4, PaintOpV4, PaintV4, StateV4};
 use fm_core::Mesh;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct PaintV3 {
     mode: PaintMode,
     palette: Vec<Rgba>,
-    ops: Vec<PaintOp>,
+    ops: Vec<PaintOpV4>,
     resolution: u32,
     padding: u32,
-    finish: Finish,
+    finish: FinishV4,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct StateV3 {
     nodes: BTreeMap<NodeId, Node>,
     root: NodeId,
@@ -27,18 +26,18 @@ struct StateV3 {
     paint: PaintV3,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct CheckpointV3 {
     state: StateV3,
     version: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct HistoryV3 {
     checkpoints: BTreeMap<String, CheckpointV3>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 pub struct ObjectV3 {
     name: String,
     state: StateV3,
@@ -47,14 +46,14 @@ pub struct ObjectV3 {
     history: HistoryV3,
 }
 
-impl From<StateV3> for ObjectState {
-    fn from(s: StateV3) -> ObjectState {
+impl From<StateV3> for StateV4 {
+    fn from(s: StateV3) -> StateV4 {
         let p = s.paint;
-        ObjectState {
+        StateV4 {
             nodes: s.nodes,
             root: s.root,
             meshes: s.meshes,
-            paint: PaintData {
+            paint: PaintV4 {
                 mode: p.mode,
                 palette: p.palette,
                 ops: p.ops,
@@ -67,74 +66,26 @@ impl From<StateV3> for ObjectState {
     }
 }
 
-impl From<ObjectV3> for Object {
-    fn from(o: ObjectV3) -> Object {
-        let checkpoints = o
-            .history
-            .checkpoints
-            .into_iter()
-            .map(|(name, c)| {
-                let c = Checkpoint {
-                    state: c.state.into(),
-                    version: c.version,
-                };
-                (name, c)
-            })
-            .collect();
-        Object {
-            name: o.name,
-            state: o.state.into(),
-            version: o.version,
-            counters: o.counters,
-            history: History {
-                checkpoints,
-                ..Default::default()
-            },
-            owner: None,
-            owner_seen: None,
-            bake_cache: Default::default(),
-            ao_cache: Default::default(),
+impl From<CheckpointV3> for CheckpointV4 {
+    fn from(c: CheckpointV3) -> CheckpointV4 {
+        CheckpointV4 {
+            state: c.state.into(),
+            version: c.version,
         }
     }
 }
 
-/// The version 3 form of an object, without its decals (to test the conversion).
-#[doc(hidden)]
-pub fn downgrade(o: &Object) -> ObjectV3 {
-    fn state(s: &ObjectState) -> StateV3 {
-        let p = s.paint.clone();
-        StateV3 {
-            nodes: s.nodes.clone(),
-            root: s.root,
-            meshes: s.meshes.clone(),
-            paint: PaintV3 {
-                mode: p.mode,
-                palette: p.palette,
-                ops: p.ops,
-                resolution: p.resolution,
-                padding: p.padding,
-                finish: p.finish,
+impl From<ObjectV3> for ObjectV4 {
+    fn from(o: ObjectV3) -> ObjectV4 {
+        let checkpoints = o.history.checkpoints.into_iter();
+        ObjectV4 {
+            name: o.name,
+            state: o.state.into(),
+            version: o.version,
+            counters: o.counters,
+            history: HistoryV4 {
+                checkpoints: checkpoints.map(|(n, c)| (n, c.into())).collect(),
             },
         }
-    }
-    ObjectV3 {
-        name: o.name.clone(),
-        state: state(&o.state),
-        version: o.version,
-        counters: o.counters.clone(),
-        history: HistoryV3 {
-            checkpoints: o
-                .history
-                .checkpoints
-                .iter()
-                .map(|(n, c)| {
-                    let c = CheckpointV3 {
-                        state: state(&c.state),
-                        version: c.version,
-                    };
-                    (n.clone(), c)
-                })
-                .collect(),
-        },
     }
 }

@@ -1,11 +1,13 @@
 //! Decals: vector drawings projected on a mesh and baked over its paint.
 
 use crate::object::MeshId;
-use crate::paint::Rgba;
+use crate::paint::{BevelCurve, Rgba, SurfaceOverride};
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 
 /// How a shape is colored. Points are in the drawing's plane (meters).
+// Stored in files of every version: append variants only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DecalFill {
     Flat(Rgba),
@@ -23,7 +25,22 @@ pub enum DecalFill {
     },
 }
 
+/// What an image's pixels mean.
+// Stored in files of every version: append variants only.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMode {
+    /// A black and white shape.
+    #[default]
+    Mask,
+    /// A height map: mid-grey is the surface.
+    Height,
+}
+
 /// Outline of a shape, in the drawing's plane (meters, x right, y up).
+// Stored in files of every version: append variants only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DecalGeom {
     Ellipse {
@@ -38,6 +55,18 @@ pub enum DecalGeom {
     /// Line through `points` (x, y, half width), with round ends.
     Stroke {
         points: Vec<Vec3>,
+    },
+    /// An image centered on the origin.
+    Image {
+        /// Key in [`Object::images`](crate::Object::images).
+        image: u64,
+        /// Full width and height.
+        size: Vec2,
+        mode: ImageMode,
+        /// Swap inside and outside, or up and down.
+        invert: bool,
+        /// Blur radius in pixels, against the steps of 8-bit heights.
+        smooth: f32,
     },
 }
 
@@ -65,6 +94,7 @@ impl DecalGeom {
                 let (q, r) = (p.truncate(), Vec2::splat(p.z));
                 (lo.min(q - r), hi.max(q + r))
             }),
+            DecalGeom::Image { size, .. } => (*size * -0.5, *size * 0.5),
         }
     }
 }
@@ -74,15 +104,61 @@ pub struct DecalShape {
     /// Name other shapes use to clip to this one.
     pub id: Option<String>,
     pub geom: DecalGeom,
-    pub fill: DecalFill,
-    /// 0-1.
+    /// `None`: the shape leaves the color as it is.
+    pub fill: Option<DecalFill>,
+    /// 0-1, of the color and material (not of the height).
     pub opacity: f32,
-    /// Width of the border's fade in meters (0 = crisp, antialiased).
+    /// Width of the border's fade in meters (0 = crisp, antialiased), also
+    /// of the color and material only.
     pub softness: f32,
     /// Index of an earlier shape: this one only shows inside it.
     pub clip: Option<u16>,
     /// Whether the mirrored copy of the decal also mirrors this shape.
     pub flip: bool,
+    /// Meters: positive stands out, negative is engraved, 0 is flat.
+    pub height: f32,
+    /// Width in meters of the slope from the outline inward (0 = the absolute height).
+    pub bevel: f32,
+    pub bevel_curve: BevelCurve,
+    /// Material mixed over what is under the shape. Unset fields leave it as it is.
+    pub surface: SurfaceOverride,
+}
+
+/// The decoded pixels of a [`DecalImage`], row by row from the top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSamples {
+    pub w: u32,
+    pub h: u32,
+    /// Value of each pixel.
+    pub v: Vec<f32>,
+    /// Signed distance of each pixel to the outline, for masks.
+    pub distance: Vec<f32>,
+}
+
+/// An image that decal shapes show, kept as a grayscale PNG so that a scene does not
+/// depend on the file it came from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DecalImage {
+    pub png: Vec<u8>,
+    /// Decoded at the first use.
+    #[serde(skip)]
+    pub samples: OnceLock<Arc<ImageSamples>>,
+}
+
+impl DecalImage {
+    pub fn new(png: Vec<u8>) -> DecalImage {
+        DecalImage {
+            png,
+            samples: OnceLock::new(),
+        }
+    }
+}
+
+/// The pixels are derived from the PNG, so whether they are decoded yet does not count.
+impl PartialEq for DecalImage {
+    fn eq(&self, other: &DecalImage) -> bool {
+        self.png == other.png
+    }
 }
 
 /// A drawing on a mesh: shapes painted in order over the faces' paint.

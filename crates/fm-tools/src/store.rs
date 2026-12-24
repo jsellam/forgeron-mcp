@@ -8,7 +8,10 @@
 use crate::engine::{ChangeListener, Engine, UnreadableFile, panic_message};
 use fm_core::{ToolError, ToolResult};
 use fm_scene::Object;
+use fm_scene::v3::ObjectV3;
+use fm_scene::v4::ObjectV4;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -16,9 +19,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"MFOBJ\0\0\0";
-/// Bump when the encoded layout changes, and convert files of the previous version in
-/// [`decode`]: version 3 is read, older ones are refused.
-pub const FORMAT_VERSION: u32 = 4;
+/// Bump when the encoded layout changes, and convert files of the previous versions in
+/// [`decode`]: versions 3 and 4 are read, older ones are refused.
+pub const FORMAT_VERSION: u32 = 5;
 const DEBOUNCE: Duration = Duration::from_secs(2);
 /// Longest time a change waits while an object keeps changing.
 const MAX_DELAY: Duration = Duration::from_secs(5);
@@ -30,14 +33,27 @@ struct ObjectFile {
     object: Object,
 }
 
+/// The object as it is saved: without the images that only its undo history may still use.
+fn saved(obj: &Object) -> Cow<'_, Object> {
+    let used = obj.used_images();
+    if obj.images.keys().all(|k| used.contains(k)) {
+        return Cow::Borrowed(obj);
+    }
+    let mut o = obj.scratch();
+    o.images.retain(|k, _| used.contains(k));
+    Cow::Owned(o)
+}
+
 /// Encode an object to bytes.
 pub fn encode(obj: &Object) -> ToolResult<Vec<u8>> {
     #[derive(Serialize)]
     struct Ref<'a> {
         object: &'a Object,
     }
-    let body = postcard::to_stdvec(&Ref { object: obj })
-        .map_err(|e| ToolError::internal(format!("encode {}: {e}", obj.name)))?;
+    let body = postcard::to_stdvec(&Ref {
+        object: &saved(obj),
+    })
+    .map_err(|e| ToolError::internal(format!("encode {}: {e}", obj.name)))?;
     let mut out = Vec::with_capacity(body.len() + 12);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -62,14 +78,16 @@ pub fn decode(bytes: &[u8], source: &str) -> ToolResult<Object> {
     let corrupt = |e: postcard::Error| ToolError::io(format!("{source} is corrupt: {e}"));
     let body = &bytes[12..];
     // `ObjectFile` has one field, so it is encoded like the object itself.
-    let mut o = if v == 3 {
-        postcard::from_bytes::<fm_scene::v3::ObjectV3>(body)
+    let mut o: Object = match v {
+        3 => ObjectV4::from(postcard::from_bytes::<ObjectV3>(body).map_err(corrupt)?).into(),
+        4 => postcard::from_bytes::<ObjectV4>(body)
             .map_err(corrupt)?
-            .into()
-    } else {
-        postcard::from_bytes::<ObjectFile>(body)
-            .map_err(corrupt)?
-            .object
+            .into(),
+        _ => {
+            postcard::from_bytes::<ObjectFile>(body)
+                .map_err(corrupt)?
+                .object
+        }
     };
     o.after_load();
     Ok(o)

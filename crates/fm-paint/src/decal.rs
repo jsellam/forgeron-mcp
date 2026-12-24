@@ -50,6 +50,8 @@ pub fn distance(g: &DecalGeom, p: Vec2) -> f32 {
                 d - (w[0].z + (w[1].z - w[0].z) * t)
             })
             .fold(f32::INFINITY, f32::min),
+        // Not evaluated yet: draws nothing.
+        DecalGeom::Image { .. } => f32::INFINITY,
     }
 }
 
@@ -174,9 +176,12 @@ impl<'a> Decals<'a> {
                 continue;
             }
             for (i, s) in d.decal.shapes.iter().enumerate() {
+                let Some(f) = &s.fill else {
+                    continue;
+                };
                 let a = d.coverage(i, xy, texel) * s.opacity;
                 if a > 0.0 {
-                    c = over(c, fill(&s.fill, d.at(s, xy)), a);
+                    c = over(c, fill(f, d.at(s, xy)), a);
                 }
             }
         }
