@@ -5,13 +5,13 @@ use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::math::round_vec;
-use fm_core::{FaceId, Mesh, ToolError, ToolResult};
+use fm_core::{FaceId, Mesh, ToolError, ToolResult, TriCorner};
 use fm_render::{
     MaterialSample, Overlays, Pivot, RenderItem, RenderOptions, Style, View, Window, pbr,
 };
 use fm_scene::paint::{MapSet, Maps, PaintMode, Texture};
 use fm_scene::{NodeId, Object, PaintData};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -100,19 +100,17 @@ pub fn paint_shade<'a>(
 
 /// Face material as exported: the maps at the point where the exported face samples them,
 /// which is its swatch in palette mode, and texel (0,0) for a face without UVs. `None` for
-/// objects with maps="color".
+/// objects with maps="color". The normal map needs the tangent space of the point (see
+/// [`paint_corners`]); without it the surface shows its own normal.
 pub fn paint_material<'a>(
     snap: &'a SceneSnapshot,
     mesh: &'a Mesh,
-) -> Option<Box<dyn Fn(FaceId, Option<Vec2>) -> MaterialSample + Sync + 'a>> {
+) -> Option<Box<dyn Fn(FaceId, Option<Vec2>, Option<Mat3>) -> MaterialSample + Sync + 'a>> {
     let maps = snap.maps.as_ref()?;
-    let palette = snap.texture.is_none();
-    Some(Box::new(move |f, uv| {
-        let at = if palette {
-            PaintData::palette_uv(mesh.face(f).and_then(|x| x.paint))
-        } else {
-            uv.unwrap_or(Vec2::ZERO)
-        };
+    let place = fm_paint::corner_uvs(&snap.paint, mesh, maps.color.width, maps.color.height);
+    Some(Box::new(move |f, uv, space| {
+        // The same for every corner of a face, unless `uv` says otherwise.
+        let at = place(f, 0, uv).unwrap_or(Vec2::ZERO);
         let orm = maps
             .orm
             .as_ref()
@@ -122,15 +120,29 @@ pub fn paint_material<'a>(
             let [r, g, b, _] = t.sample_decoded(at, |c| c.map(pbr::linear));
             Vec3::new(r, g, b) * maps.emissive_strength
         });
+        let normal = maps.normal.as_ref().zip(space).map(|(t, space)| {
+            // Filtered as numbers, then turned into a direction, as shaders do.
+            let [x, y, z, _] = t.sample_decoded(at, |c| c.map(f32::from));
+            let n = Vec3::new(x, y, z) / 127.5 - 1.0;
+            (space * n).normalize_or(space.z_axis)
+        });
         MaterialSample {
             base: maps.color.sample_bilinear(at),
             metallic: metallic * maps.metallic,
             roughness: roughness * maps.roughness,
             occlusion,
             emissive,
-            normal: None,
+            normal,
         }
     }))
+}
+
+/// The corners that the normal map of the exported file is read with, tangents included. `None`
+/// for objects without one.
+fn paint_corners(snap: &SceneSnapshot, mesh: &Mesh) -> Option<Vec<TriCorner>> {
+    let map = snap.maps.as_ref()?.normal.as_ref()?;
+    let uvs = fm_paint::corner_uvs(&snap.paint, mesh, map.width, map.height);
+    Some(fm_core::triangle_corners(mesh, &uvs, true))
 }
 
 /// Face color from palette paint data.
@@ -476,6 +488,7 @@ pub fn tools() -> Vec<ToolSpec> {
         Object,
         "Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). \
 All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. \
+With maps=\"pbr\", shows materials and relief as glTF viewers do. \
 Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. \
 `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and \
 details on faces seen at an angle; compare_reference puts it next to the reference. \
@@ -553,17 +566,26 @@ pub fn with_items<R>(
             FaceColors::Checker | FaceColors::Smoothing => None,
         })
         .collect();
+    let corners: Vec<_> = snap
+        .items
+        .iter()
+        .zip(&materials)
+        .map(|((_, m, _), lit)| lit.as_ref().and_then(|_| paint_corners(snap, m)))
+        .collect();
     let items: Vec<RenderItem> = snap
         .items
         .iter()
-        .zip(shades.iter().zip(&materials))
-        .map(|((name, mesh, world), (shade, material))| RenderItem {
-            name: name.clone(),
-            mesh,
-            world: *world,
-            shade: shade.as_ref(),
-            material: material.as_deref(),
-        })
+        .zip(shades.iter().zip(&materials).zip(&corners))
+        .map(
+            |((name, mesh, world), ((shade, material), corners))| RenderItem {
+                name: name.clone(),
+                mesh,
+                world: *world,
+                shade: shade.as_ref(),
+                material: material.as_deref(),
+                corners: corners.as_deref(),
+            },
+        )
         .collect();
     let pivots: Vec<Pivot> = snap
         .pivots

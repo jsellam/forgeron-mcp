@@ -1,8 +1,8 @@
 //! Shading of faces that have a material (metal, roughness, occlusion, emitted light): the
 //! key light of the plain shading, and a studio around the object for metal to reflect.
 
-use fm_core::FaceId;
-use glam::{Vec2, Vec3, Vec4};
+use fm_core::{FaceId, TriCorner};
+use glam::{Mat3, Vec2, Vec3, Vec4};
 use std::sync::LazyLock;
 
 /// The material of one point, as the exported maps give it.
@@ -23,8 +23,40 @@ pub struct MaterialSample {
     pub normal: Option<Vec3>,
 }
 
-/// Per-face material lookup: `(face, uv) → material`.
-pub type MaterialFn<'a> = dyn Fn(FaceId, Option<Vec2>) -> MaterialSample + Sync + 'a;
+/// Per-face material lookup: `(face, uv, tangent space) → material`. The last has the unit
+/// tangent, bitangent and normal of the point in world space as its columns, for normal maps;
+/// `None` when the item has no corners.
+pub type MaterialFn<'a> = dyn Fn(FaceId, Option<Vec2>, Option<Mat3>) -> MaterialSample + Sync + 'a;
+
+/// A triangle whose normals and tangents are in world space.
+pub(crate) struct Tangents([(Vec3, Vec4); 3]);
+
+impl Tangents {
+    /// The corners `tri` as viewers place them: tangents follow the surface (`world`) and normals
+    /// stay perpendicular to it (`normals`, its inverse transpose).
+    pub fn new(tri: &[TriCorner], world: Mat3, normals: Mat3) -> Tangents {
+        Tangents([0, 1, 2].map(|i| {
+            let c = &tri[i];
+            let t = (world * c.tangent.truncate()).normalize_or_zero();
+            let n = (normals * c.normal).normalize_or_zero();
+            (n, t.extend(c.tangent.w))
+        }))
+    }
+
+    /// The tangent space where the corners have the weights `w`. The bitangent comes from the
+    /// other two, as in viewers. In a mirrored node it therefore points the other way than the
+    /// relief was baked for, which is what those viewers show.
+    pub fn at(&self, w: [f32; 3]) -> Mat3 {
+        let (mut n, mut t) = (Vec3::ZERO, Vec3::ZERO);
+        for ((normal, tangent), w) in self.0.iter().zip(w) {
+            n += normal * w;
+            t += tangent.truncate() * w;
+        }
+        let (n, t) = (n.normalize_or(self.0[0].0), t.normalize_or_zero());
+        let b = n.cross(t).normalize_or_zero() * self.0[0].1.w;
+        Mat3::from_cols(t, b, n)
+    }
+}
 
 /// Below this, the highlight of the key light would be smaller than a pixel.
 const MIN_ROUGHNESS: f32 = 0.06;

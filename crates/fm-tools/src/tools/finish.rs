@@ -4,6 +4,7 @@
 use super::paint::parse_color;
 use fm_core::selector::Selector;
 use fm_core::{ToolError, ToolResult};
+use fm_paint::FineRelief;
 use fm_scene::paint::{
     AoOverride, BevelCurve, EdgeFinish, EdgeOverride, Falloff, Finish, FinishOverride, Maps,
     ReliefOverride, Rgba, SurfaceFinish, SurfaceOverride, VariationOverride,
@@ -51,7 +52,7 @@ pub(super) struct EdgesParam {
     /// Roughness of the worn edges, 0-1 (default 0.35). Needs maps="pbr".
     #[serde(default)]
     pub wear_roughness: Option<f32>,
-    /// Shade hard edges as if rounded over this distance in meters, 0-1 (default 0: off). The geometry does not change. Needs maps="pbr".
+    /// Shade hard edges as if rounded over this distance in meters, 0-1 (default 0: off). The geometry does not change. Keep it under the width of the faces beside the edge: over narrower ones the rounding breaks off where they end. Needs maps="pbr".
     #[serde(default)]
     pub round: Option<f32>,
 }
@@ -505,6 +506,60 @@ pub(super) fn names_warning<S: AsRef<str>>(maps: Maps, names: &[S]) -> Option<St
             names.join(", ")
         )
     })
+}
+
+/// At most this many warnings about fine relief in one response.
+const FINE_SHOWN: usize = 5;
+
+/// The warnings for relief too fine for the texture, the finest first.
+pub(super) fn fine_warnings(fine: &[FineRelief]) -> Vec<String> {
+    let mut out: Vec<String> = fine
+        .iter()
+        .take(FINE_SHOWN)
+        .map(|f| {
+            // Rounded down, or a line of 2.98 texels would seem to have the 3 it needs.
+            let texels = match (f.texels * 10.0).floor() / 10.0 {
+                t if t < 0.1 => "under 0.1".to_string(),
+                t => format!("{t:.1}"),
+            };
+            let fix = match f.resolution {
+                0 => format!(
+                    "no resolution up to 4096 is enough, so make it wider, or give the node more texels than the others with pack_uvs `weights` {{\"{}\":3}}",
+                    f.node
+                ),
+                r => format!("resolution {r} is enough (bake_texture), or pack_uvs `weights`"),
+            };
+            format!(
+                "relief too fine for the normal map: {} on node '{}', {texels} texels wide; {fix}",
+                f.what, f.node
+            )
+        })
+        .collect();
+    if fine.len() > FINE_SHOWN {
+        out.push(format!(
+            "and {} more too fine for the normal map",
+            fine.len() - FINE_SHOWN
+        ));
+    }
+    out
+}
+
+/// The warnings for nodes with relief whose scale changes how viewers show it.
+pub(super) fn scale_warnings(mirrored: &[String], stretched: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if !mirrored.is_empty() {
+        out.push(format!(
+            "relief on nodes mirrored by a negative scale: {}; viewers do not agree on it and some show it inverted: join_nodes into a node that is not mirrored turns them into plain geometry",
+            mirrored.join(", ")
+        ));
+    }
+    if !stretched.is_empty() {
+        out.push(format!(
+            "relief on nodes with an uneven scale: {}; viewers show it too steep or too flat: apply the scale to the mesh with join_nodes into an evenly scaled node (add_node makes one), or set the node's scale to 1 and resize its vertices with scale",
+            stretched.join(", ")
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

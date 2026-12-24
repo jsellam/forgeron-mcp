@@ -1,5 +1,6 @@
 //! Export tools (§12, §14.10).
 
+use super::finish::scale_warnings;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -75,7 +76,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
 (tangents for meshes with a normal map, or as `tangents` says). With maps=\"pbr\" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and \
-emissive maps that are used. `textures` lists the images written. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+emissive maps that are used. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
         ToolSpec::new(
@@ -332,9 +333,30 @@ fn textures(stats: &ExportStats) -> Value {
         .collect()
 }
 
+/// Warnings on the nodes of an exported object whose relief viewers may show wrong.
+fn relief_warnings(o: &Object, include_hidden: bool) -> Vec<String> {
+    let issues = fm_paint::relief_issues(o);
+    let written = |nodes: Vec<String>| -> Vec<String> {
+        let shown = |n: &String| {
+            let id = o.resolve_node(Some(n));
+            include_hidden || id.is_ok_and(|id| o.effective_visible(id))
+        };
+        nodes.into_iter().filter(shown).collect()
+    };
+    scale_warnings(&written(issues.mirrored), &written(issues.stretched))
+}
+
+/// Add `warnings` to an export's response, if there are any.
+fn with_warnings(mut answer: Value, warnings: Vec<String>) -> ToolOutput {
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
+    ToolOutput::json(answer)
+}
+
 fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
     let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
-    let (bytes, stats, version) = ctx.engine.read(&p.object, |o| {
+    let (bytes, stats, warnings, version) = ctx.engine.read(&p.object, |o| {
         if o.face_count() == 0 {
             return Err(ToolError::invalid(format!(
                 "object '{}' has no geometry to export",
@@ -342,14 +364,15 @@ fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
             )));
         }
         let (b, s) = do_export(&[o], p.include_hidden, p.texture_filter, false, p.tangents)?;
-        Ok((b, s, o.version))
+        Ok((b, s, relief_warnings(o, p.include_hidden), o.version))
     })?;
     write_atomic(&path, &bytes)?;
-    Ok(ToolOutput::json(json!({
+    let answer = json!({
         "object": p.object, "version": version, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "vertices": stats.vertices, "triangles": stats.triangles,
         "textures": textures(&stats),
-    })))
+    });
+    Ok(with_warnings(answer, warnings))
 }
 
 fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolOutput> {
@@ -371,13 +394,19 @@ fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolO
         .collect();
     let objs: Vec<&Object> = guards.iter().map(|g| &**g).collect();
     let (bytes, stats) = do_export(&objs, false, p.texture_filter, true, p.tangents)?;
+    let warnings = objs.iter().flat_map(|o| {
+        let of_object = relief_warnings(o, false).into_iter();
+        of_object.map(|w| format!("{}: {w}", o.name))
+    });
+    let warnings = warnings.collect();
     drop(guards);
     write_atomic(&path, &bytes)?;
-    Ok(ToolOutput::json(json!({
+    let answer = json!({
         "objects": names, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "triangles": stats.triangles,
         "textures": textures(&stats),
-    })))
+    });
+    Ok(with_warnings(answer, warnings))
 }
 
 /// What the web preview shows: a GLB built in memory, as `export_glb` would write it

@@ -1,7 +1,7 @@
 //! Decal tools: vector drawings projected on a node and baked into its texture.
 
 use super::common::*;
-use super::finish::{SurfaceParam, check_range, names_warning, unused_fields};
+use super::finish::{SurfaceParam, check_range, fine_warnings, names_warning, unused_fields};
 use super::paint::{check_positive, check_unit, parse_color, require_texture};
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
@@ -813,8 +813,17 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
             }
             None => decals.push(d),
         }
-        let shared: Vec<String> = o
-            .mesh_users(mid)
+        // Of this drawing only: an object can have many.
+        let mut fine = fm_paint::relief_issues(o).fine;
+        let users = o.mesh_users(mid);
+        let ours = format!("drawing '{}'", p.name);
+        fine.retain(|f| f.what.ends_with(&ours) && f.node == o.node_name(users[0]));
+        if !fine.is_empty() {
+            let list = out.entry("warnings").or_insert_with(|| json!([]));
+            let list = list.as_array_mut().expect("a list of warnings");
+            list.extend(fine_warnings(&fine).into_iter().map(Value::from));
+        }
+        let shared: Vec<String> = users
             .into_iter()
             .filter(|&n| n != id)
             .map(|n| o.node_name(n).to_string())

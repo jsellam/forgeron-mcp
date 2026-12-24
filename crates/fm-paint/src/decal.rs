@@ -84,7 +84,7 @@ fn over(dst: Rgba, src: Rgba, a: f32) -> Rgba {
 /// One placement of a decal (the drawing or its mirrored copy).
 pub(crate) struct Placed<'a> {
     pub decal: &'a Decal,
-    to_decal: Mat4,
+    pub to_decal: Mat4,
     /// Normals: local → drawing space.
     normal: Mat4,
     lo: Vec2,
@@ -127,8 +127,31 @@ impl Placed<'_> {
         {
             return None;
         }
+        self.facing(n).map(|n| (xy, n))
+    }
+
+    /// The local normal `n` in the drawing (not of unit length), `None` when its face is
+    /// turned away.
+    pub fn facing(&self, n: Vec3) -> Option<Vec3> {
         let n = self.normal.transform_vector3(n);
-        (n.normalize_or_zero().z >= self.min_facing).then_some((xy, n))
+        (n.normalize_or_zero().z >= self.min_facing).then_some(n)
+    }
+
+    /// Bounds in the drawing of what the clip shapes of shape `i` leave of it. The first is
+    /// not under the second when nothing is left.
+    pub fn shape_bounds(&self, i: usize) -> (Vec2, Vec2) {
+        let (mut lo, mut hi) = (Vec2::NEG_INFINITY, Vec2::INFINITY);
+        let mut next = Some(i);
+        while let Some(k) = next {
+            let s = &self.decal.shapes[k];
+            // Its place in the copy: `at` undoes itself.
+            let (a, b) = s.geom.bounds();
+            let (a, b) = (self.at(s, a), self.at(s, b));
+            (lo, hi) = (lo.max(a.min(b)), hi.min(a.max(b)));
+            // Clip shapes come first, so this ends.
+            next = s.clip.map(usize::from).filter(|c| *c < k);
+        }
+        (lo, hi)
     }
 
     /// Coverage (0-1) of shape `i` at `p`, its clip shapes included.

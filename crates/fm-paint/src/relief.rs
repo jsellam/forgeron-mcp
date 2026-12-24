@@ -43,7 +43,7 @@ fn rise(inside: f32, bevel: f32, c: BevelCurve) -> f32 {
 }
 
 /// The width of a bevel stored as `bevel`: 0 means as wide as its shape is high or deep.
-fn bevel_width(bevel: f32, height: f32) -> f32 {
+pub(crate) fn bevel_width(bevel: f32, height: f32) -> f32 {
     if bevel > 0.0 { bevel } else { height.abs() }
 }
 
@@ -252,7 +252,7 @@ impl<'a> DecalRelief<'a> {
 
 /// The space an operation draws its relief in. Plain colors have none: their grain keeps
 /// its size in the world, like the noise of [`PaintKind::Noise`].
-fn space(kind: &PaintKind) -> PaintSpace {
+pub(crate) fn space(kind: &PaintKind) -> PaintSpace {
     match kind {
         PaintKind::Fill { .. } | PaintKind::Noise { .. } => PaintSpace::World,
         PaintKind::Gradient { space, .. }
@@ -262,7 +262,7 @@ fn space(kind: &PaintKind) -> PaintSpace {
 }
 
 /// Whether an operation of this kind shows any of the relief `r`.
-fn has_relief(kind: &PaintKind, r: &ReliefFinish) -> bool {
+pub(crate) fn has_relief(kind: &PaintKind, r: &ReliefFinish) -> bool {
     r.grain != 0.0 || r.joint != 0.0 && matches!(kind, PaintKind::Pattern { .. })
 }
 

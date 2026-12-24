@@ -337,6 +337,20 @@ outline matches from the reference's camera, and the remaining differences are d
   Faces painted with `paint_material` have a finish of their own: pass a `selector` to change it. Check each map with
   `render_texture` channels `roughness`, `metallic`, `occlusion` and `emissive`; the person can do the same in the
   view modes of the preview.
+- **Relief without geometry** (`"maps":"pbr"` only): a normal map shows height on a flat face. It is enough for
+  engraving, rivets, joints, panel lines and other details under 1-2 % of the object's size, seen from the front.
+  Model anything that changes the silhouette or casts a visible shadow.
+  - Joints and grain of patterns: `set_finish` with `relief` (`joint`, `grain`). Soft edges: `edges.round`, under the
+    width of the faces beside the edge.
+  - Drawings: `height` on the shapes of `paint_decal`, above 0 to raise and below to engrave. `bevel` is the width of
+    the slope and runs from the outline inward, along `bevel_curve`: `circ_out` with a `bevel` of half the diameter
+    makes a domed rivet.
+  - Heights add up: a plate drawn over planks still shows their joints. Give the plate its own faces or geometry, or
+    paint those faces with a plain color first. Likewise, two engraved strokes are twice as deep where they cross.
+  - Put UV seams on hard edges (`mark_seams`), never across a smooth surface with relief.
+  - Follow the `warnings`: a line or joint needs 3 texels, a bevel 2. A negative or uneven scale spoils relief: apply
+    it with `join_nodes`.
+  - Check with `render`, then with `render_texture` channel `normal` or the Normal view of the preview.
 - **Match the reference's value pattern** (where it is light, mid and dark) before matching
   exact hues. Lights and screens: saturated, bright colors on their own group.
 

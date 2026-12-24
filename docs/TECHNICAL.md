@@ -193,6 +193,14 @@ set_finish     {"object":"house","edges":{"wear":0.4,"wear_metallic":1},"ao":{"s
 
 The GLB then also holds what the object uses of a normal map (relief of patterns and drawings, rounded edges), a metallic-roughness texture, an occlusion map (in the red channel of the same image) and an emissive map; a value that is the same everywhere is written as a number. Switching `maps` loses no setting.
 
+**Relief.** `render` lights an object with its normal map as glTF viewers do, so an engraving or a rivet can be checked without opening the file. It also shows what those viewers get wrong. The tools say so in `warnings`, with `maps: "pbr"` only:
+
+| Warning | When | Tools |
+|---|---|---|
+| Relief too fine | a line or joint under 3 texels, a bevel or rounded edge under 2; names the resolution that is enough, or suggests `pack_uvs` weights when 4096 is not | `set_finish`, `paint_material`, `paint_decal`, `bake_texture` |
+| Mirrored nodes | relief on a node with a negative scale: some viewers show it inverted | `bake_texture`, `export_glb`, `export_scene_glb` |
+| Uneven scale | relief on a node whose largest world scale is over 1.05 times its smallest: it looks too steep or too flat | `bake_texture`, `export_glb`, `export_scene_glb` |
+
 ## Conventions
 
 - Meters, right-handed, **+Y up**, assets face **+Z** (glTF conventions). `left` is −X, `right` is +X.

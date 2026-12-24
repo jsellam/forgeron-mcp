@@ -363,7 +363,7 @@ fn settings_without_effect_are_reported() {
     let w = first(&finish(json!({
         "selector": faces["top"],
         "edges": {"wear": 0.5, "wear_tint": "#FFFFFF", "wear_metallic": 1, "wear_roughness": 0.2,
-                  "round": 0.01, "highlight": 0.2, "width": 0.2},
+                  "round": 0.15, "highlight": 0.2, "width": 0.2},
         "surface": {"roughness": 0.4, "roughness_variation": 0.1, "emissive": "#FF0000", "emissive_strength": 3},
         "relief": {"joint": 0.004, "bevel": 0.002, "bevel_curve": "circ_out", "grain": 0.0005,
                    "grain_scale": 0.02, "cavity": 0.3},
@@ -1573,6 +1573,8 @@ fn decal_heights_are_checked() {
 fn a_shape_can_engrave_without_repainting() {
     let env = Env::new("m16-engrave");
     let top = decal_box(&env, "pbr");
+    // Enough for a slope of 2 cm.
+    env.call("bake_texture", json!({"object": "box", "resolution": 512}));
     let before = maps_of(&env);
     let shapes = json!([
         small_square(json!({"height": -0.02})),
@@ -1718,7 +1720,7 @@ fn assert_render_samples_the_glb(env: &Env) {
                 .sum::<Vec2>()
                 / 3.0;
             let uv = face.uvs.as_ref();
-            let m = shown(f, uv.map(|u| (u[t[0]] + u[t[1]] + u[t[2]]) / 3.0));
+            let m = shown(f, uv.map(|u| (u[t[0]] + u[t[1]] + u[t[2]]) / 3.0), None);
             let near = |a: f32, b: f32, what: &str| {
                 assert!((a - b).abs() < 0.01, "face {f}, {what}: {a}, not {b}");
             };
@@ -1795,7 +1797,7 @@ fn light_is_blended_after_decoding() {
             Ok(snapshot(o, o.root(), false, &Default::default()))
         })
         .unwrap();
-    let shown = paint_material(&snap, &snap.items[0].1).unwrap()(top, Some(between));
+    let shown = paint_material(&snap, &snap.items[0].1).unwrap()(top, Some(between), None);
     assert!((shown.emissive.x - 0.5).abs() < 0.01, "{}", shown.emissive);
 }
 
@@ -1873,4 +1875,417 @@ fn metal_crate_golden() {
         json!({"object": "box", "camera": "three_quarter", "cell_size": 768}),
     );
     check_golden("m16_metal_crate", &r.images[0].png);
+}
+
+/// A sign whose rim, rivets and letters are drawn on one flat face. Look at the golden image
+/// before you replace it.
+#[test]
+fn golden_engraved_plate() {
+    let env = Env::new("m16-golden-plate");
+    env.call("create_object", json!({"object": "sign"}));
+    let b = env.call(
+        "create_box",
+        json!({"object": "sign", "size": [1.2, 0.8, 0.08], "center": [0, 0.4, 0]}),
+    );
+    env.call("unwrap", json!({"object": "sign", "method": "box"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "sign", "mode": "texture", "resolution": 2048, "maps": "pbr"}),
+    );
+    env.call(
+        "paint_faces",
+        json!({"object": "sign", "selector": {"all": true}, "color": "#B08D57"}),
+    );
+    env.call(
+        "set_finish",
+        json!({"object": "sign", "surface": {"metallic": 1, "roughness": 0.7},
+               "edges": {"round": 0.01}}),
+    );
+    let rim = json!([
+        [-0.45, -0.27],
+        [0.45, -0.27],
+        [0.45, 0.27],
+        [-0.45, 0.27],
+        [-0.45, -0.27]
+    ]);
+    // One shape per letter: where two shapes cross, their heights add up.
+    let f = json!([
+        [-0.34, -0.17],
+        [-0.28, -0.17],
+        [-0.28, -0.03],
+        [-0.14, -0.03],
+        [-0.14, 0.03],
+        [-0.28, 0.03],
+        [-0.28, 0.11],
+        [-0.09, 0.11],
+        [-0.09, 0.17],
+        [-0.34, 0.17]
+    ]);
+    let m = json!([
+        [0.04, -0.145],
+        [0.04, 0.145],
+        [0.18, -0.02],
+        [0.32, 0.145],
+        [0.32, -0.145]
+    ]);
+    let mut shapes = vec![
+        json!({"stroke": {"points": rim, "width": 0.03, "smooth": false}, "height": 0.008, "bevel": 0.01}),
+        json!({"polygon": {"points": f}, "height": -0.012, "bevel": 0.015}),
+        json!({"stroke": {"points": m, "width": 0.05, "smooth": false}, "height": -0.012, "bevel": 0.015}),
+    ];
+    for (x, y) in [(-0.54, -0.34), (0.54, -0.34), (0.54, 0.34), (-0.54, 0.34)] {
+        shapes.push(json!({"ellipse": {"center": [x, y], "size": [0.06, 0.06]},
+                           "height": 0.015, "bevel": 0.03, "bevel_curve": "circ_out"}));
+    }
+    let r = env.call(
+        "paint_decal",
+        json!({"object": "sign", "name": "relief", "at": {"face": first(&b.json["faces"]["front"])},
+               "shapes": shapes}),
+    );
+    assert_eq!(r.json.get("warnings"), None);
+    let r = env.call(
+        "render",
+        json!({"object": "sign", "camera": "three_quarter", "cell_size": 768,
+               "overlays": {"edges": false}}),
+    );
+    check_golden("m16_engraved_plate", &r.images[0].png);
+}
+
+/// The view of "box" from the front, without edges.
+struct Front {
+    image: fm_render::image::Rgba,
+    px_per_m: f32,
+}
+
+const FRONT_CELL: u32 = 512;
+
+impl Front {
+    fn of(env: &Env) -> Front {
+        let r = env.call(
+            "render",
+            json!({"object": "box", "views": ["front"], "cell_size": FRONT_CELL,
+                   "overlays": {"edges": false}}),
+        );
+        Front {
+            image: fm_render::image::decode(&r.images[0].png).unwrap(),
+            px_per_m: r.json["px_per_m"].as_f64().unwrap() as f32,
+        }
+    }
+
+    /// The green at (x, y) meters from the middle of the view.
+    fn at(&self, x: f32, y: f32) -> i32 {
+        let middle = FRONT_CELL as f32 / 2.0 + 2.0;
+        let px = |v: f32| (middle + v * self.px_per_m) as u32;
+        self.image.get(px(x), px(-y) + fm_render::CAPTION_HEIGHT)[1] as i32
+    }
+}
+
+/// The textured box at 512 px, with `shapes` drawn in the middle of its front.
+fn engraved_box(env: &Env, maps: &str, shapes: Value) {
+    let faces = textured_box(env, maps);
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 512}),
+    );
+    env.call(
+        "paint_decal",
+        json!({"object": "box", "name": "mark", "at": {"face": first(&faces["front"])},
+               "shapes": shapes}),
+    );
+}
+
+fn first(ids: &Value) -> u32 {
+    IdList::parse(ids.as_str().unwrap()).unwrap().sorted()[0]
+}
+
+#[test]
+fn render_shows_relief() {
+    let groove = json!([{"stroke": {"points": [[-0.4, 0], [0.4, 0]], "width": 0.1},
+                         "height": -0.03, "bevel": 0.05, "bevel_curve": "linear"}]);
+    // The two sides of the groove: the light comes from above, so the lower one catches it.
+    let sides = |maps: &str| {
+        let env = Env::new(&format!("m16-render-relief-{maps}"));
+        engraved_box(&env, maps, groove.clone());
+        let v = Front::of(&env);
+        (v.at(0.1, 0.025), v.at(0.1, -0.025), v.at(0.1, 0.2))
+    };
+    let (upper, lower, flat) = sides("pbr");
+    assert!(lower > upper + 30, "{upper} {lower}");
+    assert!(upper < flat && flat < lower, "{upper} {flat} {lower}");
+    let (upper, lower, flat) = sides("color");
+    assert_eq!((upper, lower), (flat, flat));
+}
+
+#[test]
+fn a_raised_disc_is_lit_on_the_side_of_the_light() {
+    // The key light of the front view comes from above and from the right.
+    let rims = |height: f32| {
+        let env = Env::new(&format!("m16-render-disc-{height}"));
+        let disc = json!([{"ellipse": {"size": [0.5, 0.5]}, "height": height, "bevel": 0.08}]);
+        engraved_box(&env, "pbr", disc);
+        let v = Front::of(&env);
+        let r = 0.21;
+        [v.at(0.0, r), v.at(0.0, -r), v.at(r, 0.0), v.at(-r, 0.0)]
+    };
+    let [top, bottom, right, left] = rims(0.05);
+    assert!(
+        top > bottom + 30 && right > left + 10,
+        "raised: {top} {bottom} {right} {left}"
+    );
+    let [top, bottom, right, left] = rims(-0.05);
+    assert!(
+        bottom > top + 30 && left > right + 10,
+        "engraved: {top} {bottom} {right} {left}"
+    );
+}
+
+/// Renders of objects with color maps, to the last bit: the golden images are too tolerant.
+/// The hash was recorded before `render` showed any relief. This scene stays clear of what
+/// differs from one platform to another (sines, powers, letters): plain colors, square angles and
+/// round sizes, with flat, smooth, mirrored and stretched boxes.
+#[test]
+fn color_renders_do_not_change() {
+    let env = Env::new("m16-render-exact");
+    textured_box(&env, "color");
+    for (i, dir) in [[0, 1, 0], [1, 0, 0], [0, 0, 1]].iter().enumerate() {
+        let color = ["#C0392B", "#2E86C1", "#F4D03F"][i];
+        paint(
+            &env,
+            json!({"normal": {"direction": dir}}),
+            json!({"color": color}),
+        );
+    }
+    env.call(
+        "create_box",
+        json!({"object": "box", "node": "smooth", "parent": "box", "size": [0.5, 0.5, 0.5]}),
+    );
+    env.call(
+        "set_shading",
+        json!({"object": "box", "node": "smooth", "selector": {"all": true}, "mode": "smooth"}),
+    );
+    env.call(
+        "set_transform",
+        json!({"object": "box", "node": "smooth", "position": [1, 0.25, 0]}),
+    );
+    env.call(
+        "instance_node",
+        json!({"object": "box", "source": "smooth", "node": "turned",
+               "transform": {"position": [-1, 0, 0.5], "scale": [-1, 2, 1]}}),
+    );
+    env.call("unwrap", json!({"object": "box", "method": "box"}));
+    env.call(
+        "paint_faces",
+        json!({"object": "box", "node": "smooth", "selector": {"all": true}, "color": "#8E9AA6"}),
+    );
+    // Settings that only the other maps show.
+    env.call(
+        "set_finish",
+        json!({"object": "box", "surface": {"metallic": 1}, "edges": {"round": 0.05}}),
+    );
+    let r = env.call("render", json!({"object": "box", "cell_size": 128}));
+    let image = fm_render::image::decode(&r.images[0].png).unwrap();
+    // Each row of views is a gap of 2 px, a caption of 20 and the 128 px of the views.
+    let shown = image.px.chunks(image.w as usize).enumerate();
+    let shown = shown
+        .filter(|(y, _)| y % 150 >= 22)
+        .flat_map(|(_, row)| row.as_flattened());
+    // FNV-1a.
+    let hash = shown.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    assert_eq!(hash, 0xce06_f648_8418_4744, "{hash:#x}");
+}
+
+/// The entries of `warnings` in a response.
+fn warnings(r: &Value) -> Vec<String> {
+    let list = r["warnings"].as_array().cloned().unwrap_or_default();
+    list.iter()
+        .map(|w| w.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// An unwrapped plate of 1 m, "plate", that fills the texture of 512 px.
+fn plate(env: &Env, maps: &str) {
+    env.call("create_object", json!({"object": "plate"}));
+    env.call("create_plane", json!({"object": "plate", "size": [1, 1]}));
+    env.call("unwrap", json!({"object": "plate", "method": "planar"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "plate", "mode": "texture", "resolution": 512, "maps": maps}),
+    );
+    env.call(
+        "paint_faces",
+        json!({"object": "plate", "selector": {"all": true}, "color": "#808080"}),
+    );
+}
+
+fn draw_line(env: &Env, name: &str, width: f32, bevel: f32) -> Value {
+    let line = json!({"stroke": {"points": [[-0.3, 0], [0.3, 0]], "width": width},
+                      "height": -0.001, "bevel": bevel});
+    let args = json!({"object": "plate", "name": name, "at": {"point": [0, 0, 0], "normal": [0, 1, 0]},
+                      "shapes": [line]});
+    env.call("paint_decal", args).json
+}
+
+#[test]
+fn too_fine_relief_is_reported() {
+    let env = Env::new("m16-fine");
+    plate(&env, "pbr");
+    let drawn = draw_line(&env, "logo", 0.002, 0.01);
+    let about = |w: &[String], what: &str| w.iter().filter(|w| w.contains(what)).count();
+    let w = warnings(&drawn);
+    let line = w
+        .iter()
+        .find(|w| w.contains("line in drawing 'logo'"))
+        .expect("a warning");
+    // A texel is 2 mm: the line takes one, and needs three.
+    assert!(
+        line.contains("node 'plate'") && line.contains("1.0 texels"),
+        "{line}"
+    );
+    assert!(line.contains("resolution 2048"), "{line}");
+    assert_eq!(about(&w, "bevel in drawing"), 0, "{w:?}");
+
+    // The other tools say it too, until the resolution is enough.
+    let finish = json!({"object": "plate", "relief": {"cavity": 0.4}});
+    let fabric = json!({"object": "plate", "selector": {"all": true}, "preset": "fabric"});
+    let bake = |r: u32| {
+        env.call("bake_texture", json!({"object": "plate", "resolution": r}))
+            .json
+    };
+    for r in [
+        env.call("set_finish", finish.clone()).json,
+        env.call("paint_material", fabric).json,
+        bake(512),
+        bake(1024),
+    ] {
+        assert_eq!(about(&warnings(&r), "line in drawing 'logo'"), 1, "{r}");
+    }
+    assert_eq!(about(&warnings(&bake(2048)), "drawing"), 0);
+    assert_eq!(
+        about(&warnings(&env.call("set_finish", finish).json), "drawing"),
+        0
+    );
+
+    // A drawing only answers for itself.
+    draw_line(&env, "scratch", 0.0002, 0.01);
+    let w = warnings(&draw_line(&env, "logo", 0.05, 0.02));
+    assert_eq!(about(&w, "drawing"), 0, "{w:?}");
+    // No texture is large enough for the scratch.
+    let w = warnings(&bake(2048));
+    let scratch = w.iter().find(|w| w.contains("scratch")).unwrap();
+    assert!(
+        scratch.contains("pack_uvs") && scratch.contains("weights"),
+        "{scratch}"
+    );
+}
+
+#[test]
+fn color_maps_have_no_relief_to_report() {
+    let env = Env::new("m16-fine-color");
+    plate(&env, "color");
+    let drawn = draw_line(&env, "logo", 0.002, 0.002);
+    assert!(
+        !warnings(&drawn).iter().any(|w| w.contains("relief")),
+        "{drawn}"
+    );
+    env.call(
+        "set_transform",
+        json!({"object": "plate", "scale": [-1, 3, 1]}),
+    );
+    let r = env.call("bake_texture", json!({"object": "plate"})).json;
+    assert_eq!(r.get("warnings"), None);
+    let r = env
+        .call("export_glb", json!({"object": "plate", "path": "p.glb"}))
+        .json;
+    assert_eq!(r.get("warnings"), None);
+}
+
+#[test]
+fn a_long_list_of_fine_relief_is_cut() {
+    let env = Env::new("m16-fine-many");
+    plate(&env, "pbr");
+    for i in 0..8 {
+        draw_line(&env, &format!("line{i}"), 0.001 + i as f32 * 0.0001, 0.05);
+    }
+    let w = warnings(&env.call("bake_texture", json!({"object": "plate"})).json);
+    assert_eq!(w.len(), 6, "{w:?}");
+    // The finest first.
+    assert!(
+        w[0].contains("'line0'") && w[4].contains("'line4'"),
+        "{w:?}"
+    );
+    assert!(w[5].starts_with("and 3 more"), "{w:?}");
+}
+
+/// The warnings of the tools that write maps, for the object "plate".
+fn map_warnings(env: &Env) -> [Vec<String>; 3] {
+    [
+        env.call("bake_texture", json!({"object": "plate"})),
+        env.call("export_glb", json!({"object": "plate", "path": "a.glb"})),
+        env.call("export_scene_glb", json!({"path": "b.glb"})),
+    ]
+    .map(|r| warnings(&r.json))
+}
+
+#[test]
+fn mirrored_nodes_are_reported() {
+    let env = Env::new("m16-mirrored");
+    plate(&env, "pbr");
+    env.call(
+        "instance_node",
+        json!({"object": "plate", "source": "plate", "node": "other", "parent": "plate",
+               "transform": {"position": [2, 0, 0], "scale": [-1, 1, 1]}}),
+    );
+    // Without relief there is nothing to get wrong.
+    assert_eq!(map_warnings(&env), [[], [], []] as [[String; 0]; 3]);
+    draw_line(&env, "logo", 0.05, 0.02);
+    for w in map_warnings(&env) {
+        assert_eq!(w.len(), 1, "{w:?}");
+        // Only that node is listed.
+        assert!(
+            w[0].contains("mirrored by a negative scale: other;"),
+            "{w:?}"
+        );
+    }
+    // A file only answers for the nodes it holds.
+    env.call(
+        "set_visibility",
+        json!({"object": "plate", "node": "other", "visible": false}),
+    );
+    let [baked, exported, scene] = map_warnings(&env);
+    assert_eq!((baked.len(), exported.len(), scene.len()), (1, 0, 0));
+    let args = json!({"object": "plate", "path": "a.glb", "include_hidden": true});
+    assert_eq!(warnings(&env.call("export_glb", args).json).len(), 1);
+}
+
+#[test]
+fn stretched_nodes_are_reported() {
+    let env = Env::new("m16-stretched");
+    plate(&env, "pbr");
+    draw_line(&env, "logo", 0.05, 0.02);
+    env.call(
+        "instance_node",
+        json!({"object": "plate", "source": "plate", "node": "long", "parent": "plate",
+               "transform": {"position": [3, 0, 0], "scale": [4, 1, 1]}}),
+    );
+    for w in map_warnings(&env) {
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("an uneven scale: long;"), "{w:?}");
+        assert!(w[0].contains("join_nodes"), "{w:?}");
+    }
+    // What the warning says to do works, and keeps the drawing.
+    env.call("add_node", json!({"object": "plate", "node": "even"}));
+    env.call(
+        "join_nodes",
+        json!({"object": "plate", "target": "even", "nodes": ["long"]}),
+    );
+    assert_eq!(map_warnings(&env), [[], [], []] as [[String; 0]; 3]);
+    let decals = env.call("list_decals", json!({"object": "plate", "node": "even"}));
+    assert_eq!(
+        decals.json["decals"].as_array().unwrap().len(),
+        1,
+        "{}",
+        decals.json
+    );
 }

@@ -14,6 +14,7 @@ pub mod detail;
 pub mod edges;
 pub mod finish;
 pub mod generators;
+pub mod issues;
 pub mod maps;
 pub mod material;
 pub mod normal;
@@ -26,6 +27,7 @@ use fm_scene::paint::Finish;
 use relief::HeightField;
 
 pub use generators::fbm;
+pub use issues::{FineRelief, ReliefIssues, relief_issues};
 pub use maps::{bake_with_stats, baked, baked_maps, channel_texture, height_texture};
 pub use material::Surface;
 

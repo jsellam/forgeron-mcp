@@ -1075,7 +1075,7 @@ No parameters.
 
 ### set_finish
 
-*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao", or "roughness", "metallic", "occlusion", "height", "normal", "emissive". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
+*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels, or relief too fine for the texture. Check with render_texture channel="edges" / "ao", or "roughness", "metallic", "occlusion", "height", "normal", "emissive". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1101,7 +1101,7 @@ No parameters.
 
 ### bake_texture
 
-*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `maps`, the textures made (with maps="pbr", a material that is the same everywhere needs none). Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
+*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `maps`, the textures made (with maps="pbr", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1157,7 +1157,7 @@ No parameters.
 
 ### render
 
-*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
+*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. With maps="pbr", shows materials and relief as glTF viewers do. Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1230,7 +1230,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written. Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

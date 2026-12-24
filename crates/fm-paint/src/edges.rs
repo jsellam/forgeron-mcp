@@ -34,12 +34,15 @@ impl FaceEdge {
         self.forced || (self.dihedral_deg > angle && !self.both_smooth)
     }
 
-    /// Whether its two faces are different surfaces at angle `angle`. A sharp edge between
-    /// aligned faces qualifies too, but one surface goes on across it.
-    fn parts(&self, angle: f32) -> bool {
-        self.qualifies(angle) && self.dihedral_deg > angle
+    /// Whether there is anything to round at minimum angle `angle`: not on a border, nor on a
+    /// sharp mark between two faces that lie flat.
+    pub fn rounds(&self, angle: f32) -> bool {
+        self.qualifies(angle) && self.neighbor.is_some() && self.dihedral_deg > FLAT
     }
 }
+
+/// Two faces less than this many degrees apart are one flat surface.
+const FLAT: f32 = 1.0;
 
 /// The boundary edges of every face of a mesh.
 #[derive(Debug, Default)]
@@ -266,18 +269,27 @@ impl Creases {
                     continue;
                 };
                 let key = crease_key(&face.verts, i, f, g);
-                known.entry(key).or_insert_with(|| {
-                    let verts = [key[0], key[1]];
-                    let shown = |f: FaceId| {
-                        let corner = |v| mesh.face(f)?.corner_of(v);
-                        verts.map(|v| corner(v).map_or(Vec3::ZERO, |c| normals[&f][c]))
-                    };
-                    self.creases.push(Crease {
-                        ends: verts.map(|v| mesh.vertex(v).unwrap_or_default()),
-                        normals: [shown(f), shown(g)],
-                        corners: [Vec3::ZERO; 2],
-                    });
-                    self.creases.len() - 1
+                if known.contains_key(&key) {
+                    continue;
+                }
+                let verts = [key[0], key[1]];
+                let shown = |f: FaceId| {
+                    let corner = |v| mesh.face(f)?.corner_of(v);
+                    verts.map(|v| corner(v).map_or(Vec3::ZERO, |c| normals[&f][c]))
+                };
+                let sides = [shown(f), shown(g)];
+                // A mark on a flat surface is no crease: it would pull the rounding of the
+                // edges it runs into back to the flat normal. Smooth faces can lie flat and
+                // still be shaded apart.
+                let same = |k: usize| sides[0][k].angle_between(sides[1][k]).to_degrees() <= FLAT;
+                if !e.rounds(angle) && same(0) && same(1) {
+                    continue;
+                }
+                known.insert(key, self.creases.len());
+                self.creases.push(Crease {
+                    ends: verts.map(|v| mesh.vertex(v).unwrap_or_default()),
+                    normals: sides,
+                    corners: [Vec3::ZERO; 2],
                 });
             }
         }
@@ -287,7 +299,7 @@ impl Creases {
             // Each edge between two faces around the vertex, seen from both.
             let place: HashMap<FaceId, usize> =
                 around.iter().enumerate().map(|(k, a)| (a.0, k)).collect();
-            let mut links: Vec<(usize, usize, &FaceEdge, [u32; 4])> = Vec::new();
+            let mut links: Vec<Link> = Vec::new();
             for (k, (f, c)) in around.iter().enumerate() {
                 let Some(face) = mesh.face(*f) else { continue };
                 for i in [*c, (*c + face.len() - 1) % face.len()] {
@@ -299,19 +311,21 @@ impl Creases {
                     }
                 }
             }
-            if !links.iter().any(|l| l.2.qualifies(angle)) {
+            let crease = |l: &Link| known.contains_key(&l.3);
+            if !links.iter().any(crease) {
                 continue;
             }
-            let joined = |by: &dyn Fn(&FaceEdge) -> bool| {
-                let links = links.iter().filter(|l| by(l.2));
+            let joined = |by: &dyn Fn(&Link) -> bool| {
+                let links = links.iter().filter(|l| by(l));
                 groups(around.len(), links.map(|l| (l.0, l.1)))
             };
 
             // The vertex shows the sum of its surfaces, cut where the faces around it make a
-            // corner. In a surface each face counts for its angle there, so it does not matter
-            // how it is cut. Parts of the mesh that only touch at the vertex stay apart.
+            // corner: one surface goes on across a sharp mark between aligned faces. In a
+            // surface each face counts for its angle there, so it does not matter how it is cut.
+            // Parts of the mesh that only touch at the vertex stay apart.
             let part = joined(&|_| true);
-            let surface = joined(&|e| !e.parts(angle));
+            let surface = joined(&|l| !(crease(l) && l.2.dihedral_deg > angle));
             let mut sums = vec![Vec3::ZERO; around.len()];
             for (k, (f, c)) in around.iter().enumerate() {
                 let turn = mesh
@@ -326,9 +340,9 @@ impl Creases {
 
             // Faces with no rounded edge between them see the same edges, or the normal would
             // change from one to the next.
-            let side = joined(&|e| !e.qualifies(angle));
+            let side = joined(&|l| !crease(l));
             let mut seen: Vec<Vec<usize>> = vec![Vec::new(); around.len()];
-            for (k, _, _, key) in links.iter().filter(|l| l.2.qualifies(angle)) {
+            for (k, _, _, key) in &links {
                 let Some(id) = known.get(key) else { continue };
                 self.creases[*id].corners[usize::from(key[0] != *v)] = shown[part[*k]];
                 seen[side[*k]].push(*id);
@@ -367,6 +381,10 @@ impl Creases {
         pull.bend(base).normalize_or(base)
     }
 }
+
+/// An edge between two of the faces around a vertex, by their places in the list of these, with
+/// its [`crease_key`].
+type Link<'a> = (usize, usize, &'a FaceEdge, [u32; 4]);
 
 /// What identifies the edge `i` of a face `f` with these `verts`, next to the face `g`: the same
 /// from both.
@@ -435,6 +453,40 @@ mod tests {
                     Bent::new(m, ROUND).at(top, Vec3::Y, Vec3::new(x, 0.5, 0.5 - z))
                 };
                 assert!(at(&whole).distance(at(&cut)) < 1e-5, "{x} {z}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sharp_mark_on_a_flat_face_does_not_dent_the_band() {
+        // The top of a box, whole, then cut in two with the cut marked sharp. The sides too are
+        // cut there.
+        let whole = cube([1, 1, 1]);
+        let mut cut = cube([2, 1, 1]);
+        let ids: Vec<u32> = cut.edges().map(|(e, _)| e).collect();
+        for e in ids {
+            let ends = cut.edge(e).unwrap().v.map(|v| cut.vertex(v).unwrap());
+            if ends.iter().all(|p| p.x.abs() < 1e-6) {
+                cut.edge_mut(e).unwrap().sharp = true;
+            }
+        }
+        let bent = [Bent::new(&whole, ROUND), Bent::new(&cut, ROUND)];
+        for n in [Vec3::Y, Vec3::Z] {
+            // Across the edge between the top and the front, on either face.
+            let down = Vec3::Y + Vec3::Z - n;
+            for x in [-0.3, -0.05, -0.001, 0.001, 0.02, 0.09] {
+                for d in [0.0, 0.01, 0.05, 0.09, 0.2] {
+                    let p = Vec3::new(x, 0.5, 0.5) - down * d;
+                    let [a, b] = bent.each_ref().map(|bent| {
+                        let mut faces = bent.mesh.faces().filter(|(_, f)| {
+                            bent.mesh.face_normal(f).dot(n) > 0.9
+                                && (bent.mesh.face_centroid(f).x - x).abs() <= 0.5
+                        });
+                        bent.at(faces.next().unwrap().0, n, p)
+                    });
+                    let apart = a.angle_between(b).to_degrees();
+                    assert!(apart < 0.1, "{apart} degrees apart at {p}");
+                }
             }
         }
     }
