@@ -1,7 +1,7 @@
 //! Painting (§10): evaluation of paint operations, texture baking, PNG encoding.
 
 use fm_core::{FaceId, Mesh};
-use fm_scene::paint::{Maps, PaintKind, PaintOp, PaintSpace, Rgba, Texture};
+use fm_scene::paint::{Maps, PaintData, PaintKind, PaintMode, PaintOp, PaintSpace, Rgba, Texture};
 use fm_scene::{MeshId, NodeId, Object};
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ pub mod finish;
 pub mod generators;
 pub mod maps;
 pub mod material;
+pub mod normal;
 pub mod relief;
 #[cfg(test)]
 mod testing;
@@ -248,6 +249,8 @@ pub enum Channel {
     Occlusion,
     /// Emitted light of the PBR maps, scaled so that the strongest is full.
     Emissive,
+    /// Normal map of the PBR maps, green up: relief and rounded edges.
+    Normal,
     /// Relief of the PBR maps: grey 128 is the surface, lighter stands out, darker is
     /// engraved, scaled so that the largest height or depth is full.
     Height,
@@ -259,6 +262,8 @@ pub(crate) struct Sample {
     pub index: u32,
     pub mesh: MeshId,
     pub face: FaceId,
+    /// Its triangle, as [`fm_core::triangle_corners`] counts those of the mesh.
+    pub triangle: u32,
     pub local: Vec3,
 }
 
@@ -271,6 +276,8 @@ struct FaceCtx {
     world: Mat4,
     /// Size of a texel in meters (0 when the mesh has no decals).
     texel: f32,
+    /// The same in the space of the mesh (0 when the mesh has no relief).
+    local_texel: f32,
 }
 
 /// Per-mesh data the shading needs.
@@ -281,6 +288,8 @@ struct MeshCtx<'a> {
     faces: BTreeMap<FaceId, FaceCtx>,
     /// Heights of the surface, where the maps show any.
     relief: Option<HeightField<'a>>,
+    /// Whether the maps show a face with rounded edges.
+    rounded: bool,
 }
 
 impl MeshCtx<'_> {
@@ -325,12 +334,18 @@ pub fn texel_size(mesh: &Mesh, face: &fm_core::Face, w: Mat4, res: u32) -> Optio
 fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a> {
     let ev = Evaluator::new(o, mid);
     let decals = decal::Decals::new(o, mid);
-    let mut need_edges = false;
+    let pbr = o.state.paint.maps == Maps::Pbr;
+    let relief = pbr
+        .then(|| HeightField::new(o, mid))
+        .filter(|h| !h.is_flat());
+    let (mut need_edges, mut rounded) = (false, false);
     let faces = mesh
         .faces()
         .map(|(fid, face)| {
             let finish = face_finish(o, face.paint);
             need_edges |= finish.as_ref().is_some_and(finish::edges_active);
+            rounded |= pbr && finish.as_ref().is_some_and(|f| f.edges.round > 0.0);
+            let texel = |w| texel_size(mesh, face, w, res).unwrap_or(0.0);
             let ctx = FaceCtx {
                 slot: face.paint,
                 normal: mesh.face_normal(face),
@@ -339,7 +354,12 @@ fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a
                 texel: if decals.is_empty() {
                     0.0
                 } else {
-                    texel_size(mesh, face, ev.world(None), res).unwrap_or(0.0)
+                    texel(ev.world(None))
+                },
+                local_texel: if relief.is_some() {
+                    texel(Mat4::IDENTITY)
+                } else {
+                    0.0
                 },
             };
             (fid, ctx)
@@ -348,11 +368,10 @@ fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a
     MeshCtx {
         ev,
         decals,
-        edges: need_edges.then(|| FaceEdges::new(mesh)),
+        edges: (need_edges || rounded).then(|| FaceEdges::new(mesh)),
         faces,
-        relief: (o.state.paint.maps == Maps::Pbr)
-            .then(|| HeightField::new(o, mid))
-            .filter(|h| !h.is_flat()),
+        relief,
+        rounded,
     }
 }
 
@@ -362,11 +381,12 @@ pub(crate) fn surface_samples(o: &Object, res: u32) -> (Vec<Sample>, usize) {
     let mut samples = Vec::new();
     let mut without = 0;
     for_uv_triangles(o, res as f32, |t| match t {
-        Some((mesh, face, q, p)) => raster(&q, res, |x, y, b| {
+        Some((mesh, face, triangle, q, p)) => raster(&q, res, |x, y, b| {
             samples.push(Sample {
                 index: y * res + x,
                 mesh,
                 face,
+                triangle,
                 local: p[0] * b[0] + p[1] * b[1] + p[2] * b[2],
             });
         }),
@@ -375,23 +395,29 @@ pub(crate) fn surface_samples(o: &Object, res: u32) -> (Vec<Sample>, usize) {
     (samples, without)
 }
 
-/// Every triangle with its UVs times `scale` and its corners; `None` for a face without UVs.
+/// Every triangle with its index in the mesh, its UVs times `scale` and its corners; `None`
+/// for a face without UVs, whose triangles count all the same.
 fn for_uv_triangles(
     o: &Object,
     scale: f32,
-    mut f: impl FnMut(Option<(MeshId, FaceId, [Vec2; 3], [Vec3; 3])>),
+    mut f: impl FnMut(Option<(MeshId, FaceId, u32, [Vec2; 3], [Vec3; 3])>),
 ) {
     for (mid, mesh) in &o.state.meshes {
+        let mut next = 0;
         for (fid, face) in mesh.faces() {
+            let pts = mesh.face_points(face);
+            let triangles = fm_core::triangulate::triangulate(&pts);
+            let first = next;
+            next += triangles.len() as u32;
             let Some(uv) = face.uvs.as_ref() else {
                 f(None);
                 continue;
             };
-            let pts = mesh.face_points(face);
-            for t in fm_core::triangulate::triangulate(&pts) {
+            for (index, t) in (first..).zip(triangles) {
                 f(Some((
                     *mid,
                     fid,
+                    index,
                     t.map(|i| uv[i] * scale),
                     t.map(|i| pts[i]),
                 )));
@@ -449,7 +475,9 @@ fn border(o: &Object, res: u32, centers: &[Sample]) -> Border {
         }
     }
     for_uv_triangles(o, (res * n) as f32, |t| {
-        let Some((mesh, face, q, p)) = t else { return };
+        let Some((mesh, face, triangle, q, p)) = t else {
+            return;
+        };
         raster(&q, res * n, |x, y, w| {
             let index = y / n * res + x / n;
             if let Some(slot) = b.slot.get(&index) {
@@ -459,6 +487,7 @@ fn border(o: &Object, res: u32, centers: &[Sample]) -> Border {
                     index,
                     mesh,
                     face,
+                    triangle,
                     local: p[0] * w[0] + p[1] * w[1] + p[2] * w[2],
                 });
             }
@@ -573,38 +602,63 @@ impl<'a> Baker<'a> {
         f: impl Fn(&MeshCtx, &FaceCtx, &Sample) -> T + Sync,
         mean: impl Fn(&[T]) -> Option<T> + Sync,
     ) -> Vec<T> {
+        let mut out = self.centers(blank, &f);
+        self.where_faces_meet(&mut out, |_, points| {
+            let v: Vec<T> = points.map(|s| self.at(s, &f)).collect();
+            mean(&v)
+        });
+        out
+    }
+
+    /// `f` at sample `s`, with what it needs to know of the surface there.
+    fn at<T>(&self, s: &Sample, f: impl Fn(&MeshCtx, &FaceCtx, &Sample) -> T) -> T {
+        let mc = &self.meshes[&s.mesh];
+        f(mc, &mc.faces[&s.face], s)
+    }
+
+    /// `f` at the point of every texel, and `blank` where there is no face.
+    fn centers<T: Copy + Send + Sync>(
+        &self,
+        blank: T,
+        f: impl Fn(&MeshCtx, &FaceCtx, &Sample) -> T + Sync,
+    ) -> Vec<T> {
         use rayon::prelude::*;
-        let f = |s: &Sample| {
-            let mc = &self.meshes[&s.mesh];
-            f(mc, &mc.faces[&s.face], s)
-        };
         let mut out = vec![blank; self.covered.len()];
         // By parts, to hold the values of the largest textures once only.
         let mut values = Vec::new();
         for part in self.samples.chunks(1 << 18) {
-            part.par_iter().map(f).collect_into_vec(&mut values);
+            part.par_iter()
+                .map(|s| self.at(s, &f))
+                .collect_into_vec(&mut values);
             for (s, v) in part.iter().zip(&values) {
                 out[s.index as usize] = *v;
             }
         }
+        out
+    }
+
+    /// Replace the value of each texel where faces meet with that of `f`, which gets the
+    /// texel's index and its points, unless it gives none.
+    fn where_faces_meet<T: Send>(
+        &self,
+        out: &mut [T],
+        f: impl Fn(u32, &mut dyn Iterator<Item = &Sample>) -> Option<T> + Sync,
+    ) {
+        use rayon::prelude::*;
         let border = &self.border;
-        let averages: Vec<(u32, T)> = border
+        let values: Vec<(u32, T)> = border
             .slot
             .par_iter()
             .filter_map(|(&index, &at)| {
                 let points = &border.points[at as usize..at as usize + border.per_texel];
-                let v: Vec<T> = points
-                    .iter()
-                    .filter(|p| **p != u32::MAX)
-                    .map(|p| f(&border.samples[*p as usize]))
-                    .collect();
-                Some((index, mean(&v)?))
+                let points = points.iter().filter(|p| **p != u32::MAX);
+                let mut samples = points.map(|p| &border.samples[*p as usize]);
+                Some((index, f(index, &mut samples)?))
             })
             .collect();
-        for (i, v) in averages {
+        for (i, v) in values {
             out[i as usize] = v;
         }
-        out
     }
 
     /// A texture of `rgba`, with the islands grown by `padding` and `blank` in texel (0,0)
@@ -764,6 +818,27 @@ fn dilate(tex: &mut Texture, covered: &mut [bool], padding: u32) {
     }
 }
 
+/// Where the corners of the faces of `mesh` sample the textures of `paint`, which have this
+/// size, as a [`fm_core::UvFn`]. Palette mode: the swatch of the face. Texture mode: its UVs,
+/// or without any the texel (0,0), kept unpainted by the bake. The export and the bake of the
+/// normal map both follow it, since the tangents depend on it.
+pub fn corner_uvs<'a>(
+    paint: &PaintData,
+    mesh: &'a Mesh,
+    width: u32,
+    height: u32,
+) -> impl Fn(FaceId, usize, Option<Vec2>) -> Option<Vec2> + use<'a> {
+    let palette = paint.mode == PaintMode::Palette;
+    let corner = Vec2::new(0.5 / width as f32, 0.5 / height as f32);
+    move |f, _, uv| {
+        Some(if palette {
+            PaintData::palette_uv(mesh.face(f).and_then(|x| x.paint))
+        } else {
+            uv.unwrap_or(corner)
+        })
+    }
+}
+
 /// Faces (per node name) that have no UVs among `meshes`.
 pub fn missing_uvs(o: &Object, meshes: &[MeshId]) -> Vec<String> {
     let mut out = Vec::new();
@@ -789,7 +864,6 @@ pub fn has_uvs(mesh: &Mesh) -> bool {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use fm_scene::paint::PaintMode;
 
     #[test]
     fn inner_corner_darker_than_open_face() {

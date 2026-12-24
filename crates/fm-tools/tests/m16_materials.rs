@@ -935,7 +935,7 @@ fn render_texture_shows_the_material_channels() {
         env.call("set_paint_mode", a);
     };
     let grey = |v: u8| [v, v, v, 255];
-    let all = ["roughness", "metallic", "occlusion", "emissive"];
+    let all = ["roughness", "metallic", "occlusion", "emissive", "normal"];
 
     env.call(
         "set_palette_color",
@@ -945,6 +945,7 @@ fn render_texture_shows_the_material_channels() {
     all.iter().for_each(|ch| refused(ch, "maps=\"pbr\""));
     set("palette", "pbr");
     refused("occlusion", "mode=\"texture\"");
+    refused("normal", "mode=\"texture\"");
     assert_eq!(shown("roughness"), [grey(51)].into());
     assert_eq!(shown("metallic"), [grey(255)].into());
     assert_eq!(shown("emissive"), [grey(0), [0, 255, 0, 255]].into());
@@ -952,9 +953,77 @@ fn render_texture_shows_the_material_channels() {
     set("texture", "pbr");
     assert_eq!(shown("roughness"), [grey(51)].into());
     assert_eq!(shown("occlusion"), [grey(255)].into());
+    // Without relief, the normal of the surface everywhere.
+    assert_eq!(shown("normal"), [[128, 128, 255, 255]].into());
     assert!(shown("emissive").contains(&[0, 255, 0, 255]));
     set("texture", "color");
     all.iter().for_each(|ch| refused(ch, "maps=\"pbr\""));
+}
+
+#[test]
+fn relief_makes_a_normal_map() {
+    let env = Env::new("m16-normal-map");
+    let top = decal_box(&env, "pbr");
+    let baked = || env.call("bake_texture", json!({"object": "box"})).json["maps"].clone();
+    assert_eq!(baked(), json!(["color"]));
+    mark(
+        &env,
+        top,
+        json!([small_square(json!({"height": -0.03, "bevel": 0.05}))]),
+    );
+    assert!(baked().as_array().unwrap().contains(&json!("normal")));
+    let args = json!({"object": "box", "channel": "normal", "show_islands": false});
+    let r = env.call("render_texture", args);
+    let image = fm_render::image::decode(&r.images[0].png).unwrap();
+    let normal = maps_of(&env).normal.clone().unwrap();
+    let shown: BTreeSet<[u8; 4]> = image.px.into_iter().collect();
+    let stored: BTreeSet<[u8; 4]> = normal.rgba.iter().copied().collect();
+    assert_eq!(shown, stored);
+    // The setting is kept, but these maps do not show it.
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "maps": "color"}),
+    );
+    assert_eq!(baked(), json!(["color"]));
+}
+
+#[test]
+fn an_engraved_plate_keeps_its_texels() {
+    let env = Env::new("m16-detail");
+    let top = decal_box(&env, "pbr");
+    let strokes: Vec<Value> = (0..8)
+        .map(|i| {
+            let y = i as f32 * 0.1 - 0.35;
+            json!({"stroke": {"points": [[-0.4, y], [0.4, y]], "width": 0.05}, "height": -0.02})
+        })
+        .collect();
+    mark(&env, top, json!(strokes));
+    // Texels per meter of the engraved face over those of the most detailed bare one.
+    let ratio = || {
+        env.call(
+            "pack_uvs",
+            json!({"object": "box", "resolution": 256, "detail": 1}),
+        );
+        let (s, _) = state(&env);
+        let mesh = s.meshes.values().next().unwrap();
+        let density = |face: &fm_core::Face| {
+            let uv = face.uvs.as_ref().unwrap();
+            let at = |i: usize| mesh.vertex(face.verts[i]).unwrap();
+            uv[0].distance(uv[1]) / at(0).distance(at(1))
+        };
+        let bare = mesh.faces().filter(|(f, _)| *f != top);
+        let bare = bare.map(|(_, f)| density(f)).fold(0.0, f32::max);
+        density(mesh.face(top).unwrap()) / bare
+    };
+    let engraved = ratio();
+    assert!(engraved > 1.5, "{engraved}");
+    // The color alone says nothing of it.
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "maps": "color"}),
+    );
+    let plain = ratio();
+    assert!((plain - 1.0).abs() < 0.05, "{plain}");
 }
 
 /// The textured box with these maps at 256 px, and the face on its top.
@@ -1177,6 +1246,45 @@ fn pbr_maps_are_exported() {
     assert_eq!(glb.json["samplers"].as_array().unwrap().len(), 1);
     for t in glb.json["textures"].as_array().unwrap() {
         assert_eq!(t["sampler"], 0);
+    }
+}
+
+#[test]
+fn relief_exports_a_normal_map_and_tangents() {
+    let env = Env::new("m16-export-relief");
+    let top = decal_box(&env, "pbr");
+    mark(
+        &env,
+        top,
+        json!([small_square(json!({"height": 0.03, "bevel": 0.05}))]),
+    );
+    // Another object, with materials but no relief.
+    env.call("create_object", json!({"object": "flat"}));
+    env.call("create_box", json!({"object": "flat", "size": [1, 1, 1]}));
+    env.call("unwrap", json!({"object": "flat", "method": "box"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "flat", "mode": "texture", "resolution": 64, "maps": "pbr"}),
+    );
+    // Whether each mesh has tangents.
+    let tangents = |glb: &Glb| -> Vec<bool> {
+        let meshes = glb.json["meshes"].as_array().unwrap().iter();
+        meshes
+            .map(|m| m["primitives"][0]["attributes"].get("TANGENT").is_some())
+            .collect()
+    };
+    let normal = maps_of(&env).normal.clone().unwrap();
+    for (given, written) in [(None, true), (Some(false), false)] {
+        let mut args = json!({"objects": ["box", "flat"], "path": "all.glb"});
+        if let Some(t) = given {
+            args["tangents"] = json!(t);
+        }
+        let glb = export(&env, "export_scene_glb", args);
+        assert_eq!(tangents(&glb), [written, false]);
+        assert_eq!(glb.listed(), ["box", "box_normal", "flat"]);
+        let materials = &glb.json["materials"];
+        assert!(glb.pixels(&materials[0]["normalTexture"]) == bytes(&normal));
+        assert_eq!(materials[1].get("normalTexture"), None);
     }
 }
 

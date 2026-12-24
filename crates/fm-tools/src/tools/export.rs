@@ -3,14 +3,14 @@
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
-use fm_core::{FaceId, ToolError, ToolResult};
+use fm_core::{ToolError, ToolResult};
 use fm_export::{
     ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, Tangents,
     TextureFilter, write_glb,
 };
 use fm_scene::paint::{Maps, PaintMode};
-use fm_scene::{MeshId, NodeId, Object, PaintData};
-use glam::{Vec2, Vec3};
+use fm_scene::{MeshId, NodeId, Object};
+use glam::Vec3;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -74,8 +74,8 @@ pub fn tools() -> Vec<ToolSpec> {
             Read,
             Object,
             "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
-(tangents for meshes with a normal map, or as `tangents` says). With maps=\"pbr\" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive \
-maps that are used. `textures` lists the images written. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+(tangents for meshes with a normal map, or as `tangents` says). With maps=\"pbr\" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and \
+emissive maps that are used. `textures` lists the images written. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
         ToolSpec::new(
@@ -258,11 +258,11 @@ fn do_export(
     };
     // One material per object, with its palette or baked textures (§12).
     let mut materials = Vec::new();
-    let mut texel0 = Vec::new();
+    let mut sizes = Vec::new();
     for o in objs {
         let maps = fm_paint::baked_maps(o);
         let tex = &maps.color;
-        texel0.push(Vec2::new(0.5 / tex.width as f32, 0.5 / tex.height as f32));
+        sizes.push((tex.width, tex.height));
         let png = |t: &Option<_>| t.as_deref().map(fm_paint::encode_png);
         let pbr = (o.state.paint.maps == Maps::Pbr).then(|| ExportPbr {
             normal_png: png(&maps.normal),
@@ -283,21 +283,11 @@ fn do_export(
         });
     }
     let obj_index = |o: &Object| objs.iter().position(|x| std::ptr::eq(*x, o)).unwrap_or(0);
-    // Palette mode: every corner of a face samples its swatch center. Texture mode: the
-    // face UVs; faces without UVs sample texel (0,0), kept unpainted by the baker.
     let uvs: Vec<_> = meshes
         .iter()
         .map(|(m, o)| {
-            let mesh = o.mesh(*m);
-            let palette = o.state.paint.mode == PaintMode::Palette;
-            let t0 = texel0[obj_index(o)];
-            move |f: FaceId, _c: usize, uv: Option<Vec2>| -> Option<Vec2> {
-                if palette {
-                    Some(PaintData::palette_uv(mesh.face(f).and_then(|x| x.paint)))
-                } else {
-                    Some(uv.unwrap_or(t0))
-                }
-            }
+            let (width, height) = sizes[obj_index(o)];
+            fm_paint::corner_uvs(&o.state.paint, o.mesh(*m), width, height)
         })
         .collect();
     let export_meshes: Vec<ExportMesh> = meshes

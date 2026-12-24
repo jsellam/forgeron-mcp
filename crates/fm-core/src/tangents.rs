@@ -164,4 +164,45 @@ mod tests {
         let corners = triangle_corners(&mesh, &one_point, true);
         assert!(corners.iter().all(|c| c.tangent.w == 1.0), "{corners:?}");
     }
+    #[test]
+    fn corners_come_in_face_then_triangle_order() {
+        // The bake finds a triangle by its index here, so faces without UVs count too, and
+        // the place of a deleted face does not.
+        let mut mesh = Mesh::new();
+        let mut face = |x: f32, sides: usize, with_uvs: bool| {
+            let turn = std::f32::consts::TAU / sides as f32;
+            let at: Vec<Vec2> = (0..sides)
+                .map(|i| Vec2::from_angle(i as f32 * turn))
+                .collect();
+            let verts = at
+                .iter()
+                .map(|p| mesh.add_vertex(p.extend(0.0) + Vec3::X * x));
+            let verts = verts.collect();
+            mesh.add_face(Face {
+                verts,
+                uvs: with_uvs.then(|| at.iter().map(|p| *p * 0.1 + 0.5).collect()),
+                smooth: false,
+                paint: None,
+            })
+            .unwrap()
+        };
+        let first = face(0.0, 4, true);
+        let deleted = face(3.0, 4, true);
+        let bare = face(6.0, 5, false);
+        let last = face(9.0, 3, true);
+        mesh.remove_face(deleted).unwrap();
+        let mut want = Vec::new();
+        for (f, face) in mesh.faces() {
+            for t in crate::triangulate::triangulate(&mesh.face_points(face)) {
+                want.extend(t.map(|corner| (f, corner)));
+            }
+        }
+        for tangents in [false, true] {
+            let corners = triangle_corners(&mesh, &stored, tangents);
+            let order: Vec<_> = corners.iter().map(|c| (c.face, c.corner)).collect();
+            assert_eq!(order, want);
+            let faces: Vec<FaceId> = corners.chunks(3).map(|t| t[0].face).collect();
+            assert_eq!(faces, [first, first, bare, bare, bare, last]);
+        }
+    }
 }

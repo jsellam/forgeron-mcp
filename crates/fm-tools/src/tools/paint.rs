@@ -248,7 +248,7 @@ pub struct BakeParams {
 #[serde(deny_unknown_fields)]
 pub struct RenderTextureParams {
     pub object: String,
-    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
+    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion", "normal" (the normal map, green up: relief and rounded edges) and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
     #[serde(default)]
     pub channel: Channel,
     /// Outline UV islands (texture mode, default true).
@@ -375,7 +375,7 @@ ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), 
 emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps=\"pbr\"; highlight and the shadow tints need maps=\"color\" (set_paint_mode): \
 a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets \
 the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps \
-overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"height\", \"emissive\". \
+overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"height\", \"normal\", \"emissive\". \
 Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}; \
 with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,\"roughness\":0.35},\"edges\":{\"round\":0.004}}",
             set_finish,
@@ -1485,6 +1485,7 @@ fn check_channel(o: &Object, channel: Channel) -> ToolResult<()> {
         // Every corner of a face shares one point of the palette texture.
         Channel::Occlusion => require_texture(o, "render_texture with the occlusion channel"),
         Channel::Height => require_texture(o, "render_texture with the height channel"),
+        Channel::Normal => require_texture(o, "render_texture with the normal channel"),
         Channel::Roughness | Channel::Metallic | Channel::Emissive => Ok(()),
     }
 }

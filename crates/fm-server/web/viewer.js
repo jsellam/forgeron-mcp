@@ -139,12 +139,14 @@ const pmrem = new THREE.PMREMGenerator(renderer);
 const envMap = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 
 // A clear day: blue sky, bright haze around the sun and along the horizon, darker ground. The
-// line of the horizon is what makes metal read as metal. The sun itself is the page's sun light.
+// line of the horizon is what makes metal read as metal. The sun itself is the page's sun light:
+// the haze is around its default place and does not follow its sliders, as the map is made once.
 let outdoorMap = null; // made at its first use
 function outdoorEnvironment() {
   if (outdoorMap) return outdoorMap;
   const sky = new THREE.Mesh(new THREE.SphereGeometry(10, 64, 32), new THREE.ShaderMaterial({
     side: THREE.BackSide,
+    uniforms: { sun: { value: sunDirection(DEFAULTS) } },
     vertexShader: `
       varying vec3 dir;
       void main() {
@@ -152,11 +154,12 @@ function outdoorEnvironment() {
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }`,
     fragmentShader: `
+      uniform vec3 sun;
       varying vec3 dir;
       void main() {
         vec3 d = normalize(dir);
         vec3 sky = mix(vec3(1.75, 1.8, 1.85), vec3(0.42, 0.6, 0.95), pow(max(d.y, 0.0), 0.45));
-        float toSun = max(dot(d, normalize(vec3(0.5, 0.55, 0.65))), 0.0);
+        float toSun = max(dot(d, sun), 0.0);
         sky += vec3(1.0, 0.86, 0.66) * (1.2 * pow(toSun, 8.0) + 8.0 * pow(toSun, 120.0));
         vec3 ground = mix(vec3(0.36, 0.33, 0.28), vec3(0.6, 0.54, 0.46), sqrt(max(-d.y, 0.0)));
         gl_FragColor = vec4(mix(ground, sky, smoothstep(-0.02, 0.02, d.y)), 1.0);
@@ -208,9 +211,9 @@ composer.addPass(new OutputPass());
 const lineMaterial = new THREE.LineBasicMaterial();
 const hiddenMaterial = new THREE.MeshBasicMaterial({ visible: false });
 
-function sunDirection() {
-  const az = THREE.MathUtils.degToRad(settings.sunAzimuth);
-  const el = THREE.MathUtils.degToRad(settings.sunElevation);
+function sunDirection({ sunAzimuth, sunElevation }) {
+  const az = THREE.MathUtils.degToRad(sunAzimuth);
+  const el = THREE.MathUtils.degToRad(sunElevation);
   return new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el));
 }
 
@@ -266,7 +269,7 @@ function applyPbr() {
 function placeSun() {
   const r = bounds.radius;
   sun.target.position.copy(bounds.center);
-  sun.position.copy(bounds.center).addScaledVector(sunDirection(), r * 4);
+  sun.position.copy(bounds.center).addScaledVector(sunDirection(settings), r * 4);
   const cam = sun.shadow.camera;
   const half = r * 1.6;
   cam.left = -half; cam.right = half; cam.top = half; cam.bottom = -half;

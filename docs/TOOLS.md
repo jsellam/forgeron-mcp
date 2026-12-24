@@ -1075,7 +1075,7 @@ No parameters.
 
 ### set_finish
 
-*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao", or "roughness", "metallic", "occlusion", "height", "emissive". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
+*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao", or "roughness", "metallic", "occlusion", "height", "normal", "emissive". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1116,7 +1116,7 @@ No parameters.
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `channel` | "color" \| "edges" \| "ao" \| "roughness" \| "metallic" \| "occlusion" \| "emissive" \| "height" |  | `"color"` | "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao". |
+| `channel` | "color" \| "edges" \| "ao" \| "roughness" \| "metallic" \| "occlusion" \| "emissive" \| "normal" \| "height" |  | `"color"` | "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion", "normal" (the normal map, green up: relief and rounded edges) and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao". |
 | `show_islands` | boolean |  | `true` | Outline UV islands (texture mode, default true). |
 
 ### paint_decal
@@ -1230,7 +1230,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written. Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written. Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

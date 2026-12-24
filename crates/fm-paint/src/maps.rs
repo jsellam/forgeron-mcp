@@ -1,6 +1,7 @@
 //! The set of maps an object's paint is baked into, in both paint modes.
 
 use crate::material::{Lit, Surface};
+use crate::normal::NEUTRAL;
 use crate::relief::normal_stretch;
 use crate::{BakeStats, Baker, Channel, bake_channel, color, material};
 use fm_scene::Object;
@@ -93,6 +94,10 @@ pub(crate) fn part(maps: &MapSet, channel: Channel) -> Arc<Texture> {
             Some(t) => t.clone(),
             None => image(&|_| DARK),
         },
+        Channel::Normal => match &maps.normal {
+            Some(t) => t.clone(),
+            None => image(&|_| NEUTRAL),
+        },
         Channel::Color | Channel::Edges | Channel::Ao | Channel::Height => maps.color.clone(),
     }
 }
@@ -119,7 +124,7 @@ impl Baker<'_> {
         (self.texture(rgba, grey(&0.0), padding), largest)
     }
 
-    /// All the maps, from one pass over the samples.
+    /// All the maps, from the same samples.
     pub(crate) fn maps(&self, padding: u32) -> MapSet {
         if self.o.state.paint.maps == Maps::Color {
             return MapSet::plain(Arc::new(self.color(padding)));
@@ -143,12 +148,16 @@ impl Baker<'_> {
         let reserved = self.corner_free as usize;
         let shown = texels.iter().zip(&self.covered).skip(reserved);
         let shown = shown.filter_map(|(t, covered)| covered.then_some(t));
-        assemble(
+        let set = assemble(
             map(blank.color, &|t| t.color),
             shown.chain(corner.then_some(&blank)),
             || map(MATTE, &Lit::orm),
             |strength| map(DARK, &|t| glow(&t.surface, strength)),
-        )
+        );
+        MapSet {
+            normal: self.normals(padding).map(Arc::new),
+            ..set
+        }
     }
 }
 
