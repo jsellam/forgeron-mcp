@@ -21,7 +21,7 @@ pub mod relief;
 #[cfg(test)]
 mod testing;
 
-use edges::{Around, FaceEdges};
+use edges::{Creases, FaceEdges};
 use fm_scene::paint::Finish;
 use relief::HeightField;
 
@@ -288,8 +288,8 @@ struct MeshCtx<'a> {
     faces: BTreeMap<FaceId, FaceCtx>,
     /// Heights of the surface, where the maps show any.
     relief: Option<HeightField<'a>>,
-    /// What is around the faces that the maps show with rounded edges.
-    around: BTreeMap<FaceId, Around>,
+    /// The edges that the maps show rounded.
+    creases: Creases,
 }
 
 impl MeshCtx<'_> {
@@ -370,9 +370,9 @@ fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a
     };
     let round = faces.keys().any(|f| rounded(*f).is_some());
     let edges = (need_edges || round).then(|| FaceEdges::new(mesh));
-    let around = match &edges {
-        Some(e) if round => edges::around(mesh, e, rounded),
-        _ => BTreeMap::new(),
+    let creases = match &edges {
+        Some(e) if round => Creases::new(mesh, e, rounded),
+        _ => Creases::default(),
     };
     MeshCtx {
         ev,
@@ -380,7 +380,7 @@ fn mesh_ctx<'a>(o: &'a Object, mid: MeshId, mesh: &Mesh, res: u32) -> MeshCtx<'a
         edges,
         faces,
         relief,
-        around,
+        creases,
     }
 }
 

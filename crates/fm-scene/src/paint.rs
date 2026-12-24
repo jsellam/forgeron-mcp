@@ -238,7 +238,8 @@ finish_section!(
         wear_metallic: f32 = 1.0,
         /// 0-1.
         wear_roughness: f32 = 0.35,
-        /// Distance in meters over which hard edges are shaded as if rounded.
+        /// Distance in meters over which hard edges are shaded as if rounded. Keep it under the
+        /// width of the faces beside the edge: over narrower ones it breaks off where they end.
         round: f32 = 0.0,
     }
 );

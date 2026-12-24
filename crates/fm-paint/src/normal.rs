@@ -1,7 +1,7 @@
 //! The normal map: relief and rounded edges as normals in the tangent space of the exported
 //! mesh.
 
-use crate::{Baker, FaceCtx, MeshCtx, Sample, corner_uvs, edges};
+use crate::{Baker, FaceCtx, MeshCtx, Sample, corner_uvs};
 use fm_core::{TriCorner, triangle_corners};
 use fm_scene::MeshId;
 use fm_scene::paint::Texture;
@@ -105,8 +105,9 @@ pub(crate) fn weights(tri: &[TriCorner], p: Vec3) -> [f32; 3] {
 fn shown(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, tri: &[TriCorner]) -> Vec3 {
     let f = frame(tri, weights(tri, s.local));
     let mut n = f.n;
-    if let (Some(fin), Some(around)) = (&fc.finish, mc.around.get(&s.face)) {
-        n = edges::rounded(around, n, fin.edges.round, fc.world, s.local);
+    if let Some(fin) = &fc.finish {
+        let (creases, round) = (&mc.creases, fin.edges.round);
+        n = creases.rounded(s.face, n, round, fc.world, s.local);
     }
     if let Some(r) = &mc.relief
         && fc.local_texel > 0.0
@@ -130,7 +131,7 @@ impl Baker<'_> {
         let corners: BTreeMap<MeshId, Vec<TriCorner>> = self
             .meshes
             .iter()
-            .filter(|(_, mc)| mc.relief.is_some() || !mc.around.is_empty())
+            .filter(|(_, mc)| mc.relief.is_some() || !mc.creases.is_empty())
             .map(|(mid, _)| {
                 let mesh = &self.o.state.meshes[mid];
                 let uv = corner_uvs(&self.o.state.paint, mesh, self.res, self.res);

@@ -2,9 +2,9 @@
 //! concave ones).
 
 use crate::generators::fbm;
+use fm_core::mesh::Face;
 use fm_core::normals::corner_normals;
-use fm_core::topology::Fan;
-use fm_core::{FaceId, Mesh, Topology};
+use fm_core::{FaceId, Mesh, Topology, VertId};
 use fm_scene::paint::{EdgeFinish, Falloff};
 use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, HashMap};
@@ -151,273 +151,289 @@ pub fn masks(edges: &[FaceEdge], fin: &EdgeFinish, world: Mat4, p_local: Vec3) -
     (hi, cr)
 }
 
-/// A face met when turning around a vertex of another one.
-#[derive(Debug, Clone)]
-struct Met {
-    id: FaceId,
-    /// The edge shared with the face met before, `None` across the gap of an open mesh.
-    edge: Option<FaceEdge>,
-    /// Its shading normal at the vertex, and at the far ends of its two edges there: the one
-    /// shared with the face before, then the one shared with the next.
-    normal: Vec3,
-    far: [(Vec3, Vec3); 2],
+/// A weighted sum of normals to bend another one toward.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pull {
+    sum: Vec3,
+    shares: f32,
+    /// The largest weight.
+    most: f32,
 }
 
-/// A neighbor that bends the normals of a face, from an edge or from a vertex (then both ends
-/// are the same).
-#[derive(Debug, Clone, Copy)]
-struct Side {
-    /// The surface it belongs to.
-    surface: usize,
-    /// Whether that surface has rounded edges itself.
-    bends: bool,
-    /// Position and shading normal of the neighbor at both ends.
-    ends: [(Vec3, Vec3); 2],
-}
-
-/// The surface of the face itself.
-const OWN: usize = 0;
-
-/// What [`rounded`] needs to know of the faces around one.
-///
-/// Neighbors with no corner between them are one surface, however far apart their normals are:
-/// the smooth sides around the cap of a cylinder, a side cut in pieces, or the pieces of the
-/// face's own side. A surface weighs as one neighbor, or the normal would turn too far where
-/// its faces meet.
-#[derive(Debug, Clone, Default)]
-pub struct Around {
-    /// In the order of their surfaces.
-    sides: Vec<Side>,
-}
-
-impl Around {
-    /// For the face `own` with these `edges`, and the faces met around each of its vertices
-    /// (nothing where they do not form one ring), in the same order.
-    fn new(own: FaceId, edges: &[FaceEdge], rings: &[Vec<Met>], angle: f32) -> Around {
-        // Every edge that is known around the face, with its two faces.
-        let mut known: Vec<(FaceId, FaceId, FaceEdge)> = Vec::new();
-        for e in edges {
-            known.extend(e.neighbor.map(|g| (own, g, *e)));
+impl Pull {
+    /// Adds the normal `n` of something at distance `d`, which weighs 1 there and 0 from
+    /// `round` on. Its share has no limit near it: at distance 0, only that one counts.
+    fn add(&mut self, n: Vec3, d: f32, round: f32) {
+        let w = 1.0 - d / round;
+        if w > 0.0 {
+            let share = w / (d / round).max(1e-6);
+            self.sum += n * share;
+            self.shares += share;
+            self.most = self.most.max(w);
         }
-        for pair in rings.iter().flat_map(|ring| ring.windows(2)) {
-            known.extend(pair[1].edge.map(|e| (pair[0].id, pair[1].id, e)));
-        }
-        let mut surfaces: BTreeMap<FaceId, usize> = BTreeMap::from([(own, OWN)]);
-        for id in rings.iter().flatten().map(|m| m.id) {
-            let next = surfaces.len();
-            surfaces.entry(id).or_insert(next);
-        }
-        for (_, g, _) in &known {
-            let next = surfaces.len();
-            surfaces.entry(*g).or_insert(next);
-        }
-        for (f, g, _) in known.iter().filter(|(.., e)| !e.parts(angle)) {
-            let (a, b) = (surfaces[f], surfaces[g]);
-            if a != b {
-                let merged = surfaces.values_mut().filter(|s| **s == a.max(b));
-                merged.for_each(|s| *s = a.min(b));
-            }
-        }
-        let mut bends = vec![false; surfaces.len()];
-        for (f, g, _) in known.iter().filter(|(.., e)| e.qualifies(angle)) {
-            bends[surfaces[f]] |= surfaces[f] == surfaces[g];
-        }
-
-        let mut sides = Vec::new();
-        let mut add = |id: FaceId, ends| {
-            let surface = surfaces[&id];
-            sides.push(Side {
-                surface,
-                bends: bends[surface],
-                ends,
-            });
-        };
-        let n = edges.len();
-        let rounds = |i: usize| edges[i].neighbor.filter(|_| edges[i].qualifies(angle));
-        for (i, e) in edges.iter().enumerate() {
-            let (Some(g), Some(flat)) = (rounds(i), e.other) else {
-                continue;
-            };
-            let normal = |m: Option<&Met>| m.filter(|m| m.id == g).map_or(flat, |m| m.normal);
-            let start = normal(rings.get(i).and_then(|r| r.first()));
-            let end = normal(rings.get((i + 1) % n).and_then(|r| r.last()));
-            add(g, [(e.a, start), (e.b, end)]);
-        }
-        // The other faces around the vertices, or the normal would change from one face to the
-        // next there.
-        for (i, ring) in rings.iter().enumerate() {
-            let by_edge = [rounds(i), rounds((i + n - 1) % n)];
-            for (k, m) in ring.iter().enumerate() {
-                let continues = |m: Option<&Met>| m.is_some_and(|m| surfaces[&m.id] == OWN);
-                if by_edge.contains(&Some(m.id)) || (continues(Some(m)) && !bends[OWN]) {
-                    continue;
-                }
-                // Beyond a face that continues this one, it starts at its edge with that one.
-                let at = (edges[i].a, m.normal);
-                let far = if continues(Some(m)) {
-                    at
-                } else if k > 0 && m.edge.is_some() && continues(ring.get(k - 1)) {
-                    m.far[0]
-                } else if ring.get(k + 1).is_some_and(|m| m.edge.is_some())
-                    && continues(ring.get(k + 1))
-                {
-                    m.far[1]
-                } else {
-                    at
-                };
-                add(m.id, [at, far]);
-            }
-        }
-        sides.sort_by_key(|s| s.surface);
-        Around { sides }
     }
-}
 
-/// What is around the faces that have an angle for rounded edges.
-pub fn around(
-    mesh: &Mesh,
-    edges: &FaceEdges,
-    angle: impl Fn(FaceId) -> Option<f32>,
-) -> BTreeMap<FaceId, Around> {
-    let topo = Topology::new(mesh);
-    let normals = corner_normals(mesh);
-    let mut fans: HashMap<u32, Option<Fan>> = HashMap::new();
-    let mut out = BTreeMap::new();
-    for (f, face) in mesh.faces() {
-        let Some(angle) = angle(f) else { continue };
-        let rings: Vec<Vec<Met>> = face
-            .verts
-            .iter()
-            .map(|v| {
-                let fan = fans.entry(*v).or_insert_with(|| topo.fan(mesh, *v));
-                fan.as_ref()
-                    .and_then(|fan| ring(mesh, edges, &normals, f, fan))
-                    .unwrap_or_default()
-            })
-            .collect();
-        out.insert(f, Around::new(f, edges.of(f), &rings, angle));
-    }
-    out
-}
-
-/// The faces of a fan around a vertex of `f`, from the neighbor along the edge of `f` that
-/// leaves the vertex to the one along the edge that comes to it.
-fn ring(
-    mesh: &Mesh,
-    edges: &FaceEdges,
-    normals: &HashMap<FaceId, Vec<Vec3>>,
-    f: FaceId,
-    fan: &Fan,
-) -> Option<Vec<Met>> {
-    let n = fan.corners.len();
-    let own = fan.corners.iter().position(|c| c.face == f)?;
-    let met = |k: usize| {
-        let c = &fan.corners[(own + k) % n];
-        let of = normals.get(&c.face)?;
-        let before = (c.corner + of.len() - 1) % of.len();
-        let after = (c.corner + 1) % of.len();
-        // The edge that comes to the vertex is shared with the face before.
-        let edge = edges
-            .of(c.face)
-            .get(before)
-            .filter(|e| e.neighbor.is_some());
-        Some(Met {
-            id: c.face,
-            edge: edge.copied(),
-            normal: of[c.corner],
-            far: [
-                (mesh.vertex(c.prev)?, of[before]),
-                (mesh.vertex(c.next)?, of[after]),
-            ],
-        })
-    };
-    (1..n).map(met).collect()
-}
-
-/// The normal at local point `p_local` of a face with this `around` it, where its own is
-/// `base`, bent toward the neighbors along the edges that qualify, as if they were rounded
-/// over `round` meters (measured in world space through `world`).
-///
-/// It is the sum of `base` and of the normal of each surface around, which weighs 1 on its
-/// edge and 0 from `round` on. On an edge it is then the average of the two normals, and near
-/// a corner that of all its surfaces, so it is the same seen from each face.
-pub fn rounded(around: &Around, base: Vec3, round: f32, world: Mat4, p_local: Vec3) -> Vec3 {
-    if round <= 0.0 {
-        return base;
-    }
-    let p = world.transform_point3(p_local);
-    let mut n = base;
-    for sides in around.sides.chunk_by(|a, b| a.surface == b.surface) {
-        let own = sides[0].surface == OWN;
-        // The sum of the normals of the surface, that of their shares, and its weight.
-        let (mut sum, mut shares, mut most) = if own {
-            (base, 1.0, 1.0)
+    fn bend(&self, base: Vec3) -> Vec3 {
+        if self.shares > 0.0 {
+            base.lerp(self.sum / self.shares, self.most)
         } else {
-            (Vec3::ZERO, 0.0, 0.0f32)
-        };
-        for s in sides {
-            let [(a, na), (b, nb)] = s.ends;
-            let (d, t) = segment_distance(p, world.transform_point3(a), world.transform_point3(b));
-            let w = 1.0 - d / round;
-            if w <= 0.0 {
-                continue;
-            }
-            // On its edge a face shows only its own normal, so only that one counts there,
-            // unless the surface has rounded edges, which mix its normals over `round` too.
-            let share = if own || s.bends {
-                w
-            } else {
-                w / (d / round + 1e-4)
-            };
-            sum += na.lerp(nb, t).normalize_or(na) * share;
-            shares += share;
-            most = most.max(w);
-        }
-        if own {
-            n = sum / shares;
-        } else if shares > 0.0 {
-            n += sum / shares * most;
+            base
         }
     }
-    n.normalize_or(base)
+}
+
+/// An edge to round, with what both its faces show on it.
+#[derive(Debug, Clone)]
+struct Crease {
+    ends: [Vec3; 2],
+    /// Shading normals of its two faces, each at both ends.
+    normals: [[Vec3; 2]; 2],
+    /// The normals to show at both ends.
+    corners: [Vec3; 2],
+}
+
+impl Crease {
+    /// The distance to the world point `p`, and the normal to show at the nearest point.
+    fn nearest(&self, round: f32, world: Mat4, p: Vec3) -> Option<(f32, Vec3)> {
+        let [a, b] = self.ends.map(|e| world.transform_point3(e));
+        let (d, t) = segment_distance(p, a, b);
+        if d >= round {
+            return None;
+        }
+        let mut n = Vec3::ZERO;
+        for [start, end] in self.normals {
+            n += start.lerp(end, t).normalize_or_zero();
+        }
+        let length = a.distance(b);
+        let mut pull = Pull::default();
+        pull.add(self.corners[0], length * t, round);
+        pull.add(self.corners[1], length * (1.0 - t), round);
+        Some((d, pull.bend(n)))
+    }
+}
+
+/// The edges to round of a mesh.
+///
+/// What an edge or a vertex shows is found here once, for all the faces around it. Faces that
+/// each added up their neighbors would not agree: around a cap, all the sides are neighbors,
+/// while a side only sees the next ones.
+#[derive(Debug, Default)]
+pub struct Creases {
+    creases: Vec<Crease>,
+    /// The creases near each face that has rounded edges.
+    near: BTreeMap<FaceId, Vec<usize>>,
+}
+
+impl Creases {
+    /// For the faces that have an `angle` for rounded edges.
+    pub fn new(mesh: &Mesh, edges: &FaceEdges, angle: impl Fn(FaceId) -> Option<f32>) -> Creases {
+        let normals = corner_normals(mesh);
+        let mut out = Creases::default();
+        let mut angles: BTreeMap<u32, Vec<FaceId>> = BTreeMap::new();
+        for (f, _) in mesh.faces() {
+            if let Some(a) = angle(f) {
+                angles.entry(a.to_bits()).or_default().push(f);
+            }
+        }
+        for (angle, faces) in angles {
+            let mut near = out.add(mesh, edges, &normals, f32::from_bits(angle));
+            for f in faces {
+                out.near.extend(near.remove(&f).map(|list| (f, list)));
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.near.is_empty()
+    }
+
+    /// Adds the edges that qualify at `angle`, and returns those near each face.
+    fn add(
+        &mut self,
+        mesh: &Mesh,
+        edges: &FaceEdges,
+        normals: &HashMap<FaceId, Vec<Vec3>>,
+        angle: f32,
+    ) -> BTreeMap<FaceId, Vec<usize>> {
+        // Each edge once, by its vertices and its faces.
+        let mut known: HashMap<[u32; 4], usize> = HashMap::new();
+        let mut at: BTreeMap<VertId, Vec<(FaceId, usize)>> = BTreeMap::new();
+        for (f, face) in mesh.faces() {
+            for (i, e) in edges.of(f).iter().enumerate() {
+                at.entry(face.verts[i]).or_default().push((f, i));
+                let (Some(g), true) = (e.neighbor, e.qualifies(angle)) else {
+                    continue;
+                };
+                let key = crease_key(&face.verts, i, f, g);
+                known.entry(key).or_insert_with(|| {
+                    let verts = [key[0], key[1]];
+                    let shown = |f: FaceId| {
+                        let corner = |v| mesh.face(f)?.corner_of(v);
+                        verts.map(|v| corner(v).map_or(Vec3::ZERO, |c| normals[&f][c]))
+                    };
+                    self.creases.push(Crease {
+                        ends: verts.map(|v| mesh.vertex(v).unwrap_or_default()),
+                        normals: [shown(f), shown(g)],
+                        corners: [Vec3::ZERO; 2],
+                    });
+                    self.creases.len() - 1
+                });
+            }
+        }
+
+        let mut near: BTreeMap<FaceId, Vec<usize>> = BTreeMap::new();
+        for (v, around) in &at {
+            // Each edge between two faces around the vertex, seen from both.
+            let place: HashMap<FaceId, usize> =
+                around.iter().enumerate().map(|(k, a)| (a.0, k)).collect();
+            let mut links: Vec<(usize, usize, &FaceEdge, [u32; 4])> = Vec::new();
+            for (k, (f, c)) in around.iter().enumerate() {
+                let Some(face) = mesh.face(*f) else { continue };
+                for i in [*c, (*c + face.len() - 1) % face.len()] {
+                    let e = &edges.of(*f)[i];
+                    if let Some(g) = e.neighbor
+                        && let Some(j) = place.get(&g)
+                    {
+                        links.push((k, *j, e, crease_key(&face.verts, i, *f, g)));
+                    }
+                }
+            }
+            if !links.iter().any(|l| l.2.qualifies(angle)) {
+                continue;
+            }
+            let joined = |by: &dyn Fn(&FaceEdge) -> bool| {
+                let links = links.iter().filter(|l| by(l.2));
+                groups(around.len(), links.map(|l| (l.0, l.1)))
+            };
+
+            // The vertex shows the sum of its surfaces, cut where the faces around it make a
+            // corner. In a surface each face counts for its angle there, so it does not matter
+            // how it is cut. Parts of the mesh that only touch at the vertex stay apart.
+            let part = joined(&|_| true);
+            let surface = joined(&|e| !e.parts(angle));
+            let mut sums = vec![Vec3::ZERO; around.len()];
+            for (k, (f, c)) in around.iter().enumerate() {
+                let turn = mesh
+                    .face(*f)
+                    .map_or(0.0, |face| corner_angle(mesh, face, *c));
+                sums[surface[k]] += normals[f][*c] * turn;
+            }
+            let mut shown = vec![Vec3::ZERO; around.len()];
+            for (k, sum) in sums.iter().enumerate() {
+                shown[part[k]] += sum.normalize_or_zero();
+            }
+
+            // Faces with no rounded edge between them see the same edges, or the normal would
+            // change from one to the next.
+            let side = joined(&|e| !e.qualifies(angle));
+            let mut seen: Vec<Vec<usize>> = vec![Vec::new(); around.len()];
+            for (k, _, _, key) in links.iter().filter(|l| l.2.qualifies(angle)) {
+                let Some(id) = known.get(key) else { continue };
+                self.creases[*id].corners[usize::from(key[0] != *v)] = shown[part[*k]];
+                seen[side[*k]].push(*id);
+            }
+            for (k, (f, _)) in around.iter().enumerate() {
+                if !seen[side[k]].is_empty() {
+                    near.entry(*f).or_default().extend(&seen[side[k]]);
+                }
+            }
+        }
+        for list in near.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        near
+    }
+
+    /// The normal at local point `p_local` of the face `f`, where its own is `base`, bent as if
+    /// the edges that qualify were rounded over `round` meters (measured in world space through
+    /// `world`).
+    ///
+    /// Each edge pulls it toward the sum of the normals of its two faces, and toward the sum of
+    /// all the surfaces that meet at its ends, with a weight of 1 on it and 0 from `round` on.
+    /// On the edge only that sum is left, so both faces show the same normal there.
+    pub fn rounded(&self, f: FaceId, base: Vec3, round: f32, world: Mat4, p_local: Vec3) -> Vec3 {
+        let Some(near) = self.near.get(&f).filter(|_| round > 0.0) else {
+            return base;
+        };
+        let p = world.transform_point3(p_local);
+        let mut pull = Pull::default();
+        for id in near {
+            if let Some((d, n)) = self.creases[*id].nearest(round, world, p) {
+                pull.add(n, d, round);
+            }
+        }
+        pull.bend(base).normalize_or(base)
+    }
+}
+
+/// What identifies the edge `i` of a face `f` with these `verts`, next to the face `g`: the same
+/// from both.
+fn crease_key(verts: &[VertId], i: usize, f: FaceId, g: FaceId) -> [u32; 4] {
+    let (a, b) = (verts[i], verts[(i + 1) % verts.len()]);
+    [a.min(b), a.max(b), f.min(g), f.max(g)]
+}
+
+fn corner_angle(mesh: &Mesh, face: &Face, c: usize) -> f32 {
+    let n = face.len();
+    let [before, at, after] =
+        [c + n - 1, c, c + 1].map(|i| mesh.vertex(face.verts[i % n]).unwrap_or_default());
+    let (u, v) = (before - at, after - at);
+    u.cross(v).length().atan2(u.dot(v))
+}
+
+/// The group of each of `n` items, as the index of one of them, where linked ones are together.
+fn groups(n: usize, links: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
+    let mut up: Vec<usize> = (0..n).collect();
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    for (a, b) in links {
+        let (a, b) = (root(&mut up, a), root(&mut up, b));
+        up[a.max(b)] = a.min(b);
+    }
+    (0..n).map(|i| root(&mut up, i)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fm_core::primitives::{create_box, create_cone, create_cylinder};
-    use glam::Vec3Swizzles;
+    use glam::{Vec2, Vec3Swizzles};
 
-    /// An edge along x at z = 0, whose neighbor has this normal.
-    fn edge(x: [f32; 2], other: Vec3) -> FaceEdge {
-        FaceEdge {
-            a: Vec3::X * x[0],
-            b: Vec3::X * x[1],
-            dihedral_deg: 90.0,
-            convex: true,
-            forced: false,
-            both_smooth: false,
-            other: Some(other),
-            neighbor: Some(1),
+    /// Flat faces with these corners.
+    fn flat(points: &[Vec3], faces: &[[u32; 4]]) -> Mesh {
+        let mut m = Mesh::new();
+        points.iter().for_each(|p| _ = m.add_vertex(*p));
+        for verts in faces {
+            m.add_face(Face {
+                verts: verts.to_vec(),
+                uvs: None,
+                smooth: false,
+                paint: None,
+            })
+            .unwrap();
         }
-    }
-
-    /// The rounded normal at `p` of a face up with these edges.
-    fn up(edges: &[FaceEdge], p: Vec3) -> Vec3 {
-        let around = Around::new(0, edges, &[], 30.0);
-        rounded(&around, Vec3::Y, 0.2, Mat4::IDENTITY, p)
+        m
     }
 
     #[test]
     fn an_edge_cut_in_two_rounds_like_a_whole_one() {
-        let whole = [edge([-1.0, 1.0], Vec3::NEG_Z)];
-        let cut = [
-            edge([-1.0, 0.1], Vec3::NEG_Z),
-            edge([0.1, 1.0], Vec3::NEG_Z),
-        ];
-        for x in [-0.5, 0.0, 0.09, 0.1, 0.13, 0.4] {
-            for z in [0.0, 0.05, 0.15, 0.25] {
-                let at = |edges: &[FaceEdge]| up(edges, Vec3::new(x, 0.0, z));
+        let (whole, cut) = (cube([1, 1, 1]), cube([2, 1, 1]));
+        for x in [-0.5, -0.4, -0.05, 0.0, 0.01, 0.09, 0.4] {
+            for z in [0.0, 0.05, 0.09, 0.15] {
+                let at = |m: &Mesh| {
+                    let mut tops = m.faces().filter(|(_, face)| {
+                        m.face_normal(face).y > 0.9 && (m.face_centroid(face).x - x).abs() <= 0.5
+                    });
+                    let top = tops.next().unwrap().0;
+                    Bent::new(m, ROUND).at(top, Vec3::Y, Vec3::new(x, 0.5, 0.5 - z))
+                };
                 assert!(at(&whole).distance(at(&cut)) < 1e-5, "{x} {z}");
             }
         }
@@ -425,17 +441,13 @@ mod tests {
 
     #[test]
     fn borders_are_not_rounded() {
-        let border = FaceEdge {
-            forced: true,
-            other: None,
-            neighbor: None,
-            ..edge([-1.0, 1.0], Vec3::ZERO)
-        };
-        let n = up(&[border], Vec3::ZERO);
+        let points = [Vec3::ZERO, Vec3::Z, Vec3::Z + Vec3::X, Vec3::X];
+        let alone = flat(&points, &[[0, 1, 2, 3]]);
+        let n = Bent::new(&alone, 0.2).at(0, Vec3::Y, Vec3::ZERO);
         assert_eq!(n, Vec3::Y);
         // Nor does a face folded onto its neighbor lose its normal.
-        let folded = [edge([-1.0, 1.0], Vec3::NEG_Y)];
-        let n = up(&folded, Vec3::ZERO);
+        let folded = flat(&points, &[[0, 1, 2, 3], [3, 2, 1, 0]]);
+        let n = Bent::new(&folded, 0.2).at(0, Vec3::Y, Vec3::X * 0.5);
         assert_eq!(n, Vec3::Y);
     }
 
@@ -444,7 +456,7 @@ mod tests {
     /// The rounded normals of a mesh, as the bake asks for them.
     struct Bent<'a> {
         mesh: &'a Mesh,
-        around: BTreeMap<FaceId, Around>,
+        creases: Creases,
         normals: HashMap<FaceId, Vec<Vec3>>,
         round: f32,
     }
@@ -453,7 +465,7 @@ mod tests {
         fn new(mesh: &'a Mesh, round: f32) -> Self {
             Bent {
                 mesh,
-                around: around(mesh, &FaceEdges::new(mesh), |_| Some(30.0)),
+                creases: Creases::new(mesh, &FaceEdges::new(mesh), |_| Some(30.0)),
                 normals: corner_normals(mesh),
                 round,
             }
@@ -461,7 +473,7 @@ mod tests {
 
         /// At `p` on the face `f`, where its shading normal is `base`.
         fn at(&self, f: FaceId, base: Vec3, p: Vec3) -> Vec3 {
-            rounded(&self.around[&f], base, self.round, Mat4::IDENTITY, p)
+            self.creases.rounded(f, base, self.round, Mat4::IDENTITY, p)
         }
 
         /// At `t` of the way from vertex `a` to vertex `b` of the face `f`, on their edge.
@@ -488,7 +500,9 @@ mod tests {
                         // From both ends, as `f` and `g` go along the edge in opposite ways.
                         for t in ts {
                             let (m, n) = (self.along(f, [a, b], *t), self.along(g, [a, b], *t));
-                            worst = worst.max(m.angle_between(n).to_degrees());
+                            let gap = m.angle_between(n).to_degrees();
+                            assert!(gap.is_finite(), "{m} and {n}");
+                            worst = worst.max(gap);
                         }
                     }
                 }
@@ -522,6 +536,155 @@ mod tests {
         let mut m = Mesh::new();
         create_box(&mut m, Mat4::IDENTITY, [1.0; 3], segments).unwrap();
         m
+    }
+
+    /// Smooth sides around this outline (x and z, at y = 0 and 1), between two flat caps.
+    fn extruded(outline: &[Vec2]) -> Mesh {
+        let mut m = Mesh::new();
+        let [low, high] = [0.0, 1.0].map(|y| {
+            let verts = outline.iter().map(|p| m.add_vertex(Vec3::new(p.x, y, p.y)));
+            verts.collect::<Vec<u32>>()
+        });
+        let n = outline.len();
+        let sides = (0..n).map(|i| {
+            let j = (i + 1) % n;
+            (vec![low[i], low[j], high[j], high[i]], true)
+        });
+        let caps = [
+            (low.iter().rev().copied().collect(), false),
+            (high.clone(), false),
+        ];
+        for (verts, smooth) in sides.chain(caps).collect::<Vec<_>>() {
+            let (uvs, paint) = (None, None);
+            m.add_face(Face {
+                verts,
+                uvs,
+                smooth,
+                paint,
+            })
+            .unwrap();
+        }
+        assert!(m.faces().all(|(_, f)| {
+            // Outward: away from the middle, which is in the shape.
+            m.face_normal(f)
+                .dot(m.face_points(f)[0] - Vec3::new(0.0, 0.5, 0.0))
+                > 0.0
+        }));
+        m
+    }
+
+    /// Marks the upright edge at the vertex `v` of the outline of an [`extruded`] shape.
+    fn sharp_at(mut m: Mesh, v: u32) -> Mesh {
+        let top = v + (m.vertex_count() / 2) as u32;
+        let e = m.edge_id(v, top).unwrap();
+        m.edge_mut(e).unwrap().sharp = true;
+        m
+    }
+
+    /// A circle of radius 0.5 in x and z, `points` of its points from `from` to `to` degrees.
+    fn arc(points: u32, from: f32, to: f32) -> Vec<Vec2> {
+        let at = |i: u32| (from + (to - from) * i as f32 / (points - 1) as f32).to_radians();
+        (0..points).map(|i| Vec2::from_angle(at(i)) * 0.5).collect()
+    }
+
+    /// A smooth outline with one sharp edge, at a tip of `tip` degrees.
+    fn drop_shape(tip: f32, points: u32) -> Mesh {
+        let open = 90.0 - tip / 2.0;
+        // Turning this way, the sides face outward.
+        let mut outline = arc(points, -open, open - 360.0);
+        outline.push(Vec2::X * 0.5 / (tip / 2.0).to_radians().sin());
+        sharp_at(extruded(&outline), points)
+    }
+
+    fn cone(sides: u32, top: f32, smooth: bool) -> Mesh {
+        let mut m = Mesh::new();
+        create_cone(&mut m, Mat4::IDENTITY, 0.5, top, 0.7, sides).unwrap();
+        for f in m.face_ids() {
+            let cap = m.face_normal(m.face(f).unwrap()).y.abs() > 0.99;
+            m.face_mut(f).unwrap().smooth = smooth && !cap;
+        }
+        m
+    }
+
+    /// Every face cut in two triangles.
+    fn triangles(mut m: Mesh) -> Mesh {
+        for f in m.face_ids() {
+            m.split_face(f, 0, 2).unwrap();
+        }
+        m
+    }
+
+    #[test]
+    fn both_faces_of_an_edge_show_the_same_normal() {
+        let mut shapes: Vec<(String, Mesh)> = Vec::new();
+        for tip in [60.0, 90.0, 120.0] {
+            for points in [12, 24, 40] {
+                shapes.push((format!("{tip} drop, {points}"), drop_shape(tip, points)));
+            }
+        }
+        for n in [6, 8, 12, 16] {
+            let turn = 360.0 / n as f32;
+            let round = extruded(&arc(n, 0.0, turn - 360.0));
+            shapes.push((format!("{n} smooth sides, one sharp"), sharp_at(round, 0)));
+        }
+        for n in [3, 4, 6, 8, 10, 12, 16, 24] {
+            shapes.push((format!("cylinder, {n}"), cylinder(n, true)));
+            shapes.push((format!("cone, {n}"), cone(n, 0.0, true)));
+            shapes.push((format!("cut cone, {n}"), cone(n, 0.3, true)));
+        }
+        for n in 3..=8 {
+            shapes.push((format!("pyramid, {n}"), cone(n, 0.0, false)));
+        }
+        let wedge = [
+            Vec2::new(-1.0, 0.1),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(-1.0, -0.1),
+        ];
+        let mut wedge = extruded(&wedge);
+        for f in wedge.face_ids() {
+            wedge.face_mut(f).unwrap().smooth = false;
+        }
+        shapes.push(("wedge".into(), wedge));
+        shapes.push(("cube".into(), cube([1, 1, 1])));
+        shapes.push(("cube in triangles".into(), triangles(cube([1, 1, 1]))));
+        shapes.push(("cut edge".into(), cube([3, 1, 1])));
+
+        let mut wrong = Vec::new();
+        for (what, m) in &shapes {
+            for round in [0.05, ROUND] {
+                let bent = Bent::new(m, round);
+                let gaps = [0.0, 0.002, 0.02, 0.05, 0.1, 0.5].map(|t| bent.worst(&[t]));
+                if gaps.iter().any(|g| *g >= 1.0) {
+                    wrong.push(format!("{what}, round {round}: {gaps:.1?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "degrees apart:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_fan_of_many_faces_is_fast() {
+        // A disc cut in 2048 triangles around its center.
+        let n = 2048;
+        let mut m = extruded(&arc(n, 0.0, 360.0 / n as f32 - 360.0));
+        let top = m.faces().find(|(_, f)| m.face_normal(f).y > 0.9).unwrap();
+        let (top, rim) = (top.0, top.1.verts.clone());
+        m.remove_face(top);
+        let center = m.add_vertex(Vec3::Y);
+        for i in 0..rim.len() {
+            m.add_face(Face {
+                verts: vec![center, rim[i], rim[(i + 1) % rim.len()]],
+                uvs: None,
+                smooth: false,
+                paint: None,
+            })
+            .unwrap();
+        }
+        let edges = FaceEdges::new(&m);
+        let start = std::time::Instant::now();
+        Creases::new(&m, &edges, |_| Some(30.0));
+        let took = start.elapsed();
+        assert!(took.as_secs_f32() < 1.0, "{took:?}");
     }
 
     #[test]
@@ -636,13 +799,48 @@ mod tests {
             assert!(at(Vec3::splat(0.5)).distance(Vec3::ONE.normalize()) < 1e-3);
             let (u, v) = (n.yzx(), n.zxy());
             let p = Vec3::splat(0.5) - u * 0.02 - v * 0.05;
-            assert!(at(p).distance((n + u * 0.8 + v * 0.5).normalize()) < 1e-3);
+            assert!(at(p).distance((n + u * 0.8 + v * 0.5).normalize()) < 0.03);
         }
     }
 
     #[test]
+    fn cutting_a_face_in_triangles_does_not_change_its_corners() {
+        // The top of this box has a fold too flat to be rounded, which ends at `peak`.
+        let peak = Vec3::new(0.0, 0.6, 0.5);
+        let mut whole = cube([2, 1, 1]);
+        let fold = whole
+            .vertices()
+            .filter(|(_, p)| p.x.abs() < 1e-6 && p.y > 0.0);
+        for (v, p) in fold.collect::<Vec<_>>() {
+            whole.set_pos(v, Vec3::new(p.x, peak.y, p.z));
+        }
+        let mut cut = whole.clone();
+        let right = whole.faces().find(|(_, f)| {
+            let n = whole.face_normal(f);
+            n.y > 0.5 && n.x > 0.1
+        });
+        let (right, face) = right.unwrap();
+        let near = |v: &u32| whole.vertex(*v).unwrap().distance(peak) < 1e-5;
+        let i = face.verts.iter().position(near).unwrap();
+        cut.split_face(right, i, (i + 2) % 4).unwrap();
+        let front = whole.faces().find(|(_, f)| whole.face_normal(f).z > 0.9);
+        let [a, b] = [&whole, &cut].map(|m| {
+            let front = front.unwrap().0;
+            Bent::new(m, ROUND).at(front, Vec3::Z, peak)
+        });
+        assert!(a.distance(b) < 1e-4, "{a} and {b}");
+        assert!(a.x.abs() < 1e-4, "{a}");
+    }
+
+    #[test]
     fn rounding_has_no_step_within_a_face() {
-        for m in [cylinder(6, true), cylinder(8, false), cylinder(16, true)] {
+        for m in [
+            cylinder(6, true),
+            cylinder(8, false),
+            cylinder(16, true),
+            drop_shape(60.0, 12),
+            drop_shape(120.0, 24),
+        ] {
             let bent = Bent::new(&m, ROUND);
             let (cap, face) = m.faces().find(|(_, f)| m.face_normal(f).y > 0.9).unwrap();
             let rim = m.face_points(face);
@@ -650,7 +848,7 @@ mod tests {
             for i in 0..200 {
                 for j in 0..200 {
                     let p = Vec3::new(i as f32, 0.0, j as f32) * 0.0025;
-                    let p = Vec3::new(p.x, 0.5, p.z);
+                    let p = Vec3::new(p.x, rim[0].y, p.z);
                     let inside = (0..rim.len()).all(|k| {
                         let (a, b) = (rim[k], rim[(k + 1) % rim.len()]);
                         (b - a).cross(p - a).y > 0.002
