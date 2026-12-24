@@ -938,18 +938,19 @@ No parameters.
 
 ### set_paint_mode
 
-*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024}
+*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and its material (PALETTE_FULL past 256 different pairs). In either mode, `maps` chooses what the object is made of: "color" (default) for one hand-painted texture, "pbr" for materials with metal, roughness and emitted light. Settings the current maps do not use are kept, and reported in `warnings` when you set them. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024,"maps":"pbr"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes). |
+| `maps` | "color" \| "pbr" |  |  | "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching loses no setting. |
 | `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). |
 | `padding_px` | integer |  |  | Border dilation when baking, in pixels (default 4). |
 
 ### get_palette
 
-*read*. List the palette: index, color and number of faces using it (palette mode). Example: get_palette {"object":"house"}
+*read*. List the palette: index, color, material if it has one, and number of faces using it (palette mode). Example: get_palette {"object":"house"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -957,17 +958,21 @@ No parameters.
 
 ### set_palette_color
 
-*mutates*. Set a palette entry; in palette mode every face using it changes color. Without index, returns the entry with that color or adds one (PALETTE_FULL past 256). Example: set_palette_color {"object":"house","index":0,"color":"#B03A2E"}
+*mutates*. Set a palette entry, a color with an optional material (metallic, roughness, emissive); in palette mode every face using it changes. With index, the material values you leave out stay as they are. Without index, returns the entry with that color (and that material, if you give one) or adds one (PALETTE_FULL past 256). paint_faces with a color uses the first entry of that color: pass palette_index to choose between materials. Example: set_palette_color {"object":"house","index":0,"color":"#B03A2E","metallic":1,"roughness":0.35}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `index` | integer |  |  | Entry to set (0-255); an index equal to the palette size appends. Default: the entry with this color, else a new one. |
+| `index` | integer |  |  | Entry to set (0-255); an index equal to the palette size appends. Default: the entry with this color (and exactly this material when one is given), else a new one. |
 | `color` | string | yes |  | "#RRGGBB" or "#RRGGBBAA". |
+| `metallic` | number |  |  | 0 = not a metal (default), 1 = bare metal. Needs maps="pbr" (set_paint_mode). |
+| `roughness` | number |  |  | 0 = mirror, 1 = matte (default). Needs maps="pbr". |
+| `emissive` | string |  |  | Color of the light the surface gives off (default "#000000": none). Needs maps="pbr". |
+| `emissive_strength` | number |  |  | Multiplier of emissive, 0-100 (default 1). Needs maps="pbr". |
 
 ### paint_faces
 
-*mutates*. Paint faces with a flat color ("#RRGGBB" / "#RRGGBBAA") or a palette_index. Paint lives on the mesh: instances share it, and faces later split by modeling keep it. Example: paint_faces {"object":"house","node":"house","selector":{"group":"roof"},"color":"#8B3A3A"}
+*mutates*. Paint faces with a flat color ("#RRGGBB" / "#RRGGBBAA") or a palette_index. Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, and faces later split by modeling keep it. Example: paint_faces {"object":"house","node":"house","selector":{"group":"roof"},"color":"#8B3A3A"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -975,7 +980,7 @@ No parameters.
 | `node` | string |  |  | Node whose faces to paint (default: root). |
 | `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
 | `color` | string |  |  | "#RRGGBB" or "#RRGGBBAA" (or give palette_index). |
-| `palette_index` | integer |  |  | Existing palette entry (or give color). |
+| `palette_index` | integer |  |  | Existing palette entry, with its color and material (or give color). |
 
 ### paint_group
 
@@ -1056,7 +1061,7 @@ No parameters.
 
 ### paint_material
 
-*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
+*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. It replaces the material the faces had (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1070,7 +1075,7 @@ No parameters.
 
 ### set_finish
 
-*mutates*. Texture mode: hand-painted finishes baked over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity), `ao` (darker recesses and contacts), `variation` (slow hue/value drift). Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}
+*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.004}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1080,6 +1085,8 @@ No parameters.
 | `edges` | object |  |  |  |
 | `ao` | object |  |  |  |
 | `variation` | object |  |  |  |
+| `surface` | object |  |  | Material: metal, roughness, emitted light. Needs maps="pbr" (set_paint_mode). |
+| `relief` | object |  |  | Fine relief: joints and grain, heights in meters. Needs maps="pbr" (set_paint_mode). |
 | `reset` | boolean |  | `false` | Back to the defaults first (object: all finishes off; faces: drop their overrides). |
 
 ### clear_paint

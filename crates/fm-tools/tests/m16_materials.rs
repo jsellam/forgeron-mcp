@@ -3,17 +3,21 @@
 
 mod common;
 use common::*;
+use fm_core::IdList;
 use fm_scene::decal::{
     Decal, DecalFill, DecalGeom, DecalImage, DecalShape, ImageMode, ImageSamples,
 };
 use fm_scene::history::Checkpoint;
+use fm_scene::object::ObjectState;
 use fm_scene::paint::{
     BevelCurve, EdgeFinish, EdgeOverride, Finish, FinishOverride, Maps, PaintKind, PaintOp,
     ReliefFinish, ReliefOverride, SurfaceFinish, SurfaceOverride,
 };
 use fm_scene::{Object, Rgba};
+use fm_tools::{ErrorCode, ToolContext};
 use glam::{Mat4, Vec2};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -274,4 +278,474 @@ fn decoded_pixels_are_not_part_of_an_image() {
     };
     a.samples.set(Arc::new(samples)).unwrap();
     assert_eq!(a, b);
+}
+
+/// An unwrapped 1 m box "box", in palette mode. Returns its faces by name.
+fn unwrapped_box(env: &Env, segments: u32) -> Value {
+    env.call("create_object", json!({"object": "box"}));
+    let b = env.call(
+        "create_box",
+        json!({"object": "box", "size": [1, 1, 1], "segments": [segments, segments, segments]}),
+    );
+    env.call("unwrap", json!({"object": "box", "method": "box"}));
+    b.json["faces"].clone()
+}
+
+/// The same box in texture mode with these maps, painted grey.
+fn textured_box(env: &Env, maps: &str) -> Value {
+    let faces = unwrapped_box(env, 1);
+    let r = env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 64, "maps": maps}),
+    );
+    assert_eq!(r.json["maps"], maps);
+    paint(env, json!({"all": true}), json!({"color": "#808080"}));
+    faces
+}
+
+/// Call `paint_faces` on the box with `with` (a color or a palette index).
+fn paint(env: &Env, selector: Value, with: Value) -> Value {
+    let mut args = json!({"object": "box", "selector": selector});
+    args.as_object_mut()
+        .unwrap()
+        .extend(with.as_object().unwrap().clone());
+    env.call("paint_faces", args).json
+}
+
+fn state(env: &Env) -> (ObjectState, u64) {
+    env.engine
+        .read("box", |o| Ok((o.state.clone(), o.version)))
+        .unwrap()
+}
+
+/// The paint slot shared by the faces `ids` of the box.
+fn slot(s: &ObjectState, ids: &Value) -> u16 {
+    let mesh = s.meshes.values().next().unwrap();
+    let faces = IdList::parse(ids.as_str().unwrap()).unwrap().sorted();
+    let slots: BTreeSet<u16> = faces
+        .iter()
+        .map(|f| mesh.face(*f).unwrap().paint.unwrap())
+        .collect();
+    assert_eq!(slots.len(), 1, "faces {ids} have different paints");
+    *slots.first().unwrap()
+}
+
+/// The operation shown by the faces `ids` of the box (texture mode).
+fn op(env: &Env, ids: &Value) -> PaintOp {
+    let (s, _) = state(env);
+    s.paint.ops[slot(&s, ids) as usize].clone()
+}
+
+#[test]
+fn settings_without_effect_are_reported() {
+    let env = Env::new("m16-unused");
+    let faces = textured_box(&env, "color");
+    let finish = |args: Value| {
+        let mut a = json!({"object": "box"});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        env.call("set_finish", a).json
+    };
+    let first = |r: &Value| r["warnings"][0].as_str().unwrap_or_default().to_string();
+
+    let r = finish(json!({"surface": {"metallic": 1}}));
+    let w = first(&r);
+    assert!(
+        w.contains("surface.metallic") && w.contains("maps=\"pbr\""),
+        "{w}"
+    );
+    assert_eq!(r["finish"]["surface"]["metallic"], 1.0);
+    assert_eq!(state(&env).0.paint.finish.surface.metallic, 1.0);
+
+    // Every setting of the call that does nothing is named, and only those.
+    let w = first(&finish(json!({
+        "selector": faces["top"],
+        "edges": {"wear": 0.5, "wear_tint": "#FFFFFF", "wear_metallic": 1, "wear_roughness": 0.2,
+                  "round": 0.01, "highlight": 0.2, "width": 0.2},
+        "surface": {"roughness": 0.4, "roughness_variation": 0.1, "emissive": "#FF0000", "emissive_strength": 3},
+        "relief": {"joint": 0.004, "bevel": 0.002, "bevel_curve": "circ_out", "grain": 0.0005,
+                   "grain_scale": 0.02, "cavity": 0.3},
+        "ao": {"tint": "#000000"},
+    })));
+    for field in [
+        "edges.wear,",
+        "edges.wear_tint",
+        "edges.wear_metallic",
+        "edges.wear_roughness",
+        "edges.round",
+        "surface.roughness,",
+        "surface.roughness_variation",
+        "surface.emissive,",
+        "surface.emissive_strength",
+        "relief.joint",
+        "relief.bevel,",
+        "relief.bevel_curve",
+        "relief.grain,",
+        "relief.grain_scale",
+        "relief.cavity",
+    ] {
+        assert!(w.contains(field), "{field} missing from: {w}");
+    }
+    for field in ["highlight", "edges.width", "ao.", "surface.metallic"] {
+        assert!(!w.contains(field), "{field} should not be in: {w}");
+    }
+    let (s, version) = state(&env);
+    let relief = s.paint.ops[slot(&s, &faces["top"]) as usize].finish.relief;
+    assert_eq!(relief.bevel_curve, Some(BevelCurve::CircOut));
+    assert_eq!(relief.grain, Some(0.0005));
+
+    // The switch alone changes: nothing stored is lost, and nothing stored before is reported.
+    let r = env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "maps": "pbr"}),
+    );
+    assert_eq!(r.json["maps"], "pbr");
+    let (after, v) = state(&env);
+    assert_eq!(after.paint.maps, Maps::Pbr);
+    assert_eq!((after.paint.finish, v), (s.paint.finish, version + 1));
+    assert_eq!(after.paint.ops, s.paint.ops);
+
+    let r = finish(json!({"surface": {"metallic": 1}, "relief": {"grain": 0.0005}}));
+    assert_eq!(r.get("warnings"), None);
+    assert_eq!(r["finish"]["relief"]["grain"], 0.0005);
+    let w = first(&finish(json!({
+        "edges": {"highlight": 0.5, "highlight_tint": "#FFFFFF", "crease": 0.3, "crease_tint": "#000000",
+                  "width": 0.2},
+        "ao": {"strength": 0.5, "tint": "#000000"},
+    })));
+    for field in [
+        "edges.highlight,",
+        "edges.highlight_tint",
+        "edges.crease_tint",
+        "ao.tint",
+        "maps=\"color\"",
+    ] {
+        assert!(w.contains(field), "{field} missing from: {w}");
+    }
+    for field in ["edges.crease,", "ao.strength", "width"] {
+        assert!(!w.contains(field), "{field} should not be in: {w}");
+    }
+
+    // Leaving `maps` out keeps it.
+    let r = env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture"}),
+    );
+    assert_eq!(r.json["maps"], "pbr");
+}
+
+#[test]
+fn a_new_color_keeps_the_metal_and_a_preset_replaces_it() {
+    let env = Env::new("m16-repaint");
+    let faces = textured_box(&env, "pbr");
+    let r = paint(&env, faces["front"].clone(), json!({"color": "#909090"}));
+    assert_eq!(r.get("kept_material"), None);
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": faces["top"], "surface": {"metallic": 1},
+               "relief": {"grain": 0.001}, "edges": {"highlight": 0.8, "wear": 0.5, "round": 0.01}}),
+    );
+    let before = op(&env, &faces["top"]).finish;
+
+    let r = paint(&env, faces["top"].clone(), json!({"color": "#C02020"}));
+    assert_eq!(r["kept_material"], true);
+    assert_eq!(op(&env, &faces["top"]).finish, before);
+    assert_eq!(before.surface.metallic, Some(1.0));
+    assert_eq!(before.edges.highlight, Some(0.8));
+    for (tool, args) in [
+        (
+            "paint_gradient",
+            json!({"from": "#C02020", "to": "#802020", "axis": "x"}),
+        ),
+        (
+            "paint_noise",
+            json!({"base": "#C02020", "variation": 0.2, "scale": 0.3}),
+        ),
+        (
+            "paint_ramp",
+            json!({"colors": ["#C02020", "#802020"], "scale": 0.3}),
+        ),
+        (
+            "paint_pattern",
+            json!({"pattern": "tiles", "size": [0.3, 0.3], "colors": ["#C02020"]}),
+        ),
+    ] {
+        let mut a = args;
+        a["object"] = json!("box");
+        // One of the faces has no material: the other one is reported all the same.
+        a["selector"] = json!({"any_of": [faces["top"], faces["front"]]});
+        assert_eq!(env.call(tool, a).json["kept_material"], true, "{tool}");
+        assert_eq!(op(&env, &faces["top"]).finish, before, "{tool}");
+        assert!(op(&env, &faces["front"]).finish.is_empty(), "{tool}");
+    }
+
+    let r = env.call(
+        "paint_material",
+        json!({"object": "box", "selector": faces["top"], "preset": "fabric"}),
+    );
+    assert_eq!(r.json.get("kept_material"), None);
+    // The preset sets a highlight, which these maps do not use. (At 64 px it has another warning.)
+    let warnings = r.json.get("warnings").unwrap_or(&Value::Null).to_string();
+    assert!(
+        !warnings.contains("maps="),
+        "presets do not warn: {warnings}"
+    );
+    let after = op(&env, &faces["top"]).finish;
+    let (s, _) = state(&env);
+    let resolved = s.paint.finish.resolve(&after);
+    assert_eq!(resolved.surface.metallic, 0.0);
+    assert_eq!((resolved.edges.wear, resolved.edges.round), (0.0, 0.0));
+    assert_eq!(resolved.relief.grain, 0.0);
+    assert_eq!(after.edges.highlight, Some(0.15));
+}
+
+#[test]
+fn palette_entries_carry_their_material() {
+    let env = Env::new("m16-palette");
+    let faces = unwrapped_box(&env, 1);
+    let set_color = |args: Value| {
+        let mut a = json!({"object": "box"});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        env.call("set_palette_color", a).json
+    };
+    // In color maps the material is stored and reported, under the names of this tool.
+    let r = set_color(json!({"color": "#C0C0C0", "metallic": 1, "roughness": 0.3}));
+    let metal = r["index"].clone();
+    assert_eq!(r["material"], json!({"metallic": 1.0, "roughness": 0.3}));
+    let w = r["warnings"][0].as_str().unwrap();
+    assert!(
+        w.contains("metallic, roughness") && w.contains("maps=\"pbr\"") && !w.contains("surface."),
+        "{w}"
+    );
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "palette", "maps": "pbr"}),
+    );
+    // Asking for the same entry again finds it; the same color without material is another.
+    let r = set_color(json!({"color": "#C0C0C0", "metallic": 1, "roughness": 0.3}));
+    assert_eq!(
+        (&r["index"], r.get("warnings")),
+        (&metal, None),
+        "found again, nothing unused"
+    );
+    let plain = set_color(json!({"color": "#C0C0C0", "metallic": 0}));
+    assert_ne!(plain["index"], metal);
+    assert_eq!(plain.get("material"), None);
+    // An index changes what is given and keeps the rest; default values are no material.
+    let r = set_color(
+        json!({"index": 2, "color": "#FF8000", "emissive": "#FF8000", "emissive_strength": 5}),
+    );
+    assert_eq!(
+        r["material"],
+        json!({"emissive": "#FF8000", "emissive_strength": 5.0})
+    );
+    let r = set_color(json!({"index": 2, "color": "#FF0000", "emissive_strength": 2}));
+    assert_eq!(
+        r["material"],
+        json!({"emissive": "#FF8000", "emissive_strength": 2.0})
+    );
+    let r = set_color(
+        json!({"index": 2, "color": "#FF0000", "emissive": "#000000", "emissive_strength": 1}),
+    );
+    assert_eq!(r.get("material"), None);
+    let palette = env.call("get_palette", json!({"object": "box"})).json;
+    assert_eq!(
+        palette["colors"][0]["material"],
+        json!({"metallic": 1.0, "roughness": 0.3})
+    );
+    assert_eq!(palette["colors"][1].get("material"), None);
+    assert_eq!(palette["colors"][2].get("material"), None);
+
+    paint(&env, faces["top"].clone(), json!({"palette_index": metal}));
+    let mode = |mode: &str| {
+        env.call("set_paint_mode", json!({"object": "box", "mode": mode}));
+    };
+    mode("texture");
+    let top = op(&env, &faces["top"]).finish;
+    assert_eq!(top.surface.metallic, Some(1.0));
+    assert_eq!(top.surface.roughness, Some(0.3));
+
+    // An index applies the entry's material, or its absence, and keeps the other settings.
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": faces["top"], "surface": {"roughness_variation": 0.2},
+               "edges": {"highlight": 0.8}}),
+    );
+    paint(&env, faces["front"].clone(), json!({"color": "#123456"}));
+    let r = paint(
+        &env,
+        faces["front"].clone(),
+        json!({"palette_index": metal}),
+    );
+    assert_eq!(r.get("kept_material"), None);
+    assert_eq!(op(&env, &faces["front"]).finish, top);
+    let r = paint(&env, faces["back"].clone(), json!({"palette_index": metal}));
+    assert_eq!(r.get("kept_material"), None);
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": faces["back"], "edges": {"highlight": 0.4, "round": 0.01}}),
+    );
+    let r = paint(
+        &env,
+        faces["back"].clone(),
+        json!({"palette_index": plain["index"]}),
+    );
+    assert_eq!(r["kept_material"], true, "the rounding stays");
+    let back = op(&env, &faces["back"]).finish;
+    assert!(back.surface.is_empty());
+    assert_eq!(back.edges.highlight, Some(0.4));
+    // A plain face of the same color, never painted before.
+    paint(&env, faces["left"].clone(), json!({"color": "#C0C0C0"}));
+
+    mode("palette");
+    let (s, _) = state(&env);
+    let top = slot(&s, &faces["top"]);
+    assert_eq!(json!(top), metal, "roughness_variation is dropped");
+    assert_eq!(slot(&s, &faces["front"]), top);
+    let left = slot(&s, &faces["left"]);
+    assert_eq!(json!(left), plain["index"]);
+    assert_eq!(slot(&s, &faces["back"]), left);
+    assert_eq!(s.paint.palette_surface[&top].metallic, Some(1.0));
+    assert_eq!(
+        s.paint.palette[top as usize],
+        s.paint.palette[left as usize]
+    );
+    assert!(!s.paint.palette_surface.contains_key(&left));
+}
+
+#[test]
+fn object_defaults_reach_the_palette() {
+    let env = Env::new("m16-palette-defaults");
+    let faces = textured_box(&env, "pbr");
+    env.call(
+        "set_finish",
+        json!({"object": "box", "surface": {"metallic": 1, "roughness": 0.2}}),
+    );
+    env.call(
+        "set_finish",
+        json!({"object": "box", "selector": faces["top"], "surface": {"roughness": 1}}),
+    );
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "palette"}),
+    );
+    let (s, _) = state(&env);
+    let material = |f: &str| s.paint.palette_surface[&slot(&s, &faces[f])];
+    assert_eq!(
+        material("front"),
+        SurfaceOverride {
+            metallic: Some(1.0),
+            roughness: Some(0.2),
+            ..Default::default()
+        }
+    );
+    // Only what differs from the plain material is kept.
+    assert_eq!(
+        material("top"),
+        SurfaceOverride {
+            metallic: Some(1.0),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn too_many_materials_for_a_palette_change_nothing() {
+    let env = Env::new("m16-palette-full");
+    unwrapped_box(&env, 7);
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 64}),
+    );
+    // One color and `n` materials, one per face.
+    let paint_materials = |n: usize| {
+        env.engine
+            .mutate(&ToolContext::new(&env.engine), "box", |o| {
+                o.state.paint.ops = (0..n)
+                    .map(|i| {
+                        let color = Rgba([90, 90, 90, 255]);
+                        let mut op = PaintOp::new(None, PaintKind::Fill { color });
+                        op.finish.surface.metallic = Some(i as f32 / n as f32);
+                        op
+                    })
+                    .collect();
+                let mesh = o.mesh_mut(o.root());
+                for (i, f) in mesh.face_ids().into_iter().enumerate() {
+                    mesh.face_mut(f).unwrap().paint = (i < n).then_some(i as u16);
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    paint_materials(257);
+    let before = state(&env);
+    let to_palette = json!({"object": "box", "mode": "palette", "maps": "pbr"});
+    let e = env.err("set_paint_mode", to_palette.clone());
+    assert_eq!(e.code, ErrorCode::PaletteFull);
+    assert_eq!(state(&env), before);
+
+    paint_materials(256);
+    let r = env.call("set_paint_mode", to_palette).json;
+    assert_eq!(r["palette_colors"], 256);
+}
+
+#[test]
+fn material_values_are_checked() {
+    let env = Env::new("m16-ranges");
+    let faces = textured_box(&env, "pbr");
+    env.call(
+        "set_palette_color",
+        json!({"object": "box", "color": "#808080"}),
+    );
+    let before = state(&env);
+    // JSON has no NaN; a number too large for an f32 becomes infinite.
+    // (NaN itself is checked in the unit tests of `finish.rs`.)
+    let huge = 1e300;
+    for (section, field, bad) in [
+        ("surface", "metallic", json!(1.5)),
+        ("surface", "metallic", json!(-0.1)),
+        ("surface", "roughness", json!(huge)),
+        ("surface", "roughness_variation", json!(2)),
+        ("surface", "emissive", json!("red")),
+        ("surface", "emissive_strength", json!(101)),
+        ("relief", "joint", json!(-1)),
+        ("relief", "bevel", json!(1.1)),
+        ("relief", "grain", json!(-0.001)),
+        ("relief", "grain_scale", json!(0)),
+        ("relief", "grain_scale", json!(1001)),
+        ("relief", "cavity", json!(1.1)),
+        ("edges", "wear", json!(1.1)),
+        ("edges", "wear_tint", json!("white")),
+        ("edges", "wear_metallic", json!(-1)),
+        ("edges", "wear_roughness", json!(huge)),
+        ("edges", "round", json!(1.1)),
+    ] {
+        for scope in [json!({}), json!({"selector": faces["top"]})] {
+            let mut args = scope;
+            args["object"] = json!("box");
+            args[section] = json!({ field: bad });
+            let e = env.err("set_finish", args);
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "{section}.{field}");
+            assert!(
+                e.message.contains(&format!("{section}.{field}")),
+                "{}",
+                e.message
+            );
+        }
+        if section == "surface" && field != "roughness_variation" {
+            let mut args = json!({"object": "box", "index": 0, "color": "#FFFFFF"});
+            args[field] = bad;
+            let e = env.err("set_palette_color", args);
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "{field}");
+            assert!(e.message.starts_with(field), "{}", e.message);
+        }
+    }
+    env.err(
+        "set_finish",
+        json!({"object": "box", "relief": {"bevel_curve": "round"}}),
+    );
+    assert_eq!(state(&env), before);
 }

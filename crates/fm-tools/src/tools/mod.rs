@@ -6,6 +6,7 @@ pub mod batch;
 pub mod common;
 pub mod decals;
 pub mod export;
+mod finish;
 pub mod history;
 pub mod modeling;
 pub mod nodes;

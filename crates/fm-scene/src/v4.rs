@@ -277,3 +277,57 @@ impl From<ObjectV4> for Object {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The object-level finish of the recorded files only holds defaults, which a field
+    /// mapped to the wrong one would not change.
+    #[test]
+    fn an_old_finish_keeps_every_field() {
+        let [highlight_tint, crease_tint, tint] = [1, 2, 3].map(|i| Rgba([i, i, i, 255]));
+        let ao = AoFinish {
+            strength: 0.1,
+            radius: 0.2,
+            tint,
+        };
+        let variation = VariationFinish {
+            hue: 0.11,
+            value: 0.12,
+            scale: 0.13,
+        };
+        let old = FinishV4 {
+            edges: EdgeFinishV4 {
+                highlight: 0.4,
+                highlight_tint,
+                width: 0.5,
+                crease: 0.6,
+                crease_tint,
+                angle: 70.0,
+                irregularity: 0.8,
+                falloff: Falloff::Soft,
+            },
+            ao,
+            variation,
+        };
+        let edges = EdgeFinish {
+            highlight: 0.4,
+            highlight_tint,
+            width: 0.5,
+            crease: 0.6,
+            crease_tint,
+            angle: 70.0,
+            irregularity: 0.8,
+            falloff: Falloff::Soft,
+            ..Default::default()
+        };
+        let expected = Finish {
+            edges,
+            ao,
+            variation,
+            ..Default::default()
+        };
+        assert_eq!(Finish::from(old), expected);
+    }
+}
