@@ -12,6 +12,7 @@ serde_json.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 glam.workspace = true
+bevy_mikktspace = "1"
 
 [dev-dependencies]
 proptest = "1.12"

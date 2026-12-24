@@ -457,6 +457,7 @@ dependencies = [
 name = "fm-core"
 version = "0.1.0"
 dependencies = [
+ "bevy_mikktspace",
  "glam",
  "proptest",
  "schemars",
@@ -469,7 +470,6 @@ dependencies = [
 name = "fm-export"
 version = "0.1.0"
 dependencies = [
- "bevy_mikktspace",
  "fm-core",
  "glam",
  "gltf",

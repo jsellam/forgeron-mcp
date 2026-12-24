@@ -1,6 +1,7 @@
 //! glTF 2.0 binary writer (§12).
 
-use fm_core::{FaceId, Mesh};
+pub use fm_core::UvFn;
+use fm_core::{FaceId, Mesh, triangle_corners};
 use glam::{Quat, Vec2, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -17,8 +18,6 @@ pub struct ExportNode {
     pub children: Vec<usize>,
 }
 
-/// UV of a face corner: `(face, corner index, stored corner UV) → UV`.
-pub type UvFn<'a> = dyn Fn(FaceId, usize, Option<Vec2>) -> Option<Vec2> + 'a;
 /// Vertex color of a face.
 pub type ColorFn<'a> = dyn Fn(FaceId) -> [u8; 4] + 'a;
 
@@ -86,8 +85,17 @@ pub struct ExportScene<'a> {
     pub roots: Vec<usize>,
     pub meshes: Vec<ExportMesh<'a>>,
     pub materials: Vec<ExportMaterial>,
-    /// Compute MikkTSpace tangents for meshes with UVs.
-    pub tangents: bool,
+    pub tangents: Tangents,
+}
+
+/// Which meshes get MikkTSpace tangents. Only meshes with UVs can.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tangents {
+    /// Those whose material has a normal map.
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 /// Statistics of an export.
@@ -172,97 +180,22 @@ pub struct Geometry {
     pub indices: Vec<u32>,
 }
 
-/// One triangle corner before welding.
-#[derive(Clone, Copy)]
-struct Corner {
-    vert: u32,
-    pos: Vec3,
-    normal: Vec3,
-    uv: Vec2,
-    color: [u8; 4],
-    tangent: Vec4,
-}
-
-/// MikkTSpace over unwelded triangles.
-struct MikkTris<'a>(&'a mut [Corner]);
-
-impl bevy_mikktspace::Geometry for MikkTris<'_> {
-    fn num_faces(&self) -> usize {
-        self.0.len() / 3
-    }
-    fn num_vertices_of_face(&self, _face: usize) -> usize {
-        3
-    }
-    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.0[face * 3 + vert].pos.to_array()
-    }
-    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.0[face * 3 + vert].normal.to_array()
-    }
-    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-        self.0[face * 3 + vert].uv.to_array()
-    }
-    fn set_tangent(&mut self, ts: Option<bevy_mikktspace::TangentSpace>, face: usize, vert: usize) {
-        if let Some(ts) = ts {
-            self.0[face * 3 + vert].tangent = Vec4::from_array(ts.tangent_encoded());
-        }
-    }
-}
-
-/// A tangent orthogonal to `n` (used where MikkTSpace has no answer, e.g. degenerate UVs).
-fn fallback_tangent(n: Vec3) -> Vec4 {
-    let t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    (t - n * n.dot(t)).normalize_or_zero().extend(1.0)
-}
-
 /// Build export geometry: triangulated, one vertex per unique (position, normal, uv,
-/// color, tangent). With `tangents`, MikkTSpace tangents are computed on the corners
-/// before welding, as the algorithm expects.
+/// color, tangent). With `tangents`, meshes with UVs get those of [`triangle_corners`],
+/// computed before welding.
 pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
-    let mesh = em.mesh;
-    let normals = fm_core::normals::corner_normals(mesh);
-    let has_uv = em.uv.is_some();
-    let mut corners: Vec<Corner> = Vec::new();
-    for (fid, f) in mesh.faces() {
-        let pts = mesh.face_points(f);
-        let color = em.color.map(|c| c(fid)).unwrap_or([255; 4]);
-        let per: Vec<Corner> = f
-            .verts
-            .iter()
-            .enumerate()
-            .map(|(c, &v)| {
-                let n = normals[&fid][c];
-                let uv = if has_uv {
-                    (em.uv.unwrap())(fid, c, f.uvs.as_ref().map(|u| u[c])).unwrap_or(Vec2::ZERO)
-                } else {
-                    Vec2::ZERO
-                };
-                Corner {
-                    vert: v,
-                    pos: pts[c],
-                    normal: n,
-                    uv,
-                    color,
-                    tangent: fallback_tangent(n),
-                }
-            })
-            .collect();
-        for t in fm_core::triangulate::triangulate(&pts) {
-            corners.extend([per[t[0]], per[t[1]], per[t[2]]]);
-        }
-    }
-    let with_tangents = tangents && has_uv;
-    if with_tangents {
-        let _ = bevy_mikktspace::generate_tangents(&mut MikkTris(&mut corners));
-    }
+    let no_uv: &UvFn = &|_, _, _| None;
+    let with_tangents = tangents && em.uv.is_some();
+    let corners = triangle_corners(em.mesh, em.uv.unwrap_or(no_uv), with_tangents);
     let mut g = Geometry::default();
     let mut map: HashMap<(u32, [u32; 3], [u32; 2], [u8; 4], [u32; 4]), u32> = HashMap::new();
     for c in &corners {
+        let color = em.color.map(|f| f(c.face)).unwrap_or([255; 4]);
         let key = (
             c.vert,
             c.normal.to_array().map(f32::to_bits),
             c.uv.to_array().map(f32::to_bits),
-            c.color,
+            color,
             if with_tangents {
                 c.tangent.to_array().map(f32::to_bits)
             } else {
@@ -273,7 +206,7 @@ pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
             g.positions.push(c.pos);
             g.normals.push(c.normal);
             g.uvs.push(c.uv);
-            g.colors.push(c.color);
+            g.colors.push(color);
             if with_tangents {
                 g.tangents.push(c.tangent);
             }
@@ -393,7 +326,16 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
     };
     let mut meshes = Vec::new();
     for em in &scene.meshes {
-        let g = build_geometry(em, scene.tangents);
+        let tangents = match scene.tangents {
+            Tangents::Auto => scene
+                .materials
+                .get(em.material)
+                .and_then(|m| m.pbr.as_ref())
+                .is_some_and(|p| p.normal_png.is_some()),
+            Tangents::Always => true,
+            Tangents::Never => false,
+        };
+        let g = build_geometry(em, tangents);
         stats.vertices += g.positions.len();
         stats.triangles += g.indices.len() / 3;
         let n = g.positions.len();
@@ -520,10 +462,10 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
     (out, stats)
 }
 
-/// Per-vertex tangents (filled in M5 with MikkTSpace).
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fm_core::Face;
     use fm_core::primitives::{create_box, create_cylinder};
     use glam::Mat4;
 
@@ -581,7 +523,7 @@ mod tests {
                 mipmaps: true,
                 pbr: None,
             }],
-            tangents: false,
+            tangents: Tangents::Never,
         };
         let (bytes, stats) = write_glb(&scene);
         assert_eq!(stats.triangles, 12 + 8 * 2 + 2 * 6);
@@ -610,6 +552,93 @@ mod tests {
         png.extend(width.to_be_bytes());
         png.extend(height.to_be_bytes());
         png
+    }
+
+    /// A square in XY facing +Z, U along +X and V down, or with U mirrored.
+    fn quad(mirrored: bool) -> Mesh {
+        let mut mesh = Mesh::new();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let verts = corners.map(|(x, y)| mesh.add_vertex(Vec3::new(x, y, 0.0)));
+        let uvs = corners.map(|(x, y)| Vec2::new(if mirrored { 1.0 - x } else { x }, 1.0 - y));
+        mesh.add_face(Face {
+            verts: verts.to_vec(),
+            uvs: Some(uvs.to_vec()),
+            smooth: false,
+            paint: None,
+        })
+        .unwrap();
+        mesh
+    }
+
+    #[test]
+    fn exported_bitangents_point_up_the_image() {
+        let stored = |_: FaceId, _: usize, uv: Option<Vec2>| uv;
+        for (mirrored, sign) in [(false, 1.0), (true, -1.0)] {
+            let mesh = quad(mirrored);
+            let em = ExportMesh {
+                name: "quad".into(),
+                mesh: &mesh,
+                uv: Some(&stored),
+                color: None,
+                material: 0,
+            };
+            let g = build_geometry(&em, true);
+            assert_eq!(g.tangents, [Vec4::new(sign, 0.0, 0.0, sign); 4]);
+            // Tangents neither split nor reorder the vertices of this quad.
+            let plain = build_geometry(&em, false);
+            assert_eq!(g.positions, plain.positions);
+            assert_eq!(g.indices, [0, 1, 2, 0, 2, 3]);
+            assert_eq!(g.indices, plain.indices);
+            assert!(plain.tangents.is_empty());
+        }
+    }
+
+    #[test]
+    fn tangents_follow_the_normal_map_unless_told_otherwise() {
+        let mesh = quad(false);
+        let stored = |_: FaceId, _: usize, uv: Option<Vec2>| uv;
+        let writes = |normal_map: bool, tangents| {
+            let scene = ExportScene {
+                generator: "test".into(),
+                nodes: Vec::new(),
+                roots: Vec::new(),
+                meshes: vec![ExportMesh {
+                    name: "quad".into(),
+                    mesh: &mesh,
+                    uv: Some(&stored),
+                    color: None,
+                    material: 0,
+                }],
+                materials: vec![ExportMaterial {
+                    name: "m".into(),
+                    base_color_factor: [1.0; 4],
+                    base_color_png: None,
+                    filter: TextureFilter::Linear,
+                    mipmaps: true,
+                    pbr: Some(ExportPbr {
+                        normal_png: normal_map.then(|| png_header(4, 4)),
+                        orm_png: None,
+                        emissive_png: None,
+                        occlusion: false,
+                        metallic: 0.0,
+                        roughness: 1.0,
+                        emissive_strength: 1.0,
+                    }),
+                }],
+                tangents,
+            };
+            let (bytes, _) = write_glb(&scene);
+            let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+            doc["meshes"][0]["primitives"][0]["attributes"]
+                .get("TANGENT")
+                .is_some()
+        };
+        for normal_map in [false, true] {
+            assert_eq!(writes(normal_map, Tangents::Auto), normal_map);
+            assert!(writes(normal_map, Tangents::Always));
+            assert!(!writes(normal_map, Tangents::Never));
+        }
     }
 
     #[test]
@@ -643,7 +672,7 @@ mod tests {
                     emissive_strength: 3.0,
                 }),
             }],
-            tangents: false,
+            tangents: Tangents::Never,
         };
         let (bytes, stats) = write_glb(&scene);
         let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;

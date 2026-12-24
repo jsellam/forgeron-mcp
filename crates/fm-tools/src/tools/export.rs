@@ -5,8 +5,8 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{FaceId, ToolError, ToolResult};
 use fm_export::{
-    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, TextureFilter,
-    write_glb,
+    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, Tangents,
+    TextureFilter, write_glb,
 };
 use fm_scene::paint::{Maps, PaintMode};
 use fm_scene::{MeshId, NodeId, Object, PaintData};
@@ -38,10 +38,10 @@ pub struct ExportParams {
     /// Include hidden nodes (default false).
     #[serde(default)]
     pub include_hidden: bool,
-    /// Write MikkTSpace tangents (default false). Only a normal map uses them, and Forgeron MCP exports none:
-    /// enable this if you add one in your engine.
+    /// MikkTSpace tangents. Leave out to write them for the meshes that have a normal map. Set true
+    /// if you will add one in your engine, false to leave them out and let the engine compute its own.
     #[serde(default)]
-    pub tangents: bool,
+    pub tangents: Option<bool>,
     /// Allow writing outside the project directory (default false).
     #[serde(default)]
     pub allow_outside_project: bool,
@@ -56,10 +56,10 @@ pub struct ExportSceneParams {
     pub objects: Option<Vec<String>>,
     #[serde(default)]
     pub texture_filter: FilterParam,
-    /// Write MikkTSpace tangents (default false). Only a normal map uses them, and Forgeron MCP exports none:
-    /// enable this if you add one in your engine.
+    /// MikkTSpace tangents. Leave out to write them for the meshes that have a normal map. Set true
+    /// if you will add one in your engine, false to leave them out and let the engine compute its own.
     #[serde(default)]
-    pub tangents: bool,
+    pub tangents: Option<bool>,
     #[serde(default)]
     pub allow_outside_project: bool,
 }
@@ -74,7 +74,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Read,
             Object,
             "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
-(tangents only with tangents=true, for a normal map added later). With maps=\"pbr\" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive \
+(tangents for meshes with a normal map, or as `tangents` says). With maps=\"pbr\" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive \
 maps that are used. `textures` lists the images written. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
@@ -236,7 +236,7 @@ fn do_export(
     include_hidden: bool,
     filter: FilterParam,
     side_by_side: bool,
-    tangents: bool,
+    tangents: Option<bool>,
 ) -> ToolResult<(Vec<u8>, ExportStats)> {
     let mut nodes = Vec::new();
     let mut meshes: Vec<(MeshId, &Object)> = Vec::new();
@@ -324,7 +324,11 @@ fn do_export(
         roots,
         meshes: export_meshes,
         materials,
-        tangents,
+        tangents: match tangents {
+            None => Tangents::Auto,
+            Some(true) => Tangents::Always,
+            Some(false) => Tangents::Never,
+        },
     };
     Ok(write_glb(&scene))
 }
@@ -439,7 +443,7 @@ pub fn preview_glb(engine: &crate::Engine, objects: &[String]) -> ToolResult<Pre
                 .sum::<usize>()
         })
         .sum();
-    let (bytes, stats) = do_export(&objs, false, FilterParam::Linear, objs.len() > 1, false)?;
+    let (bytes, stats) = do_export(&objs, false, FilterParam::Linear, objs.len() > 1, None)?;
     Ok(PreviewGlb {
         bytes,
         versions,

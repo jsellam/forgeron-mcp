@@ -1230,7 +1230,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents only with tangents=true, for a normal map added later). With maps="pbr" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written. Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written. Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1238,7 +1238,7 @@ No parameters.
 | `path` | string | yes |  | Output path (.glb). Relative paths are resolved against the project directory. |
 | `texture_filter` | "linear" \| "nearest" |  |  | Texture sampling: "linear" (default) or "nearest" (crisp pixel art / palettes). |
 | `include_hidden` | boolean |  | `false` | Include hidden nodes (default false). |
-| `tangents` | boolean |  | `false` | Write MikkTSpace tangents (default false). Only a normal map uses them, and Forgeron MCP exports none: enable this if you add one in your engine. |
+| `tangents` | boolean |  |  | MikkTSpace tangents. Leave out to write them for the meshes that have a normal map. Set true if you will add one in your engine, false to leave them out and let the engine compute its own. |
 | `allow_outside_project` | boolean |  | `false` | Allow writing outside the project directory (default false). |
 
 ### export_scene_glb
@@ -1250,6 +1250,6 @@ No parameters.
 | `path` | string | yes |  |  |
 | `objects` | [string] |  |  | Objects to export (default: all), placed side by side along +X. |
 | `texture_filter` | "linear" \| "nearest" |  |  |  |
-| `tangents` | boolean |  | `false` | Write MikkTSpace tangents (default false). Only a normal map uses them, and Forgeron MCP exports none: enable this if you add one in your engine. |
+| `tangents` | boolean |  |  | MikkTSpace tangents. Leave out to write them for the meshes that have a normal map. Set true if you will add one in your engine, false to leave them out and let the engine compute its own. |
 | `allow_outside_project` | boolean |  | `false` |  |
 
