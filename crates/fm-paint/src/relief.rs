@@ -129,11 +129,12 @@ pub struct Height {
 }
 
 impl Height {
-    /// Add a height. One that is not a number comes from a degenerate transform: it is left
-    /// out.
+    /// Add a height. One that would not give a finite sum comes from a degenerate transform:
+    /// it is left out.
     fn add(&mut self, local: f32, sunk: f32) {
-        if local.is_finite() {
-            self.local += local;
+        let sum = self.local + local;
+        if sum.is_finite() {
+            self.local = sum;
             self.sunk = self.sunk.max(sunk);
         }
     }
@@ -352,7 +353,9 @@ impl<'a> HeightField<'a> {
                 // The border is the one of the color. In `cells` it is not a true distance
                 // (half the difference between the two nearest sites), so the slope is
                 // wider in some places than in others.
-                let bevel = bevel_width(r.bevel, r.joint);
+                // Without a joint the grain still needs a slope, or it would jump from one
+                // cell to the next.
+                let bevel = bevel_width(r.bevel, if r.joint != 0.0 { r.joint } else { r.grain });
                 top = rise(cell.border - half_gap(*gap), bevel, r.bevel_curve);
                 if r.joint != 0.0 {
                     h.add(-r.joint * (1.0 - top) * f.stretch, 1.0 - top);
@@ -776,6 +779,47 @@ mod tests {
     }
 
     #[test]
+    fn heights_follow_a_scale_oblique_to_the_face() {
+        // A box turned by 45 degrees, stretched twice along x: a face of normal (1, 1, 0).
+        let mut o = object_from(|m| {
+            let turn = Mat4::from_rotation_z(45f32.to_radians());
+            fm_core::primitives::create_box(m, turn, [2.0, 2.0, 2.0], [1, 1, 1]).unwrap();
+        });
+        fill_all(&mut o, GREY);
+        let stretched = Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0));
+        place(&mut o, stretched);
+        o.state.paint.ops[0].kind = pattern(PatternKind::Bricks, 0.1, PaintSpace::World);
+        o.state.paint.finish.relief.joint = 0.004;
+        // Two directions of the face, stretched, give its normal in the world. A step out
+        // of the face along the local normal gets this much away from it there.
+        let n = Vec3::new(1.0, 1.0, 0.0).normalize();
+        let along = Vec3::new(1.0, -1.0, 0.0);
+        let world = |v: Vec3| Vec3::new(2.0 * v.x, v.y, v.z);
+        let world_n = world(along).cross(world(Vec3::Z)).normalize();
+        let away = world(n).dot(world_n).abs();
+        near(away, 4.0 / 10f32.sqrt());
+
+        let f = face_near(&o, n, n);
+        let lowest = |o: &Object| {
+            let field = field(o);
+            let points = spread().map(|(x, y)| n + along * x * 0.7 + Vec3::Z * y);
+            let heights = points.map(|p| field.at(f, p).local);
+            heights.fold(0.0, f32::min)
+        };
+        near(lowest(&o), -0.004 / away);
+        // The same for a drawing whose space is the stretched one.
+        o.state.paint.finish.relief.joint = 0.0;
+        let mut drawing = drawn(vec![shape(disc(0.3), -0.01, 0.01)]);
+        let mut d = drawing.state.paint.decals.remove(0);
+        d.mesh = o.node(o.root()).mesh.unwrap();
+        // Its z axis is the normal in the world, its origin the middle of the face.
+        let facing = glam::Quat::from_rotation_arc(world_n * world_n.x.signum(), Vec3::Z);
+        d.to_decal = Mat4::from_quat(facing) * Mat4::from_translation(-world(n)) * stretched;
+        o.state.paint.decals = vec![d];
+        near(lowest(&o), -0.01 / away);
+    }
+
+    #[test]
     fn relief_and_color_share_joints() {
         let relief = ReliefFinish {
             joint: 0.003,
@@ -831,7 +875,7 @@ mod tests {
         // Far wider than the cell: the top is never reached.
         let h = at(100.0, 0.125);
         assert!(h.local > -0.02 && h.local < -0.0199, "{h:?}");
-        // Without a joint there is nothing to slope from: the grain stops at the gap.
+        // Without a joint, the gap is flat and the grain starts past it.
         let mut o = painted(tiles, joint(0.0));
         let r = &mut o.state.paint.finish.relief;
         (r.joint, r.grain) = (0.0, 0.01);
@@ -841,10 +885,47 @@ mod tests {
     }
 
     #[test]
+    fn grain_alone_does_not_jump_between_cells() {
+        let relief = ReliefFinish {
+            grain: 0.01,
+            ..Default::default()
+        };
+        for gap in [0.0, 0.05] {
+            let kind = pattern(PatternKind::Bricks, gap, PaintSpace::Local);
+            let o = painted(kind, relief);
+            // Drawing coordinates turn over the pattern's second axis, z.
+            let at = |u: f32, v: f32| top(&o, u, -v).local;
+            let mut highest = 0.0f32;
+            for k in 0..20 {
+                let along = 0.03 + k as f32 * 0.017;
+                for side in [-1.0, 1.0] {
+                    for d in [-1e-5, 1e-5] {
+                        let d = side * gap * 0.5 + d;
+                        // Between two rows, then between two bricks of a row.
+                        near(at(along, 0.25 + d), 0.0);
+                        near(at(0.4, 0.05 + along * 0.4), 0.0);
+                        near(at(0.4 + d, 0.05 + along * 0.4), 0.0);
+                    }
+                }
+                highest = highest.max(at(along, 0.125).abs());
+            }
+            assert!(highest > 0.002, "{highest}");
+            // The slope is as wide as the grain is high.
+            let mut wide = painted(pattern(PatternKind::Bricks, gap, PaintSpace::Local), relief);
+            wide.state.paint.finish.relief.bevel = 0.01;
+            for (x, y) in spread() {
+                assert_eq!(top(&o, x, y), top(&wide, x, y));
+            }
+        }
+    }
+
+    #[test]
     fn grain_follows_the_noise_of_the_color() {
         let grain = ReliefFinish {
             grain: 0.002,
             grain_scale: 0.1,
+            // Practically a step: next to the joints too, the noise alone gives the height.
+            bevel: 1e-9,
             ..Default::default()
         };
         let black_to_white = vec![Rgba([0, 0, 0, 255]), Rgba([255; 4])];
@@ -915,6 +996,18 @@ mod tests {
         let mut o = cube();
         o.state.paint.finish.relief.joint = 0.01;
         assert!(field(&o).is_flat());
+    }
+
+    #[test]
+    fn a_sum_that_is_not_finite_is_left_out() {
+        let mut h = Height::default();
+        h.add(f32::MAX, 0.0);
+        for bad in [f32::MAX, f32::INFINITY, f32::NAN] {
+            h.add(bad, 1.0);
+            assert_eq!((h.local, h.sunk), (f32::MAX, 0.0));
+        }
+        h.add(-f32::MAX, 0.5);
+        assert_eq!((h.local, h.sunk), (0.0, 0.5));
     }
 
     #[test]

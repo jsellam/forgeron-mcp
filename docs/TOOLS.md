@@ -1116,7 +1116,7 @@ No parameters.
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `channel` | "color" \| "edges" \| "ao" \| "roughness" \| "metallic" \| "occlusion" \| "emissive" \| "height" |  | `"color"` | "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao". |
+| `channel` | "color" \| "edges" \| "ao" \| "roughness" \| "metallic" \| "occlusion" \| "emissive" \| "height" |  | `"color"` | "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao". |
 | `show_islands` | boolean |  | `true` | Outline UV islands (texture mode, default true). |
 
 ### paint_decal

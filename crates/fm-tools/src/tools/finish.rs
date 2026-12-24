@@ -112,7 +112,7 @@ pub(super) struct ReliefParam {
     /// Depth of a pattern's joints in meters, 0-1 (default 0: flat). It is shading, not geometry: the silhouette does not change.
     #[serde(default)]
     pub joint: Option<f32>,
-    /// Width in meters, 0-1, of the slope between a joint and the top of the cell, measured from the joint inward (default 0: as wide as the joint is deep).
+    /// Width in meters, 0-1, of the slope between a joint and the top of the cell, measured from the joint inward (default 0: as wide as the joint is deep, or as the grain is high without a joint).
     #[serde(default)]
     pub bevel: Option<f32>,
     /// Shape of that slope, from the joint inward to the top of the cell (default "smoothstep").
@@ -262,8 +262,13 @@ pub(super) fn r3(v: f32) -> f64 {
 }
 
 /// Relief is often under a millimeter: micrometers are kept.
-pub(super) fn r6(v: f32) -> f64 {
+fn r6(v: f32) -> f64 {
     (v as f64 * 1e6).round() / 1e6
+}
+
+/// Four significant digits, for lengths of any size.
+pub(super) fn digits4(v: f32) -> f64 {
+    format!("{v:.3e}").parse().unwrap_or(0.0)
 }
 
 /// A finish as tool JSON (colors as hex).

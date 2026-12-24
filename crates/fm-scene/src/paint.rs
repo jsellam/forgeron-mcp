@@ -286,7 +286,7 @@ finish_section!(
         /// Depth of a pattern's joints in meters.
         joint: f32 = 0.0,
         /// Width in meters of the slope from the joint to the top of the cell
-        /// (0 = the joint depth).
+        /// (0 = the joint depth, or the grain height without a joint).
         bevel: f32 = 0.0,
         bevel_curve: BevelCurve = BevelCurve::Smoothstep,
         /// Height of the fine relief in meters.

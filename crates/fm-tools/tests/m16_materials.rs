@@ -1509,6 +1509,25 @@ fn render_texture_shows_the_heights() {
     let shown: BTreeSet<[u8; 4]> = image.px.into_iter().collect();
     assert!(shown.contains(&[1, 1, 1, 255]) && shown.contains(&[128, 128, 128, 255]));
     assert!(shown.iter().all(|p| p[0] <= 128), "nothing stands out");
+    // In world meters, so it follows the node.
+    env.call(
+        "set_transform",
+        json!({"object": "box", "scale": [2, 2, 2]}),
+    );
+    let r = env.call("render_texture", args.clone()).json;
+    assert_eq!(r["max_height"], json!(0.005));
+    env.call(
+        "set_transform",
+        json!({"object": "box", "scale": [1, 1, 1]}),
+    );
+    // However small, a height that the image shows is given.
+    mark(
+        &env,
+        top,
+        json!([small_square(json!({"height": 1.234e-7}))]),
+    );
+    let r = env.call("render_texture", args.clone()).json;
+    assert_eq!(r["max_height"], json!(1.234e-7));
     // Other channels have no such value.
     let color = env.call("render_texture", json!({"object": "box"})).json;
     assert_eq!(color.get("max_height"), None);

@@ -2,8 +2,8 @@
 
 use super::common::*;
 use super::finish::{
-    SetFinishParams, SurfaceParam, entry_surface, finish_json, has_material, material_json,
-    names_warning, opt_color, override_json, palette_material, r3, r6, shield_material,
+    SetFinishParams, SurfaceParam, digits4, entry_surface, finish_json, has_material,
+    material_json, names_warning, opt_color, override_json, palette_material, r3, shield_material,
     unused_fields, unused_warning,
 };
 use super::uv::AxisParam;
@@ -248,7 +248,7 @@ pub struct BakeParams {
 #[serde(deny_unknown_fields)]
 pub struct RenderTextureParams {
     pub object: String,
-    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
+    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion" and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
     #[serde(default)]
     pub channel: Channel,
     /// Outline UV islands (texture mode, default true).
@@ -1512,7 +1512,7 @@ fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolO
         json!({ "width": tex.width, "height": tex.height }),
     );
     if let Some(h) = max_height {
-        m.insert("max_height".into(), json!(r6(h)));
+        m.insert("max_height".into(), json!(digits4(h)));
     }
     if mode == PaintMode::Palette {
         m.insert(
