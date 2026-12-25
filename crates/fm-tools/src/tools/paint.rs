@@ -4,8 +4,9 @@ use super::common::*;
 use super::finish::{
     SetFinishParams, SurfaceParam, digits4, entry_surface, fine_warnings, finish_json,
     has_material, material_json, names_warning, opt_color, override_json, palette_material, r3,
-    scale_warning, shield_material, unused_fields, unused_warning,
+    shield_material, unused_fields, unused_warning,
 };
+use super::scale_advice::scale_warning;
 use super::uv::AxisParam;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;

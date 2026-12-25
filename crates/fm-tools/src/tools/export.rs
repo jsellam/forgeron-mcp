@@ -1,6 +1,6 @@
 //! Export tools (§12, §14.10).
 
-use super::finish::scale_warning;
+use super::scale_advice::scale_warning;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};

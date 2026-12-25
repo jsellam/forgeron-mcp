@@ -201,7 +201,7 @@ The GLB then also holds what the object uses of a normal map (relief of patterns
 | Mirrored nodes | relief on a node with a negative scale: some viewers show it inverted | `bake_texture`, `export_glb`, `export_scene_glb` |
 | Uneven scale | relief on a node whose largest world scale is over 1.05 times its smallest: it looks too steep or too flat | `bake_texture`, `export_glb`, `export_scene_glb` |
 
-The last two give the calls that apply the scale to the mesh and keep the drawings where they are.
+The last two give the calls that apply the scale of one node to its mesh and keep its place, its pivot and its drawings; bake again for the next node.
 
 ## Conventions
 

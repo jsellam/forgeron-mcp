@@ -16,7 +16,7 @@ use fm_scene::paint::{
 use fm_scene::{Object, Rgba};
 use fm_tools::tools::render::{paint_material, snapshot};
 use fm_tools::{ErrorCode, ToolContext};
-use glam::{Mat4, Vec2};
+use glam::{Mat4, Vec2, Vec3};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -2380,18 +2380,276 @@ fn mirrored_nodes_are_reported() {
     assert_eq!(warnings(&env.call("export_glb", args).json).len(), 1);
 }
 
-/// Do what the warning of `bake_texture` about the scale of "object" says, call by call.
-fn follow_scale_advice(env: &Env, object: &str) {
-    let [baked, exported, scene] = map_warnings(env, object);
-    assert_eq!(baked.len(), 1, "{baked:?}");
-    assert_eq!(exported, baked);
-    assert_eq!(scene, [format!("{object}: {}", baked[0])]);
-    let calls = calls(&baked[0]);
-    assert!(calls.len() > 1, "{baked:?}");
-    for (tool, args) in calls {
-        env.call(&tool, args);
+/// Do what the warning of `bake_texture` about the scales of "object" says, call by call, until
+/// there is none. Returns the warnings.
+fn follow_scale_advice(env: &Env, object: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        let [baked, exported, scene] = map_warnings(env, object);
+        assert_eq!(exported, baked);
+        let Some(w) = baked.first() else {
+            return seen;
+        };
+        assert_eq!(baked.len(), 1, "{baked:?}");
+        assert_eq!(scene, [format!("{object}: {w}")]);
+        let calls = calls(w);
+        assert!(calls.len() > 1, "{w}");
+        for (tool, args) in calls {
+            env.call(&tool, args);
+        }
+        seen.push(w.clone());
+        assert!(seen.len() < 6, "{seen:#?}");
     }
-    assert_eq!(map_warnings(env, object), [[], [], []] as [[String; 0]; 3]);
+}
+
+/// Parent name, world matrix and local transform of a node of "box".
+fn placed(env: &Env, node: &str) -> (String, Mat4, Mat4) {
+    let of = |o: &Object| {
+        let id = o.resolve_node(Some(node))?;
+        let n = o.node(id);
+        let parent = o.node_name(n.parent.unwrap()).to_string();
+        Ok((parent, o.world_matrix(id), n.local_matrix()))
+    };
+    env.engine.read("box", of).unwrap()
+}
+
+fn world_box(env: &Env) -> (Vec3, Vec3) {
+    let of = |o: &Object| Ok(o.world_bounds(o.root(), true).unwrap());
+    env.engine.read("box", of).unwrap()
+}
+
+/// A body with a brick door on a hinge: placed, turned and scaled, with a raised disc in the
+/// middle. The door is 1 m wide and 1 m high, from its hinge to its right.
+fn door(env: &Env, body: [f32; 3], scale: [f32; 3]) {
+    env.call("create_object", json!({"object": "box"}));
+    env.call(
+        "add_node",
+        json!({"object": "box", "node": "body",
+               "transform": {"position": [0.2, 0.1, 0], "scale": body}}),
+    );
+    env.call(
+        "create_box",
+        json!({"object": "box", "node": "door", "parent": "body", "size": [1, 1, 0.1],
+               "center": [0.5, 0, 0]}),
+    );
+    env.call(
+        "set_transform",
+        json!({"object": "box", "node": "door", "position": [-0.5, 0, 0.5],
+               "rotation_deg": [0, 25, 10], "scale": scale}),
+    );
+    env.call("unwrap", json!({"object": "box", "method": "box"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 1024, "maps": "pbr"}),
+    );
+    env.call(
+        "paint_pattern",
+        json!({"object": "box", "node": "door", "selector": {"all": true}, "pattern": "bricks",
+               "size": [0.4, 0.2], "gap": 0.03, "gap_color": "#000000", "colors": ["#808080"],
+               "grain": 0, "space": "local"}),
+    );
+    env.call(
+        "set_finish",
+        json!({"object": "box", "relief": {"joint": 0.002, "bevel": 0.012}}),
+    );
+    let world = placed(env, "door").1;
+    let normal = world.inverse().transpose().transform_vector3(Vec3::Z);
+    env.call(
+        "paint_decal",
+        json!({"object": "box", "node": "door", "name": "disc",
+               "at": {"point": world.transform_point3(Vec3::new(0.5, 0.0, 0.05)).to_array(),
+                      "normal": normal.normalize().to_array()},
+               "shapes": [{"ellipse": {"size": [0.5, 0.5]}, "fill": "#808080", "height": 0.05,
+                           "bevel": 0.08}]}),
+    );
+}
+
+/// Give the door a handle, itself with a knob, both without relief.
+fn add_handle(env: &Env) {
+    for (node, parent, at, turn) in [
+        ("handle", "door", [0.9, 0.0, 0.1], 30),
+        ("knob", "handle", [0.0, 0.1, 0.0], 45),
+    ] {
+        env.call(
+            "create_box",
+            json!({"object": "box", "node": node, "parent": parent, "size": [0.1, 0.06, 0.04]}),
+        );
+        env.call(
+            "set_transform",
+            json!({"object": "box", "node": node, "position": at, "rotation_deg": [0, 0, turn]}),
+        );
+    }
+    env.call(
+        "unwrap",
+        json!({"object": "box", "node": "handle", "method": "box"}),
+    );
+    env.call(
+        "unwrap",
+        json!({"object": "box", "node": "knob", "method": "box"}),
+    );
+}
+
+/// The door still hangs where it did (`before` is what [`placed`] gave), with its rows of bricks
+/// along it and its disc lit from above.
+fn check_door(env: &Env, before: &(String, Mat4, Mat4)) {
+    let (parent, world, local) = placed(env, "door");
+    assert_eq!(parent, before.0);
+    let (scale, turn, at) = local.to_scale_rotation_translation();
+    assert!(scale.abs_diff_eq(Vec3::ONE, 1e-4), "{scale}");
+    let old = before.2.to_scale_rotation_translation().2;
+    assert!(at.abs_diff_eq(old, 1e-4), "{at} {old}");
+    let want = fm_core::math::euler_xyz_deg([0.0, 25.0, 10.0]);
+    assert!(turn.angle_between(want).to_degrees() < 0.05, "{turn}");
+    // A row of joints goes along the whole front, seen where the old door was.
+    let rows = |o: &Object| {
+        let mesh = o.node(o.resolve_node(Some("door"))?).mesh.unwrap();
+        let paint = fm_paint::Evaluator::new(o, mesh);
+        let slot = o.state.meshes[&mesh].faces().next().unwrap().1.paint;
+        let to_new = world.inverse() * before.1;
+        let joint = |x: usize, y: usize| {
+            let p = Vec3::new(x as f32 * 0.09 + 0.05, y as f32 * 0.01 - 0.45, 0.05);
+            let c = paint.color(slot, to_new.transform_point3(p), Vec3::Z);
+            c.0[0] < 10
+        };
+        Ok((0..90).filter(|y| (0..11).all(|x| joint(x, *y))).count())
+    };
+    let rows = env.engine.read("box", rows).unwrap();
+    assert!((8..30).contains(&rows), "{rows}");
+
+    let v = Front::of(env);
+    let (lo, hi) = world_box(env);
+    let middle = before.1.transform_point3(Vec3::new(0.5, 0.0, 0.05)) - (lo + hi) * 0.5;
+    let side = |from: i32| {
+        let points = (from..from + 7).map(|i| Vec2::from_angle((i as f32 * 10.0).to_radians()));
+        let light = |p: Vec2| v.at(middle.x + 0.18 * p.x, middle.y + 0.2 * p.y);
+        points.map(light).sum::<i32>() / 7
+    };
+    let (top, bottom) = (side(6), side(24));
+    assert!(top > bottom + 30, "{top} {bottom}");
+}
+
+fn same_place(a: Mat4, b: Mat4) -> bool {
+    a.abs_diff_eq(b, 1e-3)
+}
+
+#[test]
+fn a_scaled_door_keeps_its_hinge_its_bricks_and_its_light() {
+    for scale in [[-1.0, 1.0, 1.0], [1.6, 1.0, 1.0]] {
+        let env = Env::new(&format!("m16-door-{}", scale[0]));
+        door(&env, [1.0; 3], scale);
+        let (before, bounds) = (placed(&env, "door"), world_box(&env));
+        let w = follow_scale_advice(&env, "box");
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(
+            !w[0].contains("descendants") && !w[0].contains("merge"),
+            "{w:?}"
+        );
+        check_door(&env, &before);
+        let after = world_box(&env);
+        assert!(
+            after.0.abs_diff_eq(bounds.0, 1e-3) && after.1.abs_diff_eq(bounds.1, 1e-3),
+            "{after:?} {bounds:?}"
+        );
+    }
+}
+
+#[test]
+fn the_children_of_a_mirrored_door_stay_nodes() {
+    let env = Env::new("m16-door-children");
+    door(&env, [1.0; 3], [-1.0, 1.0, 1.0]);
+    add_handle(&env);
+    let old = ["door", "handle", "knob"].map(|n| placed(&env, n));
+    let w = follow_scale_advice(&env, "box");
+    assert!(w[0].contains("\"descendants\":false"), "{w:?}");
+    check_door(&env, &old[0]);
+    for (node, old) in ["handle", "knob"].into_iter().zip(&old[1..]) {
+        let (parent, world, _) = placed(&env, node);
+        assert_eq!(parent, old.0);
+        assert!(same_place(world, old.1), "{node}: {world} {}", old.1);
+    }
+}
+
+#[test]
+fn what_a_stretched_door_would_swallow_is_named() {
+    let env = Env::new("m16-door-merged");
+    door(&env, [1.0; 3], [1.6, 1.0, 1.0]);
+    add_handle(&env);
+    let (before, bounds) = (placed(&env, "door"), world_box(&env));
+    let text = |env: &Env| map_warnings(env, "box")[0][0].clone();
+    let w = text(&env);
+    assert!(w.contains("merges") && w.contains(": handle, knob"), "{w}");
+    for i in 0..5 {
+        let node = format!("pin{i}");
+        env.call(
+            "add_node",
+            json!({"object": "box", "node": node, "parent": "door"}),
+        );
+    }
+    let w = text(&env);
+    assert!(w.contains(" and 2 more"), "{w}");
+    follow_scale_advice(&env, "box");
+    check_door(&env, &before);
+    let after = world_box(&env);
+    assert!(after.0.abs_diff_eq(bounds.0, 1e-3) && after.1.abs_diff_eq(bounds.1, 1e-3));
+}
+
+#[test]
+fn the_topmost_scaled_node_comes_first() {
+    let env = Env::new("m16-door-body");
+    door(&env, [-1.0, 1.0, 1.0], [1.0; 3]);
+    let before = placed(&env, "door").1;
+    let w = follow_scale_advice(&env, "box");
+    // The body has no relief, but its scale is what mirrors the door.
+    assert!(w[0].contains("start with 'body'"), "{w:#?}");
+    assert_eq!(w.len(), 2, "{w:#?}");
+    let (parent, world, _) = placed(&env, "door");
+    assert_eq!(parent, "body");
+    // The same place, from a frame that is not mirrored.
+    assert!(same_place(
+        world,
+        before * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))
+    ));
+}
+
+#[test]
+fn a_door_under_a_mirrored_root_moves_under_a_node_that_undoes_it() {
+    let env = Env::new("m16-door-root");
+    door(&env, [1.0; 3], [1.0; 3]);
+    env.call(
+        "set_transform",
+        json!({"object": "box", "position": [1, 0, 2], "rotation_deg": [20, 0, 40], "scale": [-1, 1, 1]}),
+    );
+    let (before, bounds) = (placed(&env, "door").1, world_box(&env));
+    let w = follow_scale_advice(&env, "box");
+    for w in &w {
+        assert!(
+            w.contains("The root 'box' stays scaled") || w.contains("\"parent\":\"body\""),
+            "{w}"
+        );
+    }
+    let ((parent, world, _), (above, ..)) = (placed(&env, "door"), placed(&env, "body"));
+    assert_eq!((parent.as_str(), above.as_str()), ("body", "even"));
+    let flip = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    assert!(same_place(world, before * flip), "{world} {before}");
+    let after = world_box(&env);
+    assert!(after.0.abs_diff_eq(bounds.0, 1e-3) && after.1.abs_diff_eq(bounds.1, 1e-3));
+}
+
+#[test]
+fn other_nodes_are_left_for_the_next_time() {
+    let env = Env::new("m16-advice-others");
+    plate(&env, "pbr");
+    for i in 0..7 {
+        env.call(
+            "instance_node",
+            json!({"object": "plate", "source": "plate", "node": format!("p{i}"),
+                   "transform": {"position": [2 + i, 0, 0], "scale": [-1, 1, 1]}}),
+        );
+    }
+    draw_line(&env, "logo", 0.05, 0.02);
+    let w = map_warnings(&env, "plate")[0][0].clone();
+    assert!(w.contains("Same for: p1, p2, p3, p4, p5 and 1 more"), "{w}");
+    assert!(calls(&w).iter().all(|(_, a)| !a.to_string().contains("p1")));
 }
 
 #[test]
@@ -2475,7 +2733,8 @@ fn the_advice_on_scales_spares_the_other_nodes() {
         (r["bounds"].clone(), r["faces"].clone())
     };
     let before = look();
-    follow_scale_advice(&env, "plate");
+    let w = follow_scale_advice(&env, "plate");
+    assert!(w[0].contains("The root 'plate' stays scaled"), "{w:#?}");
     assert_eq!(look(), before);
     let kept = env.call("list_decals", json!({"object": "plate", "node": "kept"}));
     assert_eq!(kept.json["decals"][0]["faces_touched"], 1, "{}", kept.json);

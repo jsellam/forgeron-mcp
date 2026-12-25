@@ -145,7 +145,7 @@ fn weight(o: &Object, mid: MeshId, density: f32, missing: f32) -> Option<u32> {
 }
 
 /// Whether `m` scales by more in one direction than in another, along any axis: a shear does.
-fn is_uneven(m: Mat3) -> bool {
+pub fn is_uneven(m: Mat3) -> bool {
     // The squared scales are the eigenvalues of m^T m, a symmetric matrix: here by the
     // trigonometric solution of its characteristic polynomial.
     let a = m.as_dmat3().transpose() * m.as_dmat3();

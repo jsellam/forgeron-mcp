@@ -19,6 +19,7 @@ pub mod preview;
 pub mod primitives;
 pub mod reference;
 pub mod render;
+mod scale_advice;
 pub mod scene;
 pub mod uv;
 
