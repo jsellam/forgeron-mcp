@@ -6,7 +6,7 @@ use crate::edges::FaceEdges;
 use crate::relief::{bevel_width, has_relief, space};
 use crate::{Evaluator, texel_size, uv_area};
 use fm_core::{Face, Mesh};
-use fm_scene::decal::DecalGeom;
+use fm_scene::decal::{DecalGeom, ImageMode};
 use fm_scene::paint::{Finish, Maps, PaintKind, PaintMode, PaintSpace, PatternKind};
 use fm_scene::{MeshId, Object};
 use glam::{DMat3, Mat3, Mat4, Vec2, Vec3};
@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 const MIN_LINE: f32 = 3.0;
 /// The same for the slope of a bevel, or for a rounded edge.
 const MIN_BEVEL: f32 = 2.0;
+/// The same for a pixel of a height map: under one texel, the image has details that are lost.
+const MIN_PIXEL: f32 = 1.0;
 /// The largest texture there is.
 const MAX_RESOLUTION: u32 = 4096;
 /// Largest over smallest scale of a node from which its relief looks wrong.
@@ -31,6 +33,8 @@ const FILLED: f32 = 0.5;
 pub enum DrawnPart {
     Line,
     Ellipse,
+    /// A black and white image where it is the thickest, or the pixels of a height map.
+    Image,
     Bevel,
 }
 
@@ -222,8 +226,9 @@ impl Thin {
 struct Mark {
     lo: Vec2,
     hi: Vec2,
-    /// Its name and its width, for shapes that can be thin all along.
-    line: Option<(String, DrawnPart, f32)>,
+    /// Its name, its width and the texels it needs, for shapes that can be thin all along.
+    line: Option<(String, DrawnPart, f32, f32)>,
+    /// Infinite when there is none to see.
     bevel: f32,
 }
 
@@ -241,24 +246,41 @@ impl<'a> Drawing<'a> {
         let shapes = placed.decal.shapes.iter().enumerate();
         let marks = shapes.filter(|(_, s)| s.height != 0.0).map(|(i, s)| {
             let (lo, hi) = placed.shape_bounds(i);
+            let image = placed.image(i);
             let line = match &s.geom {
                 DecalGeom::Stroke { points } => {
                     let half = points.iter().map(|p| p.z).fold(0.0, f32::max);
                     let what = format!("line in drawing '{name}'");
-                    Some((what, DrawnPart::Line, half * 2.0))
+                    Some((what, DrawnPart::Line, half * 2.0, MIN_LINE))
                 }
                 DecalGeom::Ellipse { radii, .. } => Some((
                     format!("ellipse in drawing '{name}'"),
                     DrawnPart::Ellipse,
                     radii.min_element() * 2.0,
+                    MIN_LINE,
                 )),
-                DecalGeom::Polygon { .. } | DecalGeom::Image { .. } => None,
+                DecalGeom::Image { mode, .. } => image.and_then(|image| {
+                    let (what, width, enough) = match mode {
+                        ImageMode::Mask => ("image", image.thickness(), MIN_LINE),
+                        ImageMode::Height => ("pixels of image", image.detail(), MIN_PIXEL),
+                    };
+                    // An empty mask is not a thin one.
+                    let what = format!("{what} in drawing '{name}'");
+                    (width > 0.0).then_some((what, DrawnPart::Image, width, enough))
+                }),
+                DecalGeom::Polygon { .. } => None,
             };
+            // The bevel of a height map only shows where its border is not at mid-grey.
+            let fades = image.is_none_or(|i| i.mode() == ImageMode::Mask || i.has_edge());
             Mark {
                 lo,
                 hi,
                 line,
-                bevel: bevel_width(s.bevel, s.height),
+                bevel: if fades {
+                    bevel_width(s.bevel, s.height)
+                } else {
+                    f32::INFINITY
+                },
             }
         });
         let marks: Vec<Mark> = marks.collect();
@@ -294,8 +316,8 @@ impl<'a> Drawing<'a> {
             if triangles.any(|t| overlap(t, m.lo, m.hi)) {
                 any = true;
                 let name = d.decal.name.as_str();
-                if let Some((what, part, width)) = &m.line {
-                    thin.check_part(what, *width, texel, MIN_LINE, Some((name, *part)));
+                if let Some((what, part, width, enough)) = &m.line {
+                    thin.check_part(what, *width, texel, *enough, Some((name, *part)));
                 }
                 let bevel = Some((name, DrawnPart::Bevel));
                 thin.check_part(&self.bevel, m.bevel, texel, MIN_BEVEL, bevel);
@@ -347,7 +369,7 @@ fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, Worst>>
         .collect();
     let decals = paint.decals.iter().filter(|d| d.mesh == mid);
     let drawings: Vec<Drawing> = decals
-        .flat_map(decal::placements)
+        .flat_map(|d| decal::placements(o, d))
         .filter_map(Drawing::new)
         .collect();
     let mut edges = None;

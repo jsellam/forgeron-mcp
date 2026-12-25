@@ -1121,7 +1121,7 @@ No parameters.
 
 ### paint_decal
 
-*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. With maps="pbr" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
+*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. With maps="pbr" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1136,7 +1136,7 @@ No parameters.
 
 ### list_decals
 
-*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes, and what they set (`has`: color, material, relief). Example: list_decals {"object":"clock"}
+*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), and which ones are images. Example: list_decals {"object":"clock"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

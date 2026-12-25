@@ -5,7 +5,7 @@ use crate::Evaluator;
 use crate::decal::{self, Placed};
 use crate::generators::{fbm, grain_noise, half_gap, pattern_cell, ramp_noise};
 use fm_core::FaceId;
-use fm_scene::decal::{Decal, DecalGeom, DecalShape};
+use fm_scene::decal::{Decal, DecalGeom, DecalShape, ImageMode};
 use fm_scene::paint::{BevelCurve, PaintKind, PaintSpace, ReliefFinish};
 use fm_scene::{MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
@@ -157,6 +157,8 @@ struct Group {
     bevel: f32,
     curve: BevelCurve,
     clip: Option<u16>,
+    /// One height map, never joined with its neighbors: its relief is its own.
+    map: bool,
 }
 
 /// A decal with relief: its groups of shapes, and its one or two placements.
@@ -169,11 +171,13 @@ struct DecalRelief<'a> {
 
 impl<'a> DecalRelief<'a> {
     /// `None` when the drawing is flat.
-    fn new(d: &'a Decal) -> Option<DecalRelief<'a>> {
+    fn new(o: &Object, d: &'a Decal) -> Option<DecalRelief<'a>> {
         let mut groups: Vec<Group> = Vec::new();
         for (i, s) in d.shapes.iter().enumerate() {
             let bevel = bevel_width(s.bevel, s.height);
+            let map = matches!(s.geom, DecalGeom::Image { mode, .. } if mode == ImageMode::Height);
             if let Some(g) = groups.last_mut()
+                && !(g.map || map)
                 && (g.height, g.bevel, g.curve, g.clip) == (s.height, bevel, s.bevel_curve, s.clip)
             {
                 g.shapes.end = i + 1;
@@ -184,13 +188,14 @@ impl<'a> DecalRelief<'a> {
                     bevel,
                     curve: s.bevel_curve,
                     clip: s.clip,
+                    map,
                 });
             }
         }
         // After grouping: a flat shape between two others keeps them apart.
         groups.retain(|g| g.height != 0.0);
         (!groups.is_empty()).then(|| DecalRelief {
-            placements: decal::placements(d).collect(),
+            placements: decal::placements(o, d).collect(),
             groups,
             bounds: d.shapes.iter().map(|s| s.geom.bounds()).collect(),
         })
@@ -205,17 +210,28 @@ impl<'a> DecalRelief<'a> {
         for g in &self.groups {
             // One outline with the mirrored copy too: a drawing that crosses the plane of
             // symmetry is not twice as high there.
-            let (mut inside, mut stretch) = (f32::NEG_INFINITY, 0.0);
+            let (mut inside, mut stretch, mut shown) = (f32::NEG_INFINITY, 0.0, None);
             for (d, xy, s) in reached.iter().flatten() {
                 let i = self.inside(g, d, *xy);
                 if i > inside {
-                    (inside, stretch) = (i, *s);
+                    (inside, stretch, shown) = (i, *s, Some((d, *xy)));
                 }
             }
             if inside > 0.0 {
                 let rise = rise(inside, g.bevel, g.curve);
-                let sunk = if g.height < 0.0 { rise } else { 0.0 };
-                h.add(g.height * rise * stretch, sunk);
+                let map = shown.filter(|_| g.map).and_then(|(d, xy)| {
+                    let i = g.shapes.start;
+                    Some((d.image(i)?, d.at(&d.decal.shapes[i], xy)))
+                });
+                let (part, sunk) = match map {
+                    // The bevel only fades the border of the image.
+                    Some((image, p)) => {
+                        let v = image.height(p);
+                        (rise * v, rise * image.sunk(v, g.height > 0.0))
+                    }
+                    None => (rise, if g.height < 0.0 { rise } else { 0.0 }),
+                };
+                h.add(g.height * part * stretch, sunk);
             }
         }
     }
@@ -246,7 +262,10 @@ impl<'a> DecalRelief<'a> {
         if p.cmplt(lo).any() || p.cmpgt(hi).any() {
             return f32::NEG_INFINITY;
         }
-        -distance(&s.geom, p)
+        match d.image(i) {
+            Some(image) => -image.distance(p),
+            None => -distance(&s.geom, p),
+        }
     }
 }
 
@@ -314,7 +333,7 @@ impl<'a> HeightField<'a> {
             ev,
             ops,
             faces,
-            decals: decals.filter_map(DecalRelief::new).collect(),
+            decals: decals.filter_map(|d| DecalRelief::new(o, d)).collect(),
         }
     }
 
@@ -724,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn images_have_no_height_yet() {
+    fn an_image_without_pixels_draws_nothing() {
         let image = DecalGeom::Image {
             image: 1,
             size: Vec2::ONE,

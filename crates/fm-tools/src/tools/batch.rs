@@ -206,11 +206,12 @@ fn batch(ctx: &ToolContext, p: BatchParams) -> ToolResult<ToolOutput> {
             images.append(&mut out.images);
         }
         let after = scratch.read(&p.object, |o| {
-            Ok((o.version != base).then(|| (o.state.clone(), o.counters.clone())))
+            let changed = o.version != base;
+            Ok(changed.then(|| (o.state.clone(), o.counters.clone(), o.images.clone())))
         })?;
         let version = match after {
             None => base,
-            Some((state, counters)) => {
+            Some((state, counters, images)) => {
                 let swapped = ctx.engine.mutate(ctx, &p.object, |o| {
                     if o.version != base {
                         return Err(ToolError::new(
@@ -224,6 +225,8 @@ fn batch(ctx: &ToolContext, p: BatchParams) -> ToolResult<ToolOutput> {
                     }
                     o.state = state;
                     o.counters = counters;
+                    // The copy started with those of the object, so none is lost.
+                    o.images = images;
                     Ok(())
                 });
                 match swapped {

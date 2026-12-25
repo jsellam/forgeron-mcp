@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -71,12 +71,23 @@ Example: compare_reference {\"object\":\"chair\",\"reference\":\"refs/chair.jpg\
     )]
 }
 
-/// Resolve a readable path (project-relative unless absolute).
-fn resolve_input(ctx: &ToolContext, path: &str) -> ToolResult<std::path::PathBuf> {
+/// Resolve the path of an image to read (project-relative unless absolute). `what` names it
+/// in errors.
+pub(super) fn resolve_input(ctx: &ToolContext, path: &str, what: &str) -> ToolResult<PathBuf> {
     if path.trim().is_empty() {
-        return Err(ToolError::invalid("reference path is empty"));
+        return Err(ToolError::invalid(format!("{what} path is empty")));
     }
     let p = Path::new(path);
+    let share = matches!(
+        p.components().next(),
+        Some(Component::Prefix(x)) if matches!(x.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    );
+    if share || path.contains("://") {
+        return Err(
+            ToolError::invalid(format!("{what}: network paths are not read: {path}"))
+                .hint("copy the file into the project directory and give its path there"),
+        );
+    }
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -84,7 +95,7 @@ fn resolve_input(ctx: &ToolContext, path: &str) -> ToolResult<std::path::PathBuf
     };
     if !abs.is_file() {
         return Err(
-            ToolError::not_found(format!("reference image not found: {}", abs.display()))
+            ToolError::not_found(format!("{what} image not found: {}", abs.display()))
                 .hint("give a path relative to the project directory, or an absolute path"),
         );
     }
@@ -288,7 +299,7 @@ fn fit_json(fits: &[fm_render::fit::Fit], near: bool) -> Value {
 }
 
 fn compare_reference(ctx: &ToolContext, p: CompareParams) -> ToolResult<ToolOutput> {
-    let path = resolve_input(ctx, &p.reference)?;
+    let path = resolve_input(ctx, &p.reference, "reference")?;
     let bytes = std::fs::read(&path)
         .map_err(|e| ToolError::invalid(format!("cannot read {}: {e}", path.display())))?;
     let src = image::decode(&bytes).map_err(|e| {

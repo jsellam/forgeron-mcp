@@ -1,11 +1,13 @@
 //! Evaluation of decals: signed distances of their shapes, antialiased over the paint.
 
 use crate::color;
+use crate::image::ImageField;
 use crate::material::Surface;
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
 use fm_scene::paint::Rgba;
 use fm_scene::{MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
+use std::sync::Arc;
 
 /// Distance from `p` to the segment `a`-`b`, and where along it (0-1).
 fn segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
@@ -16,7 +18,8 @@ fn segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
 
 /// Signed distance from `p` to the outline of `g`: negative inside. Exact for polygons,
 /// first order (exact on the outline) for ellipses and tapered strokes. Colors use it as it
-/// is; relief needs [`crate::relief::ellipse_distance`].
+/// is; relief needs [`crate::relief::ellipse_distance`]. Images have theirs in their pixels,
+/// see [`Placed::image`].
 pub fn distance(g: &DecalGeom, p: Vec2) -> f32 {
     match g {
         DecalGeom::Ellipse {
@@ -52,7 +55,7 @@ pub fn distance(g: &DecalGeom, p: Vec2) -> f32 {
                 d - (w[0].z + (w[1].z - w[0].z) * t)
             })
             .fold(f32::INFINITY, f32::min),
-        // Not evaluated yet: draws nothing.
+        // Without its pixels, it draws nothing.
         DecalGeom::Image { .. } => f32::INFINITY,
     }
 }
@@ -91,16 +94,20 @@ pub(crate) struct Placed<'a> {
     hi: Vec2,
     min_facing: f32,
     mirrored: bool,
+    /// The pixels of each shape that is an image, the same for both placements.
+    images: Arc<Vec<Option<ImageField>>>,
 }
 
-/// The placements of a decal: the drawing, then its mirrored copy if it has one.
-pub(crate) fn placements(d: &Decal) -> impl Iterator<Item = Placed<'_>> {
+/// The placements of a decal of `o`: the drawing, then its mirrored copy if it has one.
+pub(crate) fn placements<'a>(o: &Object, d: &'a Decal) -> impl Iterator<Item = Placed<'a>> {
     let (mut lo, mut hi) = d.bounds();
     if d.shapes.iter().any(|s| !s.flip) {
         // Shapes that keep their side may leave the bounds of the copy.
         let m = Vec2::new(hi.x - lo.x, 0.0);
         (lo, hi) = (lo - m, hi + m);
     }
+    let images = d.shapes.iter().map(|s| ImageField::of(o, &s.geom));
+    let images = Arc::new(images.collect::<Vec<_>>());
     let place = move |to_decal: Mat4, mirrored| Placed {
         decal: d,
         to_decal,
@@ -109,11 +116,17 @@ pub(crate) fn placements(d: &Decal) -> impl Iterator<Item = Placed<'_>> {
         hi,
         min_facing: d.max_angle.to_radians().cos(),
         mirrored,
+        images: images.clone(),
     };
     std::iter::once(place(d.to_decal, false)).chain(d.mirrored.map(|m| place(m, true)))
 }
 
 impl Placed<'_> {
+    /// The pixels of shape `i`, when it is an image.
+    pub fn image(&self, i: usize) -> Option<&ImageField> {
+        self.images[i].as_ref()
+    }
+
     /// Local point `p` of a face of local normal `n`, in the drawing, and that normal there
     /// (not of unit length). `None` where the drawing does not reach: too far along its
     /// direction, more than `margin` out of its bounds, or on a face turned away.
@@ -158,7 +171,12 @@ impl Placed<'_> {
     fn coverage(&self, i: usize, p: Vec2, texel: f32) -> f32 {
         let s: &DecalShape = &self.decal.shapes[i];
         let w = s.softness.max(texel).max(1e-7);
-        let t = (0.5 - distance(&s.geom, self.at(s, p)) / w).clamp(0.0, 1.0);
+        let q = self.at(s, p);
+        let d = match self.image(i) {
+            Some(image) => image.distance(q),
+            None => distance(&s.geom, q),
+        };
+        let t = (0.5 - d / w).clamp(0.0, 1.0);
         let c = if s.softness > texel {
             t * t * (3.0 - 2.0 * t)
         } else {
@@ -193,7 +211,7 @@ pub struct Decals<'a>(Vec<Placed<'a>>);
 impl<'a> Decals<'a> {
     pub fn new(o: &'a Object, mesh: MeshId) -> Decals<'a> {
         let decals = o.state.paint.decals.iter().filter(|d| d.mesh == mesh);
-        Decals(decals.flat_map(placements).collect())
+        Decals(decals.flat_map(|d| placements(o, d)).collect())
     }
 
     pub fn is_empty(&self) -> bool {

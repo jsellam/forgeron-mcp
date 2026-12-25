@@ -321,7 +321,9 @@ outline matches from the reference's camera, and the remaining differences are d
 - **Drawings:** `paint_decal` projects ellipses, polygons and tapered strokes on a surface, whatever its
   edges: eyes, mouths, logos, numbers, dials, stripes. Order the shapes from back to front, keep a
   shape inside another with `clip`, draw a symmetric pair with `mirror` (`flip: false` on light
-  reflections). Give the node more pixels first: `pack_uvs {"weights":{"head":3}}`, after the last
+  reflections). A shape can also be a black and white picture, such as a logo drawn elsewhere:
+  `{"image":{"path":"refs/logo.png","size":[0.2,0.1]},"fill":"#202028"}`. White is the shape, or the opaque part of a
+  picture with transparency; the result says how much of it is inside, so set `invert` if it is the wrong part. Give the node more pixels first: `pack_uvs {"weights":{"head":3}}`, after the last
   `unwrap`. Calling it again with the same `name` replaces the drawing (another expression, another number).
 - **Share the texels out, last:** once painted, `pack_uvs {"detail":1}` shrinks the plain islands in favor of
   the drawn ones; add `weights` for the parts seen up close. For a symmetric asset, model, unwrap, paint and pack one half,
@@ -345,6 +347,10 @@ outline matches from the reference's camera, and the remaining differences are d
   - Drawings: `height` on the shapes of `paint_decal`, above 0 to raise and below to engrave. `bevel` is the width of
     the slope and runs from the outline inward, along `bevel_curve`: `circ_out` with a `bevel` of half the diameter
     makes a domed rivet.
+  - Pictures: an `image` shape with a `height` engraves or raises a logo like any other shape:
+    `paint_decal {"node":"plate","name":"logo","at":{"face":2},"shapes":[{"image":{"path":"refs/logo.png","size":[0.2,0.1]},"height":-0.002,"bevel":0.001}]}`.
+    With `"mode":"height"` it is a height map (coins, carvings, worn stone): mid-grey stays flat, white goes up by
+    `height` and black down. Prefer a 16-bit PNG; with 8 bits, raise `smooth` if gentle slopes show terraces.
   - Heights add up: a plate drawn over planks still shows their joints. Give the plate its own faces or geometry, or
     paint those faces with a plain color first. Likewise, two engraved strokes are twice as deep where they cross.
   - Put UV seams on hard edges (`mark_seams`), never across a smooth surface with relief.

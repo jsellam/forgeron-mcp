@@ -14,6 +14,7 @@ pub mod detail;
 pub mod edges;
 pub mod finish;
 pub mod generators;
+pub mod image;
 pub mod issues;
 pub mod maps;
 pub mod material;

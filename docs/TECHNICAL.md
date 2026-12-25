@@ -197,11 +197,22 @@ The GLB then also holds what the object uses of a normal map (relief of patterns
 
 | Warning | When | Tools |
 |---|---|---|
-| Relief too fine | a line or joint under 3 texels, a bevel or rounded edge under 2; names the resolution that is enough, and the `pack_uvs` weight when other nodes can give up texels | `set_finish`, `paint_material`, `paint_decal`, `bake_texture` |
+| Relief too fine | a line or joint under 3 texels, a bevel or rounded edge under 2, a pixel of a height map under 1; names the resolution that is enough, and the `pack_uvs` weight when other nodes can give up texels | `set_finish`, `paint_material`, `paint_decal`, `bake_texture` |
 | Mirrored nodes | relief on a node with a negative scale: some viewers show it inverted | `bake_texture`, `export_glb`, `export_scene_glb` |
 | Uneven scale | relief on a node whose largest world scale is over 1.05 times its smallest: it looks too steep or too flat | `bake_texture`, `export_glb`, `export_scene_glb` |
 
 The last two give the calls that apply the scale of one node to its mesh and keep its place, its pivot and its drawings; bake again for the next node.
+
+**Images.** `paint_decal` draws a PNG or JPEG file as a shape or as a height map:
+
+```text
+paint_decal {"object":"house","name":"sign","at":{"point":[0,1.5,2],"normal":[0,0,1]},
+             "shapes":[{"image":{"path":"refs/logo.png","size":[0.4,0.2]},"fill":"#202028","height":-0.004}]}
+paint_decal {"object":"house","name":"carving","at":{"point":[1,1.5,2],"normal":[0,0,1]},
+             "shapes":[{"image":{"path":"refs/carving.png","size":[0.5,0.5],"mode":"height"},"height":0.01}]}
+```
+
+The pixels are copied into the object and saved in its `.mfo` as a grayscale PNG of at most 1024 px on a side, 16 bits when the file has 16: about 30 KB for a logo, 2 MB at most. The file is not read again.
 
 ## Conventions
 

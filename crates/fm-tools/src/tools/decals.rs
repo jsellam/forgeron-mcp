@@ -3,12 +3,14 @@
 use super::common::*;
 use super::finish::{SurfaceParam, check_range, fine_warnings, names_warning, unused_fields};
 use super::paint::{check_positive, check_unit, parse_color, require_texture};
+use super::reference::resolve_input;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_paint::DrawnPart;
-use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
+use fm_paint::image::{ImageField, SourcePixels, stored_png};
+use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, ImageMode};
 use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
 use glam::{Mat4, Vec2, Vec3};
@@ -21,6 +23,8 @@ const MAX_POINTS: usize = 128;
 const MAX_DECALS: usize = 256;
 /// Segments per span of a smoothed line.
 const SMOOTH_STEPS: usize = 8;
+/// Largest blur of a height map, in pixels.
+const MAX_SMOOTH: f32 = 32.0;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +66,24 @@ pub struct StrokeParam {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImageParam {
+    /// PNG or JPEG file, relative to the project directory or absolute, up to 8192 px on a side (reduced to 1024). It is copied into the object: the file is not needed afterwards.
+    pub path: String,
+    /// Full width and height in meters, centered on the anchor. Keep the proportions of the image, unless it has to be stretched.
+    pub size: [f32; 2],
+    /// "mask" (default): a black and white shape. White is the shape, or the opaque part of an image with transparency. "height": a height map. Mid-grey (128, or 32768 with 16 bits) and transparent are the surface, white is the shape's `height`, black the opposite; `bevel` only fades the border of the image, and `fill` and the material cover its whole rectangle.
+    #[serde(default)]
+    pub mode: ImageMode,
+    /// Swap the shape and what is around it (mode "mask"), or up and down (mode "height"). Default false.
+    #[serde(default)]
+    pub invert: bool,
+    /// Mode "height" only: Gaussian blur in pixels, 0-32, against the steps of 8-bit images (default 1 for 8 bits, 0 for 16). Raise it when a gentle slope shows terraces.
+    #[serde(default)]
+    pub smooth: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FillParam {
     /// "#RRGGBB" or "#RRGGBBAA".
@@ -78,7 +100,7 @@ pub enum FillParam {
     Radial { radial: Vec<String> },
 }
 
-/// One shape of the drawing: exactly one of ellipse, polygon or stroke, with at least one of a `fill`, a `height` and material fields (metallic, roughness, emissive). Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
+/// One shape of the drawing: exactly one of ellipse, polygon, stroke or image, with at least one of a `fill`, a `height` and material fields (metallic, roughness, emissive). Coordinates are meters in the drawing's plane, x right and y up as when looking at the surface, from the anchor.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShapeParam {
@@ -88,6 +110,9 @@ pub struct ShapeParam {
     pub polygon: Option<PolygonParam>,
     #[serde(default)]
     pub stroke: Option<StrokeParam>,
+    /// A picture as a shape or as a height map: {"path":"refs/logo.png","size":[0.2,0.1]}.
+    #[serde(default)]
+    pub image: Option<ImageParam>,
     /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}. Leave it out to change only the relief or the material.
     #[serde(default)]
     pub fill: Option<FillParam>,
@@ -218,10 +243,11 @@ pub fn tools() -> Vec<ToolSpec> {
             "paint",
             Mutate,
             Object,
-            "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and \
-brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
+            "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, \
+brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
 Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. \
-With maps=\"pbr\" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. Small drawings need pixels: \
+With maps=\"pbr\" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. \
+An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: \
 the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. \
 Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\"at\":{\"point\":[0,1.2,0.1],\"normal\":[0,0,1]},\
 \"shapes\":[{\"id\":\"disc\",\"ellipse\":{\"size\":[0.3,0.3]},\"fill\":\"#F5F0E0\"},\
@@ -233,7 +259,7 @@ Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\
             "paint",
             Read,
             Object,
-            "List the drawings of an object: name, node, size in meters and in texels, number of shapes, and what they set (`has`: color, material, relief). \
+            "List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), and which ones are images. \
 Example: list_decals {\"object\":\"clock\"}",
             list_decals,
         ),
@@ -299,8 +325,8 @@ fn points(v: &[[f32; 2]], min: usize, what: &str) -> ToolResult<Vec<Vec2>> {
 }
 
 fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
-    match (&s.ellipse, &s.polygon, &s.stroke) {
-        (Some(e), None, None) => {
+    match (&s.ellipse, &s.polygon, &s.stroke, &s.image) {
+        (Some(e), None, None, None) => {
             for v in e.size {
                 check_positive(v, &format!("{what}: size"))?;
             }
@@ -316,7 +342,7 @@ fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
                 rotation: e.rotation_deg.to_radians(),
             })
         }
-        (None, Some(g), None) => {
+        (None, Some(g), None, None) => {
             let mut pts = points(&g.points, 3, what)?;
             if g.smooth {
                 let p: Vec<Vec3> = pts.iter().map(|p| p.extend(0.0)).collect();
@@ -324,7 +350,7 @@ fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
             }
             Ok(DecalGeom::Polygon { points: pts })
         }
-        (None, None, Some(k)) => {
+        (None, None, Some(k), None) => {
             let pts = points(&k.points, 2, what)?;
             let widths = match (&k.width, &k.widths) {
                 (Some(w), None) => vec![*w; pts.len()],
@@ -351,8 +377,27 @@ fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
             }
             Ok(DecalGeom::Stroke { points: p })
         }
+        (None, None, None, Some(i)) => {
+            for v in i.size {
+                check_positive(v, &format!("{what}: size"))?;
+            }
+            let smooth = check_range(i.smooth, &format!("{what}: smooth"), 0.0, MAX_SMOOTH, false)?;
+            if smooth.is_some() && i.mode == ImageMode::Mask {
+                return Err(ToolError::invalid(format!(
+                    "{what}: smooth has no effect on a mask: it blurs the heights of mode \"height\""
+                )));
+            }
+            // What depends on the file comes with it, in `read_images`.
+            Ok(DecalGeom::Image {
+                image: 0,
+                size: Vec2::from(i.size),
+                mode: i.mode,
+                invert: i.invert,
+                smooth: smooth.unwrap_or(0.0),
+            })
+        }
         _ => Err(ToolError::invalid(format!(
-            "{what}: give exactly one of ellipse, polygon or stroke"
+            "{what}: give exactly one of ellipse, polygon, stroke or image"
         ))),
     }
 }
@@ -473,6 +518,13 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
         }
         let surface = material(s, &what)?;
         let (height, bevel, bevel_curve) = relief(s, &what)?;
+        if matches!(geom, DecalGeom::Image { mode, .. } if mode == ImageMode::Height)
+            && height == 0.0
+        {
+            return Err(ToolError::invalid(format!(
+                "{what}: an image with mode \"height\" needs `height` (not 0): it is the amplitude, how far white stands out and black goes down"
+            )));
+        }
         if s.fill.is_none() && height == 0.0 && surface.is_empty() {
             return Err(ToolError::invalid(format!(
                 "{what}: nothing to draw: give fill, height (not 0), metallic, roughness or emissive (with an optional emissive_strength)"
@@ -492,6 +544,41 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
             bevel_curve,
             surface,
         });
+    }
+    Ok(out)
+}
+
+/// Read the image files of `shapes`, made from `params`. Returns the index of each shape that
+/// shows one, with the PNG to keep in the object.
+fn read_images(
+    ctx: &ToolContext,
+    params: &[ShapeParam],
+    shapes: &mut [DecalShape],
+) -> ToolResult<Vec<(usize, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for (i, (p, s)) in params.iter().zip(shapes).enumerate() {
+        let (Some(p), DecalGeom::Image { mode, smooth, .. }) = (&p.image, &mut s.geom) else {
+            continue;
+        };
+        let path = resolve_input(ctx, &p.path, &format!("shape {i}: image"))?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            ToolError::invalid(format!("shape {i}: cannot read {}: {e}", path.display()))
+        })?;
+        let g = fm_render::image::decode_gray16(&bytes).map_err(|e| {
+            ToolError::invalid(format!("shape {i}: cannot decode {}: {e}", path.display()))
+                .hint("use a PNG or JPEG file")
+        })?;
+        if p.smooth.is_none() && *mode == ImageMode::Height && !g.sixteen {
+            *smooth = 1.0;
+        }
+        let pixels = SourcePixels {
+            w: g.w,
+            h: g.h,
+            v: &g.v,
+            alpha: g.alpha.as_deref(),
+            sixteen: g.sixteen,
+        };
+        out.push((i, stored_png(&pixels, *mode)));
     }
     Ok(out)
 }
@@ -714,18 +801,83 @@ fn describe(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Option<f32> {
 }
 
 /// Width in texels of the thinnest of `shapes`.
-fn thinnest<'a>(shapes: impl Iterator<Item = &'a DecalShape>, texel: f32) -> Option<f32> {
+fn thinnest<'a>(
+    o: &Object,
+    shapes: impl Iterator<Item = &'a DecalShape>,
+    texel: f32,
+) -> Option<f32> {
     shapes
-        .map(|s| match &s.geom {
+        .filter_map(|s| match &s.geom {
             DecalGeom::Stroke { points } => {
-                points.iter().map(|p| p.z).fold(0.0, f32::max) * 2.0 / texel
+                Some(points.iter().map(|p| p.z).fold(0.0, f32::max) * 2.0 / texel)
+            }
+            // An empty one is reported as such.
+            g @ DecalGeom::Image { .. } => {
+                let width = ImageField::of(o, g)?.thickness();
+                (width > 0.0).then_some(width / texel)
             }
             g => {
                 let (a, b) = g.bounds();
-                (b - a).min_element() / texel
+                Some((b - a).min_element() / texel)
             }
         })
         .reduce(f32::min)
+}
+
+/// The shapes of a drawing that are images: index, mode and size.
+fn images(d: &Decal) -> Vec<Value> {
+    let shapes = d.shapes.iter().enumerate();
+    shapes
+        .filter_map(|(i, s)| match s.geom {
+            DecalGeom::Image { mode, size, .. } => Some(json!({
+                "shape": i,
+                "mode": match mode {
+                    ImageMode::Mask => "mask",
+                    ImageMode::Height => "height",
+                },
+                "size": [round(size.x, 1e4), round(size.y, 1e4)],
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Percentage of an image that its shape covers. Only an empty image gives 0, and only a full
+/// one 100.
+fn covered_pct(image: &ImageField) -> f64 {
+    match image.covered() {
+        0.0 => 0.0,
+        1.0 => 100.0,
+        c => round(c * 100.0, 10.0).clamp(0.1, 99.9),
+    }
+}
+
+/// Tell how much of each image of `d` is drawn. Returns warnings for the masks that are empty
+/// or full.
+fn describe_images(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Vec<String> {
+    let mut list = images(d);
+    let mut warnings = Vec::new();
+    for entry in &mut list {
+        let i = entry["shape"].as_u64().unwrap() as usize;
+        let Some(image) = ImageField::of(o, &d.shapes[i].geom) else {
+            continue;
+        };
+        let covered = covered_pct(&image);
+        entry["covered_pct"] = json!(covered);
+        let problem = match covered {
+            _ if image.mode() == ImageMode::Height => continue,
+            0.0 => "nothing of the image is inside the shape, so it draws nothing",
+            100.0 => "the whole image is inside the shape, so it draws a plain rectangle",
+            _ => continue,
+        };
+        warnings.push(format!(
+            "shape {i}: {problem}: white, or the opaque part of an image with transparency, is the shape; `invert` swaps it with the rest"
+        ));
+    }
+    if !list.is_empty() {
+        m.insert("images".into(), json!(list));
+    }
+    warnings
 }
 
 /// What the shapes of a drawing set.
@@ -743,12 +895,13 @@ fn contents(d: &Decal) -> Vec<&'static str> {
 
 fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput> {
     validate_name("decal", &p.name)?;
-    let shapes = build_shapes(&p.shapes)?;
+    let mut shapes = build_shapes(&p.shapes)?;
     let depth = p.depth.map(|d| check_positive(d, "depth")).transpose()?;
     let max_angle = p.max_angle_deg.unwrap_or(80.0);
     if !(1.0..=90.0).contains(&max_angle) {
         return Err(ToolError::invalid("max_angle_deg must be between 1 and 90"));
     }
+    let pictures = read_images(ctx, &p.shapes, &mut shapes)?;
     let ((name, out), version) = ctx.engine.mutate(ctx, &p.object, |o| {
         require_texture(o, "paint_decal")?;
         let id = o.resolve_node(p.node.as_deref())?;
@@ -776,7 +929,7 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
             mirrored,
             depth: 0.0,
             max_angle,
-            shapes: shapes.clone(),
+            shapes,
         };
         let (lo, hi) = d.bounds();
         d.depth = depth.unwrap_or((hi - lo).max_element());
@@ -795,20 +948,29 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         if out.contains_key("faces_without_uvs") {
             warnings.push("some faces under the drawing have no UVs: unwrap again".to_string());
         }
-        let decals = &mut o.state.paint.decals;
+        let decals = o.state.paint.decals.iter();
         let old = decals
-            .iter()
+            .clone()
             .position(|x| x.mesh == mid && x.name == p.name);
         out.insert("replaced".into(), json!(old.is_some()));
-        match old {
-            Some(i) => decals[i] = d,
-            None if decals.len() >= MAX_DECALS => {
-                return Err(ToolError::invalid(format!(
-                    "an object holds at most {MAX_DECALS} decals"
-                ))
-                .hint("draw several shapes in one decal, or remove some with remove_decal"));
+        if old.is_none() && decals.len() >= MAX_DECALS {
+            return Err(ToolError::invalid(format!(
+                "an object holds at most {MAX_DECALS} decals"
+            ))
+            .hint("draw several shapes in one decal, or remove some with remove_decal"));
+        }
+        // Nothing fails from here on, so no image is added in vain.
+        for (i, png) in pictures {
+            let key = o.add_image(png);
+            if let DecalGeom::Image { image, .. } = &mut d.shapes[i].geom {
+                *image = key;
             }
-            None => decals.push(d),
+        }
+        warnings.extend(describe_images(o, &d, &mut out));
+        let decals = &mut o.state.paint.decals;
+        match old {
+            Some(i) => decals[i] = d.clone(),
+            None => decals.push(d.clone()),
         }
         // Of this drawing only: an object can have many.
         let mut fine = fm_paint::relief_issues(o).fine;
@@ -818,15 +980,16 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         });
         // A line whose relief is reported as too fine needs no second warning.
         let reported = |part| fine.iter().any(|f| f.drawing.as_ref().unwrap().1 == part);
-        let others = shapes.iter().filter(|s| {
+        let others = d.shapes.iter().filter(|s| {
             let part = match &s.geom {
                 DecalGeom::Stroke { .. } => DrawnPart::Line,
                 DecalGeom::Ellipse { .. } => DrawnPart::Ellipse,
+                DecalGeom::Image { mode, .. } if *mode == ImageMode::Mask => DrawnPart::Image,
                 DecalGeom::Polygon { .. } | DecalGeom::Image { .. } => return true,
             };
             s.height == 0.0 || !reported(part)
         });
-        let thin = texel.and_then(|t| thinnest(others, t));
+        let thin = texel.and_then(|t| thinnest(o, others, t));
         if let Some(t) = thin.filter(|t| *t < 2.0) {
             warnings.push(format!(
                 "the thinnest shape is {t:.1} texels wide and will look blurred: raise this node's density with pack_uvs `weights`, or the resolution"
@@ -878,6 +1041,10 @@ fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput>
                 m.insert("nodes".into(), json!(nodes));
                 describe(o, d, &mut m);
                 m.insert("has".into(), json!(contents(d)));
+                let images = images(d);
+                if !images.is_empty() {
+                    m.insert("images".into(), json!(images));
+                }
                 Value::Object(m)
             })
             .collect();
