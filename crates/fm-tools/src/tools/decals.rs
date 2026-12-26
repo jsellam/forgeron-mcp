@@ -3,13 +3,13 @@
 use super::common::*;
 use super::finish::{SurfaceParam, check_range, fine_warnings, names_warning, unused_fields};
 use super::paint::{check_positive, check_unit, parse_color, require_texture};
-use super::reference::resolve_input;
+use super::reference::read_input;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_paint::DrawnPart;
-use fm_paint::image::{ImageField, SourcePixels, stored_png};
+use fm_paint::image::{ImageField, MAX_SMOOTH, SourcePixels, stored_png};
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, ImageMode};
 use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
@@ -23,8 +23,6 @@ const MAX_POINTS: usize = 128;
 const MAX_DECALS: usize = 256;
 /// Segments per span of a smoothed line.
 const SMOOTH_STEPS: usize = 8;
-/// Largest blur of a height map, in pixels.
-const MAX_SMOOTH: f32 = 32.0;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +66,7 @@ pub struct StrokeParam {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageParam {
-    /// PNG or JPEG file, relative to the project directory or absolute, up to 8192 px on a side (reduced to 1024). It is copied into the object: the file is not needed afterwards.
+    /// PNG or JPEG file, relative to the project directory or absolute, up to 8192 px on a side (reduced to 1024) and 64 MB. It is copied into the object: the file is not needed afterwards.
     pub path: String,
     /// Full width and height in meters, centered on the anchor. Keep the proportions of the image, unless it has to be stretched.
     pub size: [f32; 2],
@@ -560,10 +558,7 @@ fn read_images(
         let (Some(p), DecalGeom::Image { mode, smooth, .. }) = (&p.image, &mut s.geom) else {
             continue;
         };
-        let path = resolve_input(ctx, &p.path, &format!("shape {i}: image"))?;
-        let bytes = std::fs::read(&path).map_err(|e| {
-            ToolError::invalid(format!("shape {i}: cannot read {}: {e}", path.display()))
-        })?;
+        let (path, bytes) = read_input(ctx, &p.path, &format!("shape {i}: image"))?;
         let g = fm_render::image::decode_gray16(&bytes).map_err(|e| {
             ToolError::invalid(format!("shape {i}: cannot decode {}: {e}", path.display()))
                 .hint("use a PNG or JPEG file")
@@ -824,22 +819,19 @@ fn thinnest<'a>(
         .reduce(f32::min)
 }
 
-/// The shapes of a drawing that are images: index, mode and size.
-fn images(d: &Decal) -> Vec<Value> {
-    let shapes = d.shapes.iter().enumerate();
-    shapes
-        .filter_map(|(i, s)| match s.geom {
-            DecalGeom::Image { mode, size, .. } => Some(json!({
-                "shape": i,
-                "mode": match mode {
-                    ImageMode::Mask => "mask",
-                    ImageMode::Height => "height",
-                },
-                "size": [round(size.x, 1e4), round(size.y, 1e4)],
-            })),
-            _ => None,
-        })
-        .collect()
+/// Index, mode and size of shape `i` of a drawing, when it is an image.
+fn describe_image(i: usize, s: &DecalShape) -> Option<Value> {
+    let DecalGeom::Image { mode, size, .. } = s.geom else {
+        return None;
+    };
+    Some(json!({
+        "shape": i,
+        "mode": match mode {
+            ImageMode::Mask => "mask",
+            ImageMode::Height => "height",
+        },
+        "size": [round(size.x, 1e4), round(size.y, 1e4)],
+    }))
 }
 
 /// Percentage of an image that its shape covers. Only an empty image gives 0, and only a full
@@ -855,15 +847,16 @@ fn covered_pct(image: &ImageField) -> f64 {
 /// Tell how much of each image of `d` is drawn. Returns warnings for the masks that are empty
 /// or full.
 fn describe_images(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Vec<String> {
-    let mut list = images(d);
+    let mut list = Vec::new();
     let mut warnings = Vec::new();
-    for entry in &mut list {
-        let i = entry["shape"].as_u64().unwrap() as usize;
-        let Some(image) = ImageField::of(o, &d.shapes[i].geom) else {
+    for (i, s) in d.shapes.iter().enumerate() {
+        let (Some(mut entry), Some(image)) = (describe_image(i, s), ImageField::of(o, &s.geom))
+        else {
             continue;
         };
         let covered = covered_pct(&image);
         entry["covered_pct"] = json!(covered);
+        list.push(entry);
         let problem = match covered {
             _ if image.mode() == ImageMode::Height => continue,
             0.0 => "nothing of the image is inside the shape, so it draws nothing",
@@ -1041,7 +1034,8 @@ fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput>
                 m.insert("nodes".into(), json!(nodes));
                 describe(o, d, &mut m);
                 m.insert("has".into(), json!(contents(d)));
-                let images = images(d);
+                let shapes = d.shapes.iter().enumerate();
+                let images: Vec<Value> = shapes.filter_map(|(i, s)| describe_image(i, s)).collect();
                 if !images.is_empty() {
                     m.insert("images".into(), json!(images));
                 }

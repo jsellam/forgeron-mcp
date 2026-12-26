@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -71,9 +72,45 @@ Example: compare_reference {\"object\":\"chair\",\"reference\":\"refs/chair.jpg\
     )]
 }
 
-/// Resolve the path of an image to read (project-relative unless absolute). `what` names it
-/// in errors.
-pub(super) fn resolve_input(ctx: &ToolContext, path: &str, what: &str) -> ToolResult<PathBuf> {
+/// Largest image file that is read.
+const MAX_FILE: u64 = 64 << 20;
+
+/// Read an image file: its path, resolved, and its bytes. `what` names it in errors.
+pub(super) fn read_input(
+    ctx: &ToolContext,
+    path: &str,
+    what: &str,
+) -> ToolResult<(PathBuf, Vec<u8>)> {
+    let path = resolve_input(ctx, path, what)?;
+    let failed = |e: std::io::Error| {
+        ToolError::invalid(format!("{what}: cannot read {}: {e}", path.display()))
+    };
+    let too_large = || {
+        ToolError::invalid(format!(
+            "{what}: {} is too large: image files are at most {} MB",
+            path.display(),
+            MAX_FILE >> 20
+        ))
+        .hint("make the image smaller, or save it with more compression")
+    };
+    let file = std::fs::File::open(&path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.len() > MAX_FILE {
+        return Err(too_large());
+    }
+    // It may still grow while it is read.
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(too_large());
+    }
+    Ok((path, bytes))
+}
+
+/// Resolve the path of an image to read (project-relative unless absolute), which must be a
+/// regular file: reading a device or a pipe may never end.
+fn resolve_input(ctx: &ToolContext, path: &str, what: &str) -> ToolResult<PathBuf> {
     if path.trim().is_empty() {
         return Err(ToolError::invalid(format!("{what} path is empty")));
     }
@@ -93,6 +130,13 @@ pub(super) fn resolve_input(ctx: &ToolContext, path: &str, what: &str) -> ToolRe
     } else {
         ctx.engine.project_dir().join(p)
     };
+    if abs.exists() && !abs.is_file() {
+        return Err(ToolError::not_found(format!(
+            "{what}: {} is not a regular file",
+            abs.display()
+        ))
+        .hint("give the path of a PNG or JPEG file"));
+    }
     if !abs.is_file() {
         return Err(
             ToolError::not_found(format!("{what} image not found: {}", abs.display()))
@@ -299,9 +343,7 @@ fn fit_json(fits: &[fm_render::fit::Fit], near: bool) -> Value {
 }
 
 fn compare_reference(ctx: &ToolContext, p: CompareParams) -> ToolResult<ToolOutput> {
-    let path = resolve_input(ctx, &p.reference, "reference")?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ToolError::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let (path, bytes) = read_input(ctx, &p.reference, "reference")?;
     let src = image::decode(&bytes).map_err(|e| {
         ToolError::invalid(format!("cannot decode {}: {e}", path.display()))
             .hint("use a PNG or JPEG file")

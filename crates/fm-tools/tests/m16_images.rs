@@ -860,6 +860,50 @@ fn bad_images_are_refused() {
 }
 
 #[test]
+fn only_files_of_a_reasonable_size_are_read() {
+    let p = Plate::new("size", "pbr");
+    let sparse = |name: &str, len: u64| {
+        let f = std::fs::File::create(p.path(name)).unwrap();
+        f.set_len(len).unwrap();
+    };
+    let limit = 64 << 20;
+    sparse("large.png", limit + 1);
+    // Read, and then refused for what it holds.
+    sparse("limit.png", limit);
+    let decal = |file: &str| {
+        let red = json!({"fill": "#FF0000"});
+        p.refused(image(file, [0.5, 0.5], json!({}), red))
+    };
+    let compare = |file: &str| {
+        let args = json!({"object": "plate", "reference": file});
+        p.0.err("compare_reference", args)
+    };
+    for e in [decal("large.png"), compare("large.png")] {
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(
+            e.message.contains("large.png") && e.message.contains("at most 64 MB"),
+            "{}",
+            e.message
+        );
+    }
+    for e in [decal("limit.png"), compare("limit.png")] {
+        assert!(e.message.contains("not a PNG or JPEG"), "{}", e.message);
+    }
+    // A device never ends, whatever size it tells.
+    #[cfg(unix)]
+    for e in [decal("/dev/zero"), compare("/dev/zero")] {
+        assert!(
+            e.message.contains("/dev/zero is not a regular file"),
+            "{}",
+            e.message
+        );
+    }
+    for name in ["large.png", "limit.png"] {
+        std::fs::remove_file(p.path(name)).unwrap();
+    }
+}
+
+#[test]
 fn odd_masks_do_not_crash() {
     let p = Plate::new("odd", "pbr");
     p.file("dot.png", &gray(1, 1, |_, _| 1.0));
@@ -1048,9 +1092,23 @@ fn too_fine_images_are_reported() {
 }
 
 #[test]
-fn a_batch_that_fails_keeps_no_image() {
+fn a_batch_only_adds_images_when_it_succeeds() {
     let p = Plate::new("batch", "pbr");
     p.file("disc.png", &gray(16, 16, |x, y| disc(16, x, y)));
+    // One image on show, and one that only undo can bring back.
+    for (file, level) in [("undone.png", 0.6), ("shown.png", 1.0)] {
+        p.file(file, &gray(16, 16, |x, _| level * (x % 2) as f32));
+        let mut args = Plate::args(json!([image(
+            file,
+            [0.5, 0.5],
+            json!({}),
+            json!({"height": 0.01})
+        )]));
+        args["name"] = json!("first");
+        p.0.call("paint_decal", args);
+    }
+    let kept = p.read(|o| o.images.clone());
+    assert_eq!(kept.len(), 2);
     let mut args = Plate::args(json!([image(
         "disc.png",
         [0.5, 0.5],
@@ -1058,8 +1116,14 @@ fn a_batch_that_fails_keeps_no_image() {
         json!({"fill": "#FF0000"})
     )]));
     args.as_object_mut().unwrap().remove("object");
-    let calls = json!([{"tool": "paint_decal", "args": args},
-                       {"tool": "remove_decal", "args": {"name": "nothing"}}]);
-    p.0.err("batch", json!({"object": "plate", "calls": calls}));
-    assert_eq!(p.read(|o| o.images.len()), 0);
+    let draw = json!({"tool": "paint_decal", "args": args});
+    let fails = json!({"tool": "remove_decal", "args": {"name": "nothing"}});
+    p.0.err("batch", json!({"object": "plate", "calls": [draw, fails]}));
+    assert_eq!(p.read(|o| o.images.clone()), kept);
+    p.0.call("batch", json!({"object": "plate", "calls": [draw]}));
+    let after = p.read(|o| o.images.clone());
+    assert_eq!(after.len(), 3);
+    for (key, image) in &kept {
+        assert_eq!(after.get(key), Some(image));
+    }
 }

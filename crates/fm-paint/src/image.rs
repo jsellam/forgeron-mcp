@@ -9,6 +9,8 @@ use std::sync::{Arc, OnceLock};
 
 /// Longest side of the images kept in an object, in pixels. Larger ones are reduced.
 pub const MAX_IMAGE_SIDE: u32 = 1024;
+/// Largest blur of a height map, in pixels.
+pub const MAX_SMOOTH: f32 = 32.0;
 /// Mid-grey, where a height map does not move the surface, in 8 and 16 bits.
 const MIDDLE: (u16, u16) = (128, 32768);
 /// Heights this close to mid-grey count as neutral: one level of 8 bits.
@@ -321,7 +323,8 @@ pub struct ImageField {
 
 impl ImageField {
     /// The image that a shape of `o` shows. `None` when it is not an image, or when its
-    /// pixels cannot be read: it then draws nothing.
+    /// pixels or its size, which may come from a damaged file, make no sense: it then draws
+    /// nothing.
     pub fn of(o: &Object, g: &DecalGeom) -> Option<ImageField> {
         let DecalGeom::Image {
             image,
@@ -333,6 +336,9 @@ impl ImageField {
         else {
             return None;
         };
+        if !(size.is_finite() && size.min_element() > 0.0) {
+            return None;
+        }
         let samples = samples(o.images.get(&image)?)?;
         let sides = (samples.w as usize, samples.h as usize);
         let pixel = size / Vec2::new(samples.w as f32, samples.h as f32);
@@ -507,12 +513,14 @@ impl ImageField {
 }
 
 /// Gaussian blur of an image `w` pixels wide, of standard deviation `radius` in pixels. Out
-/// of the image, its border goes on.
+/// of the image, its border goes on. The radius may come from a damaged file, and memory is
+/// allocated for it: it is at most [`MAX_SMOOTH`], and 0 when it is negative or not finite.
 fn blur(v: Vec<f32>, w: usize, radius: f32) -> Vec<f32> {
-    let reach = (radius * 3.0).ceil() as usize;
-    if radius <= 0.0 || reach == 0 {
+    if !(radius.is_finite() && radius > 0.0) {
         return v;
     }
+    let radius = radius.min(MAX_SMOOTH);
+    let reach = (radius * 3.0).ceil() as usize;
     let weights: Vec<f32> = (0..=reach)
         .map(|i| (-0.5 * (i as f32 / radius).powi(2)).exp())
         .collect();
@@ -705,6 +713,48 @@ mod tests {
         let (o, g) = object(good, ImageMode::Mask, Vec2::ONE, 0.0);
         assert!(ImageField::of(&o, &g).is_some());
         assert!(ImageField::of(&Object::new("other").unwrap(), &g).is_none());
+    }
+
+    /// A height map with a step in the middle, 8 px wide.
+    fn step(size: Vec2, smooth: f32) -> (Object, DecalGeom) {
+        let v = image(8, 8, |x, _| (x >= 4) as u8 as f32);
+        object(png_of(8, 8, &v), ImageMode::Height, size, smooth)
+    }
+
+    #[test]
+    fn a_blur_from_a_file_is_bounded() {
+        let heights = |smooth: f32| {
+            let (o, g) = step(Vec2::ONE, smooth);
+            let field = ImageField::of(&o, &g).unwrap();
+            [-0.45, -0.1, 0.1, 0.45].map(|x| field.height(Vec2::new(x, 0.0)))
+        };
+        // What is not a radius does not blur.
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0] {
+            assert_eq!(heights(bad), heights(0.0), "{bad}");
+        }
+        assert_ne!(heights(0.0), heights(MAX_SMOOTH));
+        // Too large: the largest that the tool takes.
+        for large in [33.0, 1e9, 1e13, f32::MAX] {
+            assert_eq!(heights(large), heights(MAX_SMOOTH), "{large}");
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_size_draws_nothing() {
+        for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for size in [Vec2::new(bad, 1.0), Vec2::new(1.0, bad), Vec2::splat(bad)] {
+                let (o, g) = step(size, 1.0);
+                assert!(ImageField::of(&o, &g).is_none(), "{size}");
+            }
+        }
+        for side in [f32::MIN_POSITIVE, 1.0, f32::MAX] {
+            let (o, g) = step(Vec2::new(side, 1.0), 1.0);
+            let field = ImageField::of(&o, &g).unwrap();
+            for x in [-1.0, 0.0, 0.1] {
+                let p = Vec2::new(x, 0.2);
+                assert!(field.height(p).is_finite() && field.distance(p).is_finite());
+            }
+        }
     }
 
     #[test]
