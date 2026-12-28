@@ -1061,16 +1061,16 @@ No parameters.
 
 ### paint_material
 
-*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
+*mutates*. Texture mode: one-call material: a pattern or color ramp plus matching finishes (painted edges, creases, AO, variation; with maps="pbr" also metal, roughness, relief, wear and rounded edges). Presets: wood_planks (staggered boards), stone_bricks (cut blocks, wide joints), rough_stone (uneven rock), roof_tiles (rows of clay tiles), painted_metal (satin paint, chipped to steel on the edges), fabric (matte streaked cloth); and made for maps="pbr" (set_paint_mode): bare_metal (clean satin steel), worn_metal (dull patchy steel, polished edges), varnished_wood (glossy, fine figure along x), plastic (smooth, one color). `base` recolors it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
 | `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
-| `preset` | string | yes |  | wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal or fabric. |
+| `preset` | string | yes |  | wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric; made for maps="pbr": bare_metal, worn_metal, varnished_wood, plastic. |
 | `base` | string |  |  | Main color; the preset derives its shades from it (default: the preset's own). |
-| `scale` | number |  |  | Multiplier of every size in the preset (planks, bricks, edge width, AO radius; default 1). |
+| `scale` | number |  |  | Multiplier of every length in the preset (planks, bricks, edge width, AO radius, relief, rounding; default 1). |
 | `seed` | integer |  | `0` |  |
 
 ### set_finish

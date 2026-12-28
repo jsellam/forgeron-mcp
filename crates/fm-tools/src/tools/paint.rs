@@ -210,12 +210,12 @@ pub struct PaintMaterialParams {
     #[serde(default)]
     pub node: Option<String>,
     pub selector: Selector,
-    /// wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal or fabric.
+    /// wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric; made for maps="pbr": bare_metal, worn_metal, varnished_wood, plastic.
     pub preset: String,
     /// Main color; the preset derives its shades from it (default: the preset's own).
     #[serde(default)]
     pub base: Option<String>,
-    /// Multiplier of every size in the preset (planks, bricks, edge width, AO radius; default 1).
+    /// Multiplier of every length in the preset (planks, bricks, edge width, AO radius, relief, rounding; default 1).
     #[serde(default)]
     pub scale: Option<f32>,
     #[serde(default)]
@@ -360,9 +360,11 @@ space=\"world\". Example: paint_pattern {\"object\":\"crate\",\"selector\":{\"al
             "paint",
             Mutate,
             Object,
-            "Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, \
-creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors \
-it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
+            "Texture mode: one-call material: a pattern or color ramp plus matching finishes (painted edges, creases, AO, variation; with \
+maps=\"pbr\" also metal, roughness, relief, wear and rounded edges). Presets: wood_planks (staggered boards), stone_bricks (cut blocks, wide joints), \
+rough_stone (uneven rock), roof_tiles (rows of clay tiles), painted_metal (satin paint, chipped to steel on the edges), fabric (matte streaked cloth); \
+and made for maps=\"pbr\" (set_paint_mode): bare_metal (clean satin steel), worn_metal (dull patchy steel, polished edges), varnished_wood (glossy, fine figure along x), \
+plastic (smooth, one color). `base` recolors it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
 set_finish. Example: paint_material {\"object\":\"crate\",\"selector\":{\"all\":true},\"preset\":\"wood_planks\",\"base\":\"#8B5A2B\"}",
             paint_material,
         ),
@@ -1281,39 +1283,48 @@ fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolO
     let scale = check_positive(p.scale.unwrap_or(1.0), "scale")?;
     let (kind, ov) = super::presets::expand(&p.preset, base, scale, p.seed)?;
     let k = kind.clone();
-    let ((count, name, painted, found), version) = ctx.engine.mutate(ctx, &p.object, |o| {
-        require_texture(o, "paint_material")?;
-        let id = o.resolve_node(p.node.as_deref())?;
-        let faces = select(o, id, &p.selector)?;
-        let object = o.state.paint.finish;
-        let instances = retarget(o, id, &faces, |old| {
-            let mut finish = old.map(|x| x.finish).unwrap_or_default();
-            finish.clear_material();
-            finish.merge(&ov);
-            shield_material(&mut finish, &object);
-            PaintOp {
-                node: Some(id),
-                kind: k.clone(),
-                finish,
-            }
+    let ((count, name, painted, maps, found), version) =
+        ctx.engine.mutate(ctx, &p.object, |o| {
+            require_texture(o, "paint_material")?;
+            let id = o.resolve_node(p.node.as_deref())?;
+            let faces = select(o, id, &p.selector)?;
+            let object = o.state.paint.finish;
+            let instances = retarget(o, id, &faces, |old| {
+                let mut finish = old.map(|x| x.finish).unwrap_or_default();
+                finish.clear_material();
+                finish.merge(&ov);
+                shield_material(&mut finish, &object);
+                PaintOp {
+                    node: Some(id),
+                    kind: k.clone(),
+                    finish,
+                }
+            })?;
+            Ok((
+                faces.len(),
+                o.node_name(id).to_string(),
+                Painted {
+                    instances,
+                    kept_material: false,
+                },
+                o.state.paint.maps,
+                (fm_paint::thin_edge_nodes(o), fm_paint::relief_issues(o)),
+            ))
         })?;
-        Ok((
-            faces.len(),
-            o.node_name(id).to_string(),
-            Painted {
-                instances,
-                kept_material: false,
-            },
-            (fm_paint::thin_edge_nodes(o), fm_paint::relief_issues(o)),
-        ))
-    })?;
     let (thin, issues) = found;
     let mut extra = json!({
         "preset": p.preset,
         "operation": kind_json(&kind),
         "finish": override_json(&ov),
     });
-    let mut warnings = Vec::from_iter(thin_warning(&thin));
+    let mut warnings = Vec::new();
+    if maps == Maps::Color && super::presets::needs_pbr(&p.preset) {
+        warnings.push(format!(
+            "{} is made for maps=\"pbr\": with maps=\"color\" only its color and painted edges show; set_paint_mode with maps=\"pbr\" shows the material",
+            p.preset
+        ));
+    }
+    warnings.extend(thin_warning(&thin));
     warnings.extend(fine_warnings(&issues.fine));
     if !warnings.is_empty() {
         extra["warnings"] = json!(warnings);

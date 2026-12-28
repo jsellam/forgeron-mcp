@@ -4,9 +4,10 @@
 use super::finish::digits4;
 use fm_core::math::{rotation_out, round_vec};
 use fm_paint::is_uneven;
-use fm_scene::{NodeId, Object};
+use fm_scene::{MeshId, NodeId, Object};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// At most this many names in a list.
 const NAMES: usize = 5;
@@ -42,7 +43,15 @@ pub(super) fn scale_warning(
         for_child(o, first)
     };
     let about = o.node_name(a.node);
-    let mut out = format!("{}. To apply the scale to the mesh", wrong.join("; "));
+    let mut out = format!("{}. ", wrong.join("; "));
+    let hidden = hidden(o, &a.joined);
+    if !hidden.is_empty() {
+        out.push_str(&format!(
+            "First show {} (set_visibility): join_nodes leaves hidden nodes out. ",
+            listed(&hidden)
+        ));
+    }
+    out.push_str("To apply the scale to the mesh");
     if !nodes.contains(&about) {
         out.push_str(&format!(
             " of '{}', start with '{about}', which passes its scale on",
@@ -52,8 +61,12 @@ pub(super) fn scale_warning(
     let calls: Vec<String> = a.calls.iter().map(|(t, a)| format!("{t} {a}")).collect();
     out.push_str(&format!(": {}", calls.join(", then ")));
     let mut notes = a.notes;
-    if a.joined.iter().any(|n| !o.effective_visible(*n)) {
-        notes.push("Call set_visibility first: join_nodes leaves hidden nodes out".into());
+    let sharing = sharing(o, &a.joined);
+    if !sharing.is_empty() {
+        notes.push(format!(
+            "It still shares its texels with {}: pack_uvs separates them",
+            listed(&sharing)
+        ));
     }
     let done: Vec<&str> = a.joined.iter().map(|n| o.node_name(*n)).collect();
     nodes.retain(|n| !done.contains(n));
@@ -85,6 +98,28 @@ fn listed(names: &[&str]) -> String {
         0 => shown,
         more => format!("{shown} and {more} more"),
     }
+}
+
+/// The nodes to show for all of `joined` to be visible: themselves, or those above them.
+fn hidden<'a>(o: &'a Object, joined: &[NodeId]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for n in joined {
+        for n in std::iter::successors(Some(*n), |n| o.node(*n).parent) {
+            let name = o.node_name(n);
+            if !o.node(n).visible && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// The nodes that keep the meshes of `joined`: their copy in the new node has the same UVs.
+fn sharing<'a>(o: &'a Object, joined: &[NodeId]) -> Vec<&'a str> {
+    let meshes: BTreeSet<MeshId> = joined.iter().filter_map(|n| o.node(*n).mesh).collect();
+    let users = meshes.into_iter().flat_map(|m| o.mesh_users(m));
+    let others = users.filter(|n| !joined.contains(n));
+    others.map(|n| o.node_name(n)).collect()
 }
 
 /// Whether a node at `m` shows relief wrong.

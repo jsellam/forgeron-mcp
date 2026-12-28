@@ -716,7 +716,9 @@ mod tests {
 
     #[test]
     fn a_fan_of_many_faces_is_fast() {
-        // A disc cut in 2048 triangles around its center.
+        // A disc cut in 2048 triangles around its center. A first version took 11.6 s on it. This
+        // one takes a fraction of a second; the limit is far above it because a loaded machine once
+        // took more than 1 s.
         let n = 2048;
         let mut m = extruded(&arc(n, 0.0, 360.0 / n as f32 - 360.0));
         let top = m.faces().find(|(_, f)| m.face_normal(f).y > 0.9).unwrap();
@@ -736,7 +738,7 @@ mod tests {
         let start = std::time::Instant::now();
         Creases::new(&m, &edges, |_| Some(30.0));
         let took = start.elapsed();
-        assert!(took.as_secs_f32() < 1.0, "{took:?}");
+        assert!(took.as_secs_f32() < 5.0, "{took:?}");
     }
 
     #[test]

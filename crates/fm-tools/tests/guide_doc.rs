@@ -103,6 +103,10 @@ fn guide_names_existing_tools_and_parameters() {
         "roof_tiles",
         "painted_metal",
         "fabric",
+        "bare_metal",
+        "worn_metal",
+        "varnished_wood",
+        "plastic",
     ];
     words.extend(extra.iter().map(|s| s.to_string()));
     words.extend(fm_tools::guide::topics().into_iter().map(|t| t.key));

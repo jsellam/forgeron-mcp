@@ -14,6 +14,7 @@ use fm_scene::paint::{
     ReliefFinish, ReliefOverride, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{Object, Rgba};
+use fm_tools::tools::presets;
 use fm_tools::tools::render::{paint_material, snapshot};
 use fm_tools::{ErrorCode, ToolContext};
 use glam::{Mat4, Vec2, Vec3};
@@ -495,9 +496,12 @@ fn a_new_color_keeps_the_metal_and_a_preset_replaces_it() {
     let after = op(&env, &faces["top"]).finish;
     let (s, _) = state(&env);
     let resolved = s.paint.finish.resolve(&after);
+    // All of the material is the preset's.
+    let (_, preset) = presets::expand("fabric", None, 1.0, 0).unwrap();
     assert_eq!(resolved.surface.metallic, 0.0);
-    assert_eq!((resolved.edges.wear, resolved.edges.round), (0.0, 0.0));
-    assert_eq!(resolved.relief.grain, 0.0);
+    assert_eq!(resolved.edges.wear, 0.0);
+    assert_eq!(Some(resolved.edges.round), preset.edges.round);
+    assert_eq!(Some(resolved.relief.grain), preset.relief.grain);
     assert_eq!(after.edges.highlight, Some(0.15));
 }
 
@@ -545,13 +549,14 @@ fn a_preset_ignores_the_material_of_the_object() {
     env.call(
         "set_finish",
         json!({"object": "box", "surface": {"metallic": 1, "emissive": "#FF0000"},
-               "relief": {"grain": 0.01}, "edges": {"wear": 0.5, "round": 0.01, "angle": 50}}),
+               "relief": {"joint": 0.01, "grain": 0.01},
+               "edges": {"wear": 0.5, "round": 0.01, "angle": 50}}),
     );
     let r = env.call(
         "paint_material",
         json!({"object": "box", "selector": faces["top"], "preset": "fabric"}),
     );
-    let (_, preset) = fm_tools::tools::presets::expand("fabric", None, 1.0, 0).unwrap();
+    let (_, preset) = presets::expand("fabric", None, 1.0, 0).unwrap();
     let alone = Finish::default().resolve(&preset);
     let shown = state(&env)
         .0
@@ -567,10 +572,67 @@ fn a_preset_ignores_the_material_of_the_object() {
     };
     assert_eq!(shown.edges, edges);
     // Only the preset's own finish is echoed, not the values that shield it.
-    assert_eq!(r.json["finish"].get("relief"), None);
     let echoed = r.json["finish"].to_string();
-    for hidden in ["emissive", "round", "wear"] {
+    assert!(echoed.contains("grain"), "{echoed}");
+    for hidden in ["emissive", "joint", "wear"] {
         assert!(!echoed.contains(hidden), "{hidden} in {echoed}");
+    }
+}
+
+/// The 1 m crate of [`presets_fit_a_crate`] and others, unwrapped, packed and in texture mode.
+fn packed_crate(env: &Env, method: &str, maps: &str) {
+    env.call("create_object", json!({"object": "crate"}));
+    env.call("create_box", json!({"object": "crate", "size": [1, 1, 1]}));
+    env.call("unwrap", json!({"object": "crate", "method": method}));
+    env.call("pack_uvs", json!({"object": "crate"}));
+    env.call(
+        "set_paint_mode",
+        json!({"object": "crate", "mode": "texture", "resolution": 1024, "maps": maps}),
+    );
+}
+
+fn use_preset(env: &Env, object: &str, preset: &str) -> Value {
+    let args = json!({"object": object, "selector": {"all": true}, "preset": preset});
+    env.call("paint_material", args).json
+}
+
+#[test]
+fn new_presets_ask_for_pbr() {
+    let env = Env::new("m16-presets-color");
+    packed_crate(&env, "box", "color");
+    for preset in presets::NAMES {
+        let w = warnings(&use_preset(&env, "crate", preset));
+        if presets::needs_pbr(preset) {
+            assert_eq!(w.len(), 1, "{preset}: {w:?}");
+            assert!(w[0].contains(preset), "{w:?}");
+            assert!(
+                w[0].contains("maps=\"pbr\"") && w[0].contains("set_paint_mode"),
+                "{w:?}"
+            );
+        } else {
+            assert_eq!(w, [""; 0], "{preset}");
+        }
+    }
+    env.call(
+        "set_paint_mode",
+        json!({"object": "crate", "mode": "texture", "maps": "pbr"}),
+    );
+    assert_eq!(warnings(&use_preset(&env, "crate", "bare_metal")), [""; 0]);
+}
+
+#[test]
+fn presets_fit_a_crate() {
+    let env = Env::new("m16-presets-fit");
+    for method in ["auto", "box"] {
+        packed_crate(&env, method, "pbr");
+        for preset in presets::NAMES {
+            let w = warnings(&use_preset(&env, "crate", preset));
+            // The gaps of the planks are 8 mm wide in the color too.
+            let joints =
+                *preset == "wood_planks" && w.len() == 1 && w[0].contains("joint of planks");
+            assert!(joints || w.is_empty(), "{preset}, {method}: {w:?}");
+        }
+        env.call("delete_object", json!({"object": "crate"}));
     }
 }
 
@@ -1951,6 +2013,143 @@ fn golden_engraved_plate() {
     check_golden("m16_engraved_plate", &r.images[0].png);
 }
 
+/// Presets, relief and drawings together: a crate of planks with worn metal corners, held by
+/// domed rivets, and an engraved brass plate. The plate and the corners are geometry of their own,
+/// or the joints of the planks would show through them. Under the render, the maps: color, normal,
+/// then occlusion, roughness and metallic. Look at the golden image before you replace it.
+#[test]
+fn golden_showcase() {
+    let env = Env::new("m16-golden-showcase");
+    let call = |tool: &str, mut args: Value| {
+        args["object"] = json!("crate");
+        let r = env.call(tool, args).json;
+        (r["faces"].clone(), warnings(&r))
+    };
+    call("create_object", json!({}));
+    call(
+        "create_box",
+        json!({"size": [1, 1, 1], "center": [0, 0.5, 0]}),
+    );
+    // Cubes around the corners, 15 mm out of the wood.
+    for i in 0..8 {
+        let side = |bit: i32| if i & bit == 0 { -0.395 } else { 0.395 };
+        call(
+            "create_box",
+            json!({"node": "corners", "parent": "crate", "size": [0.24, 0.24, 0.24],
+                   "center": [side(1), 0.5 + side(2), side(4)]}),
+        );
+    }
+    call(
+        "create_box",
+        json!({"node": "plate", "parent": "crate", "size": [0.44, 0.3, 0.03],
+               "center": [0, 0.5, 0.505]}),
+    );
+    call("unwrap", json!({"method": "box"}));
+    call("pack_uvs", json!({"weights": {"plate": 3, "corners": 2}}));
+    call(
+        "set_paint_mode",
+        json!({"mode": "texture", "resolution": 512, "maps": "pbr"}),
+    );
+    for (node, preset, base, scale) in [
+        ("crate", "wood_planks", "#8B5A2B", 1.67),
+        ("corners", "worn_metal", "#787A7D", 1.5),
+        ("plate", "bare_metal", "#C79A55", 1.0),
+    ] {
+        call(
+            "paint_material",
+            json!({"node": node, "selector": {"all": true}, "preset": preset, "base": base,
+                   "scale": scale}),
+        );
+        // Most of the time would go into rays: the joints darken the occlusion map all the same.
+        call("set_finish", json!({"node": node, "ao": {"strength": 0}}));
+    }
+    let rivet = |x: f32, y: f32, size: f32| {
+        json!({"ellipse": {"center": [x, y], "size": [size, size]}, "height": size * 0.3,
+               "bevel": size * 0.5, "bevel_curve": "circ_out"})
+    };
+    // Three on each corner, on the sides that the camera sees.
+    let mut rivets = Vec::new();
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        for (u, v) in [(0.45, 0.45), (0.34, 0.45), (0.45, 0.34)] {
+            // From the middle of the top right one, where the drawings are held.
+            rivets.push(rivet(x * u - 0.395, y * v - 0.395, 0.06));
+        }
+    }
+    for (name, point, normal) in [
+        ("front", [0.395, 0.895, 0.515], [0, 0, 1]),
+        ("right", [0.515, 0.895, -0.395], [1, 0, 0]),
+        ("top", [0.395, 1.015, -0.395], [0, 1, 0]),
+    ] {
+        let at = json!({"point": point, "normal": normal});
+        let (_, w) = call(
+            "paint_decal",
+            json!({"node": "corners", "name": name, "at": at, "shapes": rivets}),
+        );
+        assert!(!w.iter().any(|w| w.contains("drawing")), "{w:?}");
+    }
+    // "This side up": two arrows over a line, dark with old paint.
+    let mut shapes = Vec::new();
+    for x in [-0.08, 0.08] {
+        let tip: Vec<[f32; 2]> = [
+            [0.0, 0.1],
+            [0.06, 0.03],
+            [0.022, 0.03],
+            [0.022, -0.05],
+            [-0.022, -0.05],
+            [-0.022, 0.03],
+            [-0.06, 0.03],
+        ]
+        .map(|[u, v]| [x + u, v])
+        .to_vec();
+        shapes.push(
+            json!({"polygon": {"points": tip}, "height": -0.006, "bevel": 0.007,
+                            "fill": "#2A2118", "metallic": 0, "roughness": 0.9}),
+        );
+    }
+    shapes.push(
+        json!({"stroke": {"points": [[-0.14, -0.09], [0.14, -0.09]], "width": 0.024,
+                          "smooth": false},
+               "height": -0.006, "bevel": 0.007,
+               "fill": "#2A2118", "metallic": 0, "roughness": 0.9}),
+    );
+    for (x, y) in [(-0.19, -0.12), (0.19, -0.12), (0.19, 0.12), (-0.19, 0.12)] {
+        shapes.push(rivet(x, y, 0.032));
+    }
+    call(
+        "paint_decal",
+        json!({"node": "plate", "name": "up", "shapes": shapes,
+               "at": {"point": [0, 0.5, 0.52], "normal": [0, 0, 1]}}),
+    );
+    let r = env.call(
+        "render",
+        json!({"object": "crate", "camera": "three_quarter", "cell_size": 640,
+               "overlays": {"edges": false}}),
+    );
+    let mut image = fm_render::image::decode(&r.images[0].png).unwrap();
+    let maps = env
+        .engine
+        .read("crate", |o| Ok(fm_paint::baked_maps(o)))
+        .unwrap();
+    let (normal, orm) = (maps.normal.as_ref().unwrap(), maps.orm.as_ref().unwrap());
+    let side = image.w / 3;
+    let small = [&maps.color, normal, orm].map(|t| {
+        let full = fm_render::image::Rgba {
+            w: t.width,
+            h: t.height,
+            px: t.rgba.clone(),
+        };
+        full.resize(side, side)
+    });
+    for y in 0..side {
+        for x in 0..image.w {
+            let map = small.get((x / side) as usize);
+            image.px.push(map.map_or([255; 4], |m| m.get(x % side, y)));
+        }
+    }
+    image.h += side;
+    check_golden("m16_showcase", &image.to_canvas().to_png());
+}
+
 /// The view of "box" from the front, without edges.
 struct Front {
     image: fm_render::image::Rgba,
@@ -2755,10 +2954,69 @@ fn hidden_nodes_have_to_be_shown_before_they_are_joined() {
     let hide = json!({"object": "plate", "node": "other", "visible": false});
     env.call("set_visibility", hide);
     let hidden = map_warnings(&env, "plate")[0][0].clone();
-    assert!(
-        hidden.contains("join_nodes leaves hidden nodes out"),
-        "{hidden}"
+    let asks = |w: &str, node: &str| {
+        let first =
+            format!("First show {node} (set_visibility): join_nodes leaves hidden nodes out");
+        let at = w.find(&first).unwrap_or_else(|| panic!("{first}: {w}"));
+        assert!(at < w.find("add_node").unwrap(), "{w}");
+    };
+    asks(&hidden, "other");
+    // Showing a node does nothing when it is the one above that is hidden.
+    env.call(
+        "set_visibility",
+        json!({"object": "plate", "node": "other", "visible": true}),
     );
+    env.call(
+        "set_visibility",
+        json!({"object": "plate", "node": "plate", "visible": false}),
+    );
+    asks(&map_warnings(&env, "plate")[0][0], "plate");
+}
+
+#[test]
+fn nodes_that_shared_a_mesh_still_share_texels() {
+    let overlaps = |env: &Env| {
+        let r = env.call("uv_stats", json!({"object": "plate"})).json;
+        r["stats"]["overlapping_islands"].as_u64().unwrap()
+    };
+    // One copy to apply the scale of, then the root itself.
+    for root in [false, true] {
+        let env = Env::new(&format!("m16-advice-texels-{root}"));
+        plate(&env, "pbr");
+        let bad = json!([-1, 1, 1]);
+        let (of_root, of_copy) = if root {
+            (bad.clone(), bad)
+        } else {
+            (json!([1, 1, 1]), bad)
+        };
+        env.call(
+            "instance_node",
+            json!({"object": "plate", "source": "plate", "node": "other",
+                   "transform": {"position": [2, 0, 0], "scale": of_copy}}),
+        );
+        env.call(
+            "set_transform",
+            json!({"object": "plate", "scale": of_root}),
+        );
+        draw_line(&env, "logo", 0.05, 0.02);
+        let w = follow_scale_advice(&env, "plate");
+        let with = if root { "other" } else { "plate" };
+        let note = format!("It still shares its texels with {with}: pack_uvs separates them");
+        assert!(w[0].contains(&note), "{note}: {w:?}");
+        assert_ne!(overlaps(&env), 0);
+        env.call("pack_uvs", json!({"object": "plate"}));
+        assert_eq!(overlaps(&env), 0);
+    }
+    // A mesh of its own has nothing to separate.
+    let env = Env::new("m16-advice-texels-own");
+    plate(&env, "pbr");
+    env.call(
+        "set_transform",
+        json!({"object": "plate", "scale": [-1, 1, 1]}),
+    );
+    draw_line(&env, "logo", 0.05, 0.02);
+    let w = follow_scale_advice(&env, "plate");
+    assert!(!w[0].contains("texels"), "{w:?}");
 }
 
 #[test]
