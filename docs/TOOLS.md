@@ -944,7 +944,7 @@ No parameters.
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes). |
-| `maps` | "color" \| "pbr" |  |  | "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching loses no setting. |
+| `maps` | "color" \| "pbr" |  |  | "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting. |
 | `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). |
 | `padding_px` | integer |  |  | Border dilation when baking, in pixels (default 4). |
 

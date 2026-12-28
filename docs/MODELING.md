@@ -332,7 +332,7 @@ outline matches from the reference's camera, and the remaining differences are d
 - **Finishes make forms readable:** `set_finish` with `edges` (light band on convex edges, dark
   line in creases) and `ao` (darker recesses). Check them with `render_texture` channels
   `edges` and `ao`.
-- **Real materials** (`set_paint_mode {"maps":"pbr"}`): for metal, varnish, wet or polished surfaces and lamps in an
+- **Real materials** (`set_paint_mode {"mode":"texture","maps":"pbr"}`): for metal, varnish, wet or polished surfaces and lamps in an
   engine with physically based lighting. Keep the default `"color"` for a hand-painted look. Then `set_finish` with
   `surface`: bare metal is `metallic` 1 and `roughness` 0.2-0.5, varnish 0 and 0.15-0.3, stone 0 and 0.9 or more; do not
   use a `metallic` in between. The presets of `paint_material` set all of this, relief included; `bare_metal`,
@@ -349,7 +349,7 @@ outline matches from the reference's camera, and the remaining differences are d
     the slope and runs from the outline inward, along `bevel_curve`: `circ_out` with a `bevel` of half the diameter
     makes a domed rivet.
   - Pictures: an `image` shape with a `height` engraves or raises a logo like any other shape:
-    `paint_decal {"node":"plate","name":"logo","at":{"face":2},"shapes":[{"image":{"path":"refs/logo.png","size":[0.2,0.1]},"height":-0.002,"bevel":0.001}]}`.
+    `paint_decal {"object":"plate","node":"plate","name":"logo","at":{"face":2},"shapes":[{"image":{"path":"refs/logo.png","size":[0.2,0.1]},"height":-0.002,"bevel":0.001}]}`.
     With `"mode":"height"` it is a height map (coins, carvings, worn stone): mid-grey stays flat, white goes up by
     `height` and black down. Prefer a 16-bit PNG; with 8 bits, raise `smooth` if gentle slopes show terraces.
   - Heights add up: a plate drawn over planks still shows their joints. Give the plate its own faces or geometry, or

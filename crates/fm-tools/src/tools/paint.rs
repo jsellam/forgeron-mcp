@@ -34,7 +34,7 @@ pub struct SetPaintModeParams {
     pub object: String,
     /// "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes).
     pub mode: PaintMode,
-    /// "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching loses no setting.
+    /// "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting.
     #[serde(default)]
     pub maps: Option<Maps>,
     /// Texture resolution: power of two, 64-4096 (default 512).

@@ -4,7 +4,7 @@ Forgeron MCP is a headless, CPU-only 3D modeling engine for low-poly game assets
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
 
-> Status: milestone M15: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), daemon, CLI, multiple agents.
+> Status: milestone M16: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), PBR materials (metal, roughness, emitted light, occlusion, normal maps from drawn relief and rounded edges, images as decals), daemon, CLI, multiple agents.
 
 ## Quick start (Claude Code, about 2 minutes)
 
@@ -181,7 +181,7 @@ paint_noise    {"object":"house","selector":{"group":"roof"},"base":"#8B3A3A","v
 render_texture {"object":"house"}
 ```
 
-Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the texture automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG.
+Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the textures automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG, and the other maps below when the object asks for them.
 
 **Materials.** By default an object has one color texture, with edges and shadows painted into it, on a matte material. `maps: "pbr"` makes it out of metal, varnish, stone or light instead, in either paint mode:
 
@@ -191,7 +191,18 @@ set_finish     {"object":"house","selector":{"group":"gutter"},"surface":{"metal
 set_finish     {"object":"house","edges":{"wear":0.4,"wear_metallic":1},"ao":{"strength":0.6}}
 ```
 
-The GLB then also holds what the object uses of a normal map (relief of patterns and drawings, rounded edges), a metallic-roughness texture, an occlusion map (in the red channel of the same image) and an emissive map; a value that is the same everywhere is written as a number. Switching `maps` loses no setting.
+**Maps.** With `maps: "color"` (the default) the material is the color texture alone, `metallicFactor` 0 and `roughnessFactor` 1. With `"pbr"`, only the maps that are used are written:
+
+| glTF | Holds | Written when |
+|---|---|---|
+| `baseColorTexture` | the paint, without painted light or shadows (sRGB) | always |
+| `normalTexture` | relief and rounded edges, tangent space, green up | it is not neutral everywhere |
+| `metallicRoughnessTexture`, `occlusionTexture` | one image: occlusion in red, roughness in green, metallic in blue (linear) | something is occluded, or metallic or roughness vary; otherwise they are factors |
+| `emissiveTexture` | color × strength, scaled to at most 1 (sRGB), with `KHR_materials_emissive_strength` when the scale is over 1 (not required to open the file) | something glows |
+
+Occlusion gathers ray-cast AO times `ao.strength`, creases, and the cavities of joints and engravings (`relief.cavity`). `edges.highlight` is painted light and is left out; `edges.wear` mixes another material in along convex edges. A pattern's joints are always matte non-metal. In palette mode each entry has its own material (`set_palette_color`), the metallic-roughness and emissive maps use the palette's layout, and there is no normal or occlusion map. `tangents` on the export tools is automatic when left out: written for the meshes that have a normal map. `export_glb` and `export_scene_glb` list the images they wrote with their sizes. `render_texture` shows one channel at a time: `color`, `edges`, `ao`, `roughness`, `metallic`, `occlusion`, `emissive`, `normal` or `height`. Switching `maps` alone loses no setting; converting to palette mode with maps `"color"` drops materials.
+
+**Height.** One function gives the height, in meters, of the surface at a point: the relief of the paint operation (`set_finish` `relief`: joints of a pattern, fine `grain`) plus the relief of the decals that reach it (`height` and `bevel` of their shapes). The shape of the mesh does not change. The normal map is the slope of that function, measured across one texel in the mesh's local space, so UV seams and island rotation do not matter; slopes are capped at 75°. A bevel follows a named curve of the distance to the outline, from the outline inward: `smoothstep` (default), `linear`, `cubic_in`, `cubic_out`, `cubic_in_out` or `circ_out`. `edges.round` adds to the normal map a rounding of hard edges; keep it under the width of the faces beside the edge.
 
 **Relief.** `render` lights an object with its normal map as glTF viewers do, so an engraving or a rivet can be checked without opening the file. It also shows what those viewers get wrong. The tools say so in `warnings`, with `maps: "pbr"` only:
 
@@ -207,12 +218,14 @@ The last two give the calls that apply the scale of one node to its mesh and kee
 
 ```text
 paint_decal {"object":"house","name":"sign","at":{"point":[0,1.5,2],"normal":[0,0,1]},
-             "shapes":[{"image":{"path":"refs/logo.png","size":[0.4,0.2]},"fill":"#202028","height":-0.004}]}
+             "shapes":[{"image":{"path":"refs/logo.png","size":[0.4,0.2]},"fill":"#202028","height":-0.02,"bevel":0.08}]}
 paint_decal {"object":"house","name":"carving","at":{"point":[1,1.5,2],"normal":[0,0,1]},
              "shapes":[{"image":{"path":"refs/carving.png","size":[0.5,0.5],"mode":"height"},"height":0.01}]}
 ```
 
-The pixels are copied into the object and saved in its `.mfo` as a grayscale PNG of at most 1024 px on a side, 16 bits when the file has 16: about 30 KB for a logo, 2 MB at most. The file is not read again.
+With `mode: "mask"` (default) the image is a black and white shape: its opaque part if it has transparency, else its white part, and `invert` swaps them. With `mode: "height"` it is a height map: mid-grey is the surface, white `+height`, black `-height`. Files over 64 MB are refused. The pixels are copied into the object and saved in its `.mfo` as a grayscale PNG of at most 1024 px on a side, 16 bits when the file has 16: about 30 KB for a logo, 2 MB at most. The file is not read again.
+
+**Scene files.** A `.mfo` file is the magic `MFOBJ`, a format version and the object encoded with postcard, images and checkpoints included. This build writes version 5 and also reads versions 3 and 4, checkpoints included: their objects get `maps: "color"` and bake as before. A file is rewritten in version 5 at its next change, and older builds then refuse it. Images that neither the object nor its checkpoints use are left out when saving.
 
 ## Conventions
 
@@ -235,7 +248,7 @@ The pixels are copied into the object and saved in its `.mfo` as a grayscale PNG
 | History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
 | Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
 | UV | `mark_seams`, `clear_seams`, `auto_seams`, `unwrap` (auto, seams, box, planar, cylinder), `pack_uvs`, `uv_stats`, `render_uvs` |
-| Paint | `set_paint_mode` (palette, texture), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `clear_paint`, `bake_texture`, `render_texture` |
+| Paint | `set_paint_mode` (palette, texture; maps color, pbr), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `paint_ramp`, `paint_pattern`, `paint_material`, `set_finish`, `paint_decal`, `list_decals`, `remove_decal`, `clear_paint`, `bake_texture`, `render_texture` |
 | Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point), `preview` (live three.js viewer in the browser) |
 | Export | `export_glb`, `export_scene_glb` |
 

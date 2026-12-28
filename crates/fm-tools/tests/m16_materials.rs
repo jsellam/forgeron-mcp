@@ -2109,9 +2109,9 @@ fn golden_engraved_plate() {
 /// domed rivets, and an engraved brass plate. The plate and the corners are geometry of their own,
 /// or the joints of the planks would show through them. Under the render, the maps: color, normal,
 /// then occlusion, roughness and metallic. Look at the golden image before you replace it.
-#[test]
-fn golden_showcase() {
-    let env = Env::new("m16-golden-showcase");
+/// The showcase of the maps: a crate of planks, worn metal corners with rivets and an engraved
+/// brass plate, unwrapped and painted, as "crate".
+fn showcase(env: &Env) {
     let call = |tool: &str, mut args: Value| {
         args["object"] = json!("crate");
         let r = env.call(tool, args).json;
@@ -2212,6 +2212,12 @@ fn golden_showcase() {
         json!({"node": "plate", "name": "up", "shapes": shapes,
                "at": {"point": [0, 0.5, 0.52], "normal": [0, 0, 1]}}),
     );
+}
+
+#[test]
+fn golden_showcase() {
+    let env = Env::new("m16-golden-showcase");
+    showcase(&env);
     let r = env.call(
         "render",
         json!({"object": "crate", "camera": "three_quarter", "cell_size": 640,
@@ -3189,4 +3195,292 @@ fn stretched_nodes_are_reported() {
         "{}",
         decals.json
     );
+}
+
+/// What the glTF validator flags most, checked on the showcase. This is not a validator run.
+#[test]
+fn the_showcase_glb_is_well_formed() {
+    let env = Env::new("m16-showcase-glb");
+    showcase(&env);
+    let export = |name: &str| {
+        let r = env.call("export_glb", json!({"object": "crate", "path": name}));
+        std::fs::read(r.json["path"].as_str().unwrap()).unwrap()
+    };
+    let used = assert_well_formed(&export("showcase.glb"));
+    assert_eq!(used, BTreeSet::new(), "nothing glows");
+    // The same with a glowing plate, for the emissive texture and its extension.
+    env.call(
+        "set_finish",
+        json!({"object": "crate", "node": "plate",
+               "surface": {"emissive": "#FFAA33", "emissive_strength": 3}}),
+    );
+    let used = assert_well_formed(&export("glowing.glb"));
+    assert_eq!(
+        used,
+        BTreeSet::from(["KHR_materials_emissive_strength".to_string()])
+    );
+}
+
+/// The entries of an array of the glTF JSON; none when it is left out.
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn index(v: &Value) -> usize {
+    v.as_u64().unwrap_or_else(|| panic!("not an index: {v}")) as usize
+}
+
+/// Checks a GLB written with PBR maps and returns the extensions it uses.
+fn assert_well_formed(glb: &[u8]) -> BTreeSet<String> {
+    // The `gltf` crate checks the schema and the indices it follows.
+    gltf::Gltf::from_slice(glb).unwrap();
+    assert_eq!(glb[..4], *b"glTF");
+    assert_eq!(glb[8..12], (glb.len() as u32).to_le_bytes());
+    assert_eq!(glb.len() % 4, 0);
+    let (json, bin) = glb_chunks(glb);
+    assert_no_empty(&json, "root");
+    let buffer = index(&json["buffers"][0]["byteLength"]);
+    assert_eq!(list(&json, "buffers").len(), 1);
+    assert!(buffer <= bin.len() && bin.len() < buffer + 4);
+
+    let views: Vec<&[u8]> = list(&json, "bufferViews")
+        .iter()
+        .map(|v| {
+            let at = v["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let len = index(&v["byteLength"]);
+            assert!(at.is_multiple_of(4) && len > 0 && at + len <= buffer, "{v}");
+            &bin[at..at + len]
+        })
+        .collect();
+    let mut used_views = BTreeSet::new();
+    let mut used_accessors = BTreeSet::new();
+
+    // The numbers of an accessor, and how many make one element.
+    let mut read = |i: usize, target: u64| -> (Vec<f64>, usize) {
+        used_accessors.insert(i);
+        let a = &json["accessors"][i];
+        let width = match a["type"].as_str().unwrap() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            t => panic!("type {t}"),
+        };
+        let (component, size) = (index(&a["componentType"]), index(&a["count"]) * width);
+        let view = index(&a["bufferView"]);
+        used_views.insert(view);
+        assert_eq!(json["bufferViews"][view]["target"], target, "{a}");
+        let values: Vec<f64> = match component {
+            5123 => views[view]
+                .chunks(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as f64)
+                .collect(),
+            5125 => views[view]
+                .chunks(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+                .collect(),
+            5126 => views[view]
+                .chunks(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+                .collect(),
+            t => panic!("component type {t}"),
+        };
+        assert!(size > 0 && values.len() == size, "{a}");
+        assert!(values.iter().all(|v| v.is_finite()), "{a}");
+        // Declared bounds are the true ones.
+        for (key, pick) in [("min", f64::min as fn(f64, f64) -> f64), ("max", f64::max)] {
+            if let Some(bounds) = a.get(key) {
+                for k in 0..width {
+                    let column = values.iter().skip(k).step_by(width).copied();
+                    let (said, true_) = (bounds[k].as_f64().unwrap(), column.reduce(pick).unwrap());
+                    assert_eq!(said as f32, true_ as f32, "{a}");
+                }
+            }
+        }
+        (values, width)
+    };
+
+    let unit = |v: &[f64]| (v[..3].iter().map(|x| x * x).sum::<f64>().sqrt() - 1.0).abs() < 1e-4;
+    let materials = list(&json, "materials");
+    for mesh in list(&json, "meshes") {
+        for p in list(mesh, "primitives") {
+            let attributes = p["attributes"].as_object().unwrap();
+            let material = &materials[index(&p["material"])];
+            assert_eq!(
+                attributes.contains_key("TANGENT"),
+                material.get("normalTexture").is_some(),
+                "tangents go with a normal map"
+            );
+            let position = &json["accessors"][index(&attributes["POSITION"])];
+            assert!(position["min"].is_array() && position["max"].is_array());
+            let n = index(&position["count"]);
+            for (name, accessor) in attributes {
+                let (values, width) = read(index(accessor), 34962);
+                assert_eq!(values.len(), n * width, "{name}");
+                let want = match name.as_str() {
+                    "POSITION" | "NORMAL" => 3,
+                    "TANGENT" => 4,
+                    "TEXCOORD_0" => 2,
+                    other => panic!("attribute {other}"),
+                };
+                assert_eq!(width, want, "{name}");
+                for v in values.chunks(width) {
+                    match name.as_str() {
+                        "NORMAL" => assert!(unit(v), "{v:?}"),
+                        "TANGENT" => assert!(unit(v) && v[3].abs() == 1.0, "{v:?}"),
+                        "TEXCOORD_0" => assert!(v.iter().all(|x| (0.0..=1.0).contains(x))),
+                        _ => {}
+                    }
+                }
+            }
+            let (indices, width) = read(index(&p["indices"]), 34963);
+            assert!(width == 1 && indices.len() % 3 == 0);
+            assert!(indices.iter().all(|&i| (i as usize) < n));
+        }
+    }
+
+    for image in list(&json, "images") {
+        assert_eq!(image["mimeType"], "image/png");
+        let view = index(&image["bufferView"]);
+        used_views.insert(view);
+        assert!(json["bufferViews"][view].get("target").is_none());
+        let png = views[view];
+        assert_eq!(png[..8], *b"\x89PNG\r\n\x1a\n");
+        assert_eq!(png[12..16], *b"IHDR");
+        let header = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((header(16), header(20)), (512, 512));
+        let decoded = fm_render::image::decode(png).unwrap();
+        assert_eq!((decoded.w, decoded.h), (512, 512));
+    }
+
+    let mut used_textures = BTreeSet::new();
+    let mut extensions = BTreeSet::new();
+    let factor = |v: &Value| {
+        if !v.is_null() {
+            let all = v.as_array().map_or_else(|| vec![v.clone()], Clone::clone);
+            assert!(
+                all.iter()
+                    .all(|x| (0.0..=1.0).contains(&x.as_f64().unwrap()))
+            );
+        }
+    };
+    for m in materials {
+        let pbr = &m["pbrMetallicRoughness"];
+        for info in [
+            &pbr["baseColorTexture"],
+            &pbr["metallicRoughnessTexture"],
+            &m["normalTexture"],
+            &m["occlusionTexture"],
+            &m["emissiveTexture"],
+        ] {
+            if !info.is_null() {
+                used_textures.insert(index(&info["index"]));
+                assert_eq!(info["texCoord"], 0);
+            }
+        }
+        for v in [
+            &pbr["baseColorFactor"],
+            &pbr["metallicFactor"],
+            &pbr["roughnessFactor"],
+            &m["emissiveFactor"],
+        ] {
+            factor(v);
+        }
+        if let Some(used) = m["extensions"].as_object() {
+            extensions.extend(used.keys().cloned());
+            let strength = &m["extensions"]["KHR_materials_emissive_strength"];
+            assert!(strength["emissiveStrength"].as_f64().unwrap() > 1.0);
+        }
+    }
+    let declared: BTreeSet<String> = list(&json, "extensionsUsed")
+        .iter()
+        .map(|e| e.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(declared, extensions);
+    assert!(list(&json, "extensionsRequired").is_empty());
+
+    let mut used_images = BTreeSet::new();
+    let mut used_samplers = BTreeSet::new();
+    for t in list(&json, "textures") {
+        used_images.insert(index(&t["source"]));
+        used_samplers.insert(index(&t["sampler"]));
+    }
+    // Indices are in range, and nothing is left unused.
+    for (what, used) in [
+        ("textures", used_textures),
+        ("images", used_images),
+        ("samplers", used_samplers),
+        ("accessors", used_accessors),
+        ("bufferViews", used_views),
+    ] {
+        let all: BTreeSet<usize> = (0..list(&json, what).len()).collect();
+        assert_eq!(used, all, "{what}");
+    }
+    extensions
+}
+
+/// glTF forbids empty arrays and objects.
+fn assert_no_empty(v: &Value, at: &str) {
+    match v {
+        Value::Array(a) => {
+            assert!(!a.is_empty(), "empty array at {at}");
+            a.iter().for_each(|x| assert_no_empty(x, at));
+        }
+        Value::Object(m) => {
+            assert!(!m.is_empty(), "empty object at {at}");
+            m.iter().for_each(|(k, x)| assert_no_empty(x, k));
+        }
+        _ => {}
+    }
+}
+
+/// Prints the bake and export times of the showcase. It asserts nothing about time: run it
+/// alone, in release, on a quiet machine:
+/// `cargo test --release -p fm-tools --test m16_materials showcase_timings -- --ignored --nocapture`.
+/// `SHOWCASE_RESOLUTION` changes the 1024 px.
+#[test]
+#[ignore = "timing, prints only"]
+fn showcase_timings() {
+    let env = Env::new("m16-showcase-timings");
+    showcase(&env);
+    let resolution = std::env::var("SHOWCASE_RESOLUTION");
+    let resolution: u32 = resolution.map_or(1024, |r| r.parse().unwrap());
+    env.call(
+        "set_paint_mode",
+        json!({"object": "crate", "mode": "texture", "resolution": resolution}),
+    );
+    for node in ["crate", "corners", "plate"] {
+        env.call(
+            "set_finish",
+            json!({"object": "crate", "node": node, "ao": {"strength": 0.5}}),
+        );
+    }
+    for maps in ["pbr", "color"] {
+        env.call(
+            "set_paint_mode",
+            json!({"object": "crate", "mode": "texture", "maps": maps}),
+        );
+        let bake = || {
+            let start = std::time::Instant::now();
+            env.engine
+                .read("crate", |o| {
+                    fm_paint::bake_with_stats(o);
+                    Ok(())
+                })
+                .unwrap();
+            start.elapsed().as_secs_f64()
+        };
+        let first = bake();
+        let mut cached: Vec<f64> = (0..5).map(|_| bake()).collect();
+        cached.sort_by(f64::total_cmp);
+        let start = std::time::Instant::now();
+        env.call("export_glb", json!({"object": "crate", "path": "t.glb"}));
+        println!(
+            "{resolution} px, maps {maps}: first bake {first:.3} s, with AO cached {:.3} s (median of 5, {:.3} to {:.3}), export after a bake {:.3} s",
+            cached[2],
+            cached[0],
+            cached[4],
+            start.elapsed().as_secs_f64()
+        );
+    }
 }
