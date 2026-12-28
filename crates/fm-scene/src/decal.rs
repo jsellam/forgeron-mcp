@@ -131,8 +131,8 @@ pub struct ImageSamples {
     pub h: u32,
     /// Value of each pixel.
     pub v: Vec<f32>,
-    /// Signed distance of each pixel to the outline, for masks.
-    pub distance: Vec<f32>,
+    /// Signed distance of each pixel to the outline, once a mask has needed it.
+    pub distance: OnceLock<Arc<Vec<f32>>>,
 }
 
 /// An image that decal shapes show, kept as a grayscale PNG so that a scene does not
@@ -140,7 +140,8 @@ pub struct ImageSamples {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DecalImage {
     pub png: Vec<u8>,
-    /// Decoded at the first use.
+    /// Decoded at the first use. What fills it must never wait for another thread, such as
+    /// those of a parallel loop: they may be waiting for it.
     #[serde(skip)]
     pub samples: OnceLock<Arc<ImageSamples>>,
 }

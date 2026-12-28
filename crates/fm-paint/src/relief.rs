@@ -4,6 +4,7 @@
 use crate::Evaluator;
 use crate::decal::{self, Placed};
 use crate::generators::{fbm, grain_noise, half_gap, pattern_cell, ramp_noise};
+use crate::image::Heights;
 use fm_core::FaceId;
 use fm_scene::decal::{Decal, DecalGeom, DecalShape, ImageMode};
 use fm_scene::paint::{BevelCurve, PaintKind, PaintSpace, ReliefFinish};
@@ -159,6 +160,8 @@ struct Group {
     clip: Option<u16>,
     /// One height map, never joined with its neighbors: its relief is its own.
     map: bool,
+    /// The heights of that map, when its image can be read.
+    heights: Option<Heights>,
 }
 
 /// A decal with relief: its groups of shapes, and its one or two placements.
@@ -189,13 +192,24 @@ impl<'a> DecalRelief<'a> {
                     curve: s.bevel_curve,
                     clip: s.clip,
                     map,
+                    heights: None,
                 });
             }
         }
         // After grouping: a flat shape between two others keeps them apart.
         groups.retain(|g| g.height != 0.0);
-        (!groups.is_empty()).then(|| DecalRelief {
-            placements: decal::placements(o, d).collect(),
+        if groups.is_empty() {
+            return None;
+        }
+        let placements: Vec<Placed> = decal::placements(o, d).collect();
+        for g in groups.iter_mut().filter(|g| g.map) {
+            // Both placements show the same image.
+            g.heights = placements[0]
+                .image(g.shapes.start)
+                .and_then(|i| i.heights());
+        }
+        Some(DecalRelief {
+            placements,
             groups,
             bounds: d.shapes.iter().map(|s| s.geom.bounds()).collect(),
         })
@@ -219,15 +233,12 @@ impl<'a> DecalRelief<'a> {
             }
             if inside > 0.0 {
                 let rise = rise(inside, g.bevel, g.curve);
-                let map = shown.filter(|_| g.map).and_then(|(d, xy)| {
-                    let i = g.shapes.start;
-                    Some((d.image(i)?, d.at(&d.decal.shapes[i], xy)))
-                });
+                let map = g.heights.as_ref().zip(shown);
                 let (part, sunk) = match map {
                     // The bevel only fades the border of the image.
-                    Some((image, p)) => {
-                        let v = image.height(p);
-                        (rise * v, rise * image.sunk(v, g.height > 0.0))
+                    Some((heights, (d, xy))) => {
+                        let v = heights.at(d.at(&d.decal.shapes[g.shapes.start], xy));
+                        (rise * v, rise * heights.sunk(v, g.height > 0.0))
                     }
                     None => (rise, if g.height < 0.0 { rise } else { 0.0 }),
                 };

@@ -134,6 +134,8 @@ pub struct Object {
     #[serde(skip)]
     pub owner_seen: Option<std::time::Instant>,
     /// Baked maps of the current version (texture mode), computed lazily.
+    /// Locked while they are baked, like `ao_cache`: never bake from inside a parallel loop,
+    /// where a thread that waits may take a job that wants the same lock.
     #[serde(skip)]
     pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::MapSet>)>>>,
     /// Ambient occlusion per texel, keyed by a hash of what it depends on (geometry,

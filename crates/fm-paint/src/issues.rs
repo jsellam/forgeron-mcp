@@ -271,7 +271,7 @@ impl<'a> Drawing<'a> {
                 DecalGeom::Polygon { .. } => None,
             };
             // The bevel of a height map only shows where its border is not at mid-grey.
-            let fades = image.is_none_or(|i| i.mode() == ImageMode::Mask || i.has_edge());
+            let fades = image.is_none_or(|i| i.heights().is_none_or(|h| h.has_edge()));
             Mark {
                 lo,
                 hi,

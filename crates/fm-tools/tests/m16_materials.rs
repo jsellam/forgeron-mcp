@@ -276,7 +276,7 @@ fn decoded_pixels_are_not_part_of_an_image() {
         w: 1,
         h: 1,
         v: vec![1.0],
-        distance: vec![0.0],
+        distance: Default::default(),
     };
     a.samples.set(Arc::new(samples)).unwrap();
     assert_eq!(a, b);

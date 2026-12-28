@@ -143,21 +143,39 @@ fn decode(bytes: &[u8]) -> Option<ImageSamples> {
             .collect(),
         _ => return None,
     };
-    let distance = outline_distance(&v, (w as usize, h as usize), Vec2::ONE);
-    Some(ImageSamples { w, h, v, distance })
+    Some(ImageSamples {
+        w,
+        h,
+        v,
+        distance: OnceLock::new(),
+    })
 }
 
 /// The pixels of an image, decoded at the first call. `None` when they cannot be.
+///
+/// Nothing runs in parallel while the cell is being filled. The thread that fills it would
+/// take other work while it waits for its own, and that work may ask for the same cell.
 fn samples(image: &DecalImage) -> Option<Arc<ImageSamples>> {
     let s = image.samples.get_or_init(|| {
         Arc::new(decode(&image.png).unwrap_or(ImageSamples {
             w: 0,
             h: 0,
             v: Vec::new(),
-            distance: Vec::new(),
+            distance: OnceLock::new(),
         }))
     });
     (!s.v.is_empty()).then(|| s.clone())
+}
+
+/// [`outline_distance`] of an image, in pixels, kept with it. It is computed in parallel, so
+/// before the cell is touched (see [`samples`]): two threads that both come first each
+/// compute it, and one result is kept.
+fn distances(s: &ImageSamples) -> Arc<Vec<f32>> {
+    if let Some(d) = s.distance.get() {
+        return d.clone();
+    }
+    let d = outline_distance(&s.v, (s.w as usize, s.h as usize), Vec2::ONE);
+    s.distance.get_or_init(|| Arc::new(d)).clone()
 }
 
 // ---------------------------------------------------------------- distances
@@ -300,25 +318,82 @@ fn to_outline_at(
 
 // ---------------------------------------------------------------- a shape
 
-/// Heights of a height map, -1 to 1, and the lowest and highest.
-struct Heights {
-    v: Vec<f32>,
-    low: f32,
-    high: f32,
-}
-
 /// An image as a shape shows it. What the settings of the shape change is here, never in the
-/// pixels, which other shapes share.
+/// pixels, which other shapes share. All of it is computed when it is made: the parallel loops
+/// over the texels only read it.
 pub struct ImageField {
     samples: Arc<ImageSamples>,
     size: Vec2,
     mode: ImageMode,
     invert: bool,
     smooth: f32,
-    /// Distances in meters of a mask whose pixels are not square.
-    stretched: Option<Vec<f32>>,
-    /// Computed at the first use: colors do not need them.
-    heights: OnceLock<Heights>,
+    /// Signed distance of each pixel of a mask to its outline, and the meters in one unit of
+    /// it. Empty for a height map.
+    distances: (Arc<Vec<f32>>, f32),
+}
+
+/// The heights of a height map, ready to read at any point.
+pub struct Heights {
+    /// Of each pixel, -1 to 1.
+    v: Vec<f32>,
+    low: f32,
+    high: f32,
+    grid: Grid,
+}
+
+/// Where the pixels of an image are, on a drawing.
+#[derive(Clone, Copy)]
+struct Grid {
+    sides: (usize, usize),
+    /// In meters.
+    size: Vec2,
+}
+
+impl Grid {
+    /// `values` (one per pixel) at `p`, or at the nearest point of the image.
+    fn sample(&self, values: &[f32], p: Vec2) -> f32 {
+        let (w, h) = self.sides;
+        // Between the centers of the pixels, from the top of the image.
+        let place = |v: f32, n: usize| {
+            let v = (v * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            (v as usize, (v as usize + 1).min(n - 1), v.fract())
+        };
+        let (x0, x1, tx) = place(p.x / self.size.x + 0.5, w);
+        let (y0, y1, ty) = place(0.5 - p.y / self.size.y, h);
+        let row = |y: usize| {
+            let (a, b) = (values[y * w + x0], values[y * w + x1]);
+            a + (b - a) * tx
+        };
+        let (a, b) = (row(y0), row(y1));
+        a + (b - a) * ty
+    }
+}
+
+impl Heights {
+    /// The height at `p`, from -1 (black) to 1 (white), exactly 0 on mid-grey.
+    pub fn at(&self, p: Vec2) -> f32 {
+        self.grid.sample(&self.v, p)
+    }
+
+    /// How deep the value `v` of [`Self::at`] is, 0-1, over the deepest of the image, for a
+    /// shape that stands out (`up`) or that is engraved: white then goes down.
+    pub fn sunk(&self, v: f32, up: bool) -> f32 {
+        let (depth, deepest) = if up { (-v, -self.low) } else { (v, self.high) };
+        if depth > 0.0 {
+            (depth / deepest).min(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether a bevel has something to fade: a border not at mid-grey.
+    pub(crate) fn has_edge(&self) -> bool {
+        let (w, h) = self.grid.sides;
+        let v = self.v.iter().enumerate();
+        let mut rim =
+            v.filter(|(i, _)| i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1);
+        rim.any(|(_, v)| v.abs() > NEUTRAL)
+    }
 }
 
 impl ImageField {
@@ -343,16 +418,21 @@ impl ImageField {
         let sides = (samples.w as usize, samples.h as usize);
         let pixel = size / Vec2::new(samples.w as f32, samples.h as f32);
         let uneven = (pixel.x / pixel.y - 1.0).abs() > SQUARE;
-        let stretched =
-            (mode == ImageMode::Mask && uneven).then(|| outline_distance(&samples.v, sides, pixel));
+        let distances = match mode {
+            ImageMode::Height => Default::default(),
+            ImageMode::Mask if uneven => {
+                (Arc::new(outline_distance(&samples.v, sides, pixel)), 1.0)
+            }
+            // Square, or almost.
+            ImageMode::Mask => (distances(&samples), pixel.element_sum() * 0.5),
+        };
         Some(ImageField {
             samples,
             size,
             mode,
             invert,
             smooth,
-            stretched,
-            heights: OnceLock::new(),
+            distances,
         })
     }
 
@@ -365,22 +445,11 @@ impl ImageField {
         self.size / Vec2::new(self.samples.w as f32, self.samples.h as f32)
     }
 
-    /// `values` (one per pixel) at `p`, or at the nearest point of the image.
-    fn sample(&self, values: &[f32], p: Vec2) -> f32 {
-        let (w, h) = (self.samples.w as usize, self.samples.h as usize);
-        // Between the centers of the pixels, from the top of the image.
-        let place = |v: f32, n: usize| {
-            let v = (v * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-            (v as usize, (v as usize + 1).min(n - 1), v.fract())
-        };
-        let (x0, x1, tx) = place(p.x / self.size.x + 0.5, w);
-        let (y0, y1, ty) = place(0.5 - p.y / self.size.y, h);
-        let row = |y: usize| {
-            let (a, b) = (values[y * w + x0], values[y * w + x1]);
-            a + (b - a) * tx
-        };
-        let (a, b) = (row(y0), row(y1));
-        a + (b - a) * ty
+    fn grid(&self) -> Grid {
+        Grid {
+            sides: (self.samples.w as usize, self.samples.h as usize),
+            size: self.size,
+        }
     }
 
     /// Signed distance to the border of the image, in meters, negative inside.
@@ -391,11 +460,8 @@ impl ImageField {
 
     /// Signed distance of a mask to its outline alone, whatever the border of the image.
     fn outline(&self, p: Vec2) -> f32 {
-        let d = match &self.stretched {
-            Some(d) => self.sample(d, p),
-            // Square, or almost.
-            None => self.sample(&self.samples.distance, p) * self.pixel().element_sum() * 0.5,
-        };
+        let (distances, unit) = &self.distances;
+        let d = self.grid().sample(distances, p) * unit;
         if self.invert { -d } else { d }
     }
 
@@ -416,39 +482,22 @@ impl ImageField {
         }
     }
 
-    /// Height of a height map at `p`, from -1 (black) to 1 (white), exactly 0 on mid-grey.
-    /// A mask has none: 0.
-    pub fn height(&self, p: Vec2) -> f32 {
-        match self.mode {
-            ImageMode::Mask => 0.0,
-            ImageMode::Height => self.sample(&self.heights().v, p),
+    /// The heights of a height map. Not kept, since colors do not need them: what samples them
+    /// asks once, before its parallel loop. `None` for a mask.
+    pub fn heights(&self) -> Option<Heights> {
+        if self.mode == ImageMode::Mask {
+            return None;
         }
-    }
-
-    fn heights(&self) -> &Heights {
-        self.heights.get_or_init(|| {
-            let sign = if self.invert { -1.0 } else { 1.0 };
-            let v = self.samples.v.iter();
-            let v = v.map(|v| (v * 2.0 - 1.0) * sign).collect();
-            let v = blur(v, self.samples.w as usize, self.smooth);
-            Heights {
-                low: v.iter().copied().fold(0.0, f32::min),
-                high: v.iter().copied().fold(0.0, f32::max),
-                v,
-            }
+        let sign = if self.invert { -1.0 } else { 1.0 };
+        let v = self.samples.v.iter();
+        let v = v.map(|v| (v * 2.0 - 1.0) * sign).collect();
+        let v = blur(v, self.samples.w as usize, self.smooth);
+        Some(Heights {
+            low: v.iter().copied().fold(0.0, f32::min),
+            high: v.iter().copied().fold(0.0, f32::max),
+            v,
+            grid: self.grid(),
         })
-    }
-
-    /// How deep the value `v` of [`Self::height`] is, 0-1, over the deepest of the image,
-    /// for a shape that stands out (`up`) or that is engraved: white then goes down.
-    pub fn sunk(&self, v: f32, up: bool) -> f32 {
-        let h = self.heights();
-        let (depth, deepest) = if up { (-v, -h.low) } else { (v, h.high) };
-        if depth > 0.0 {
-            (depth / deepest).min(1.0)
-        } else {
-            0.0
-        }
     }
 
     /// Share (0-1) of the pixels inside a mask, or not neutral in a height map.
@@ -500,15 +549,6 @@ impl ImageField {
     /// Width in meters of the finest detail that the image can hold: a pixel.
     pub(crate) fn detail(&self) -> f32 {
         self.pixel().min_element()
-    }
-
-    /// Whether the bevel of a height map has something to fade: a border not at mid-grey.
-    pub(crate) fn has_edge(&self) -> bool {
-        let (w, h) = (self.samples.w as usize, self.samples.h as usize);
-        let v = self.heights().v.iter().enumerate();
-        let mut rim =
-            v.filter(|(i, _)| i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1);
-        rim.any(|(_, v)| v.abs() > NEUTRAL)
     }
 }
 
@@ -726,7 +766,8 @@ mod tests {
         let heights = |smooth: f32| {
             let (o, g) = step(Vec2::ONE, smooth);
             let field = ImageField::of(&o, &g).unwrap();
-            [-0.45, -0.1, 0.1, 0.45].map(|x| field.height(Vec2::new(x, 0.0)))
+            let heights = field.heights().unwrap();
+            [-0.45, -0.1, 0.1, 0.45].map(|x| heights.at(Vec2::new(x, 0.0)))
         };
         // What is not a radius does not blur.
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0] {
@@ -750,10 +791,97 @@ mod tests {
         for side in [f32::MIN_POSITIVE, 1.0, f32::MAX] {
             let (o, g) = step(Vec2::new(side, 1.0), 1.0);
             let field = ImageField::of(&o, &g).unwrap();
+            let heights = field.heights().unwrap();
             for x in [-1.0, 0.0, 0.1] {
                 let p = Vec2::new(x, 0.2);
-                assert!(field.height(p).is_finite() && field.distance(p).is_finite());
+                assert!(heights.at(p).is_finite() && field.distance(p).is_finite());
             }
+        }
+    }
+
+    /// Run `f` in a pool of `threads` and fail if it is not over in 30 s: a deadlock then
+    /// fails the test instead of hanging the suite. Its threads are left behind.
+    fn ends(threads: usize, f: impl FnOnce() + Send + 'static) {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(f);
+            let _ = done.send(());
+        });
+        let end = wait.recv_timeout(std::time::Duration::from_secs(30));
+        end.unwrap_or_else(|e| panic!("with {threads} threads: {e}"));
+    }
+
+    /// A 64 px image that no object has decoded.
+    fn waves(k: usize) -> Vec<u8> {
+        let v = image(64, 64, |x, y| ((x * 7 + y * 3 + k) % 64) as f32 / 63.0);
+        png_of(64, 64, &v)
+    }
+
+    /// The heights of an image used to be blurred, in parallel, by the first texel that asked
+    /// for them. The thread that did it took other texels while it waited, and these waited for
+    /// the heights: the bake never ended.
+    #[test]
+    fn baking_images_always_ends() {
+        for threads in [2, 4, 8] {
+            ends(threads, move || {
+                for k in 0..20 {
+                    let mut o = crate::testing::cube();
+                    o.state.paint.maps = fm_scene::paint::Maps::Pbr;
+                    o.state.paint.resolution = 64;
+                    let image = o.add_image(waves(k));
+                    // Two shapes show the same image, each with its own heights.
+                    let shape = |mode, smooth, x: f32| fm_scene::DecalShape {
+                        id: None,
+                        geom: DecalGeom::Image {
+                            image,
+                            size: Vec2::splat(0.9),
+                            mode,
+                            invert: x > 0.0,
+                            smooth,
+                        },
+                        fill: None,
+                        opacity: 1.0,
+                        softness: 0.0,
+                        clip: None,
+                        flip: true,
+                        height: 0.02,
+                        bevel: 0.05,
+                        bevel_curve: Default::default(),
+                        surface: Default::default(),
+                    };
+                    let front = |z: f32, shapes| fm_scene::Decal {
+                        name: format!("{z}"),
+                        mesh: o.node(o.root()).mesh.unwrap(),
+                        to_decal: glam::Mat4::from_translation(glam::Vec3::Z * -z),
+                        mirrored: None,
+                        depth: 0.1,
+                        max_angle: 80.0,
+                        shapes,
+                    };
+                    let decals = vec![
+                        front(1.0, vec![shape(ImageMode::Height, 4.0, 1.0)]),
+                        front(-1.0, vec![shape(ImageMode::Mask, 0.0, 0.0)]),
+                        front(1.0, vec![shape(ImageMode::Height, 2.0, 0.0)]),
+                    ];
+                    o.state.paint.decals = decals;
+                    assert!(crate::baked_maps(&o).normal.is_some());
+                }
+            });
+        }
+    }
+
+    /// The same with the pixels: whoever asks first decodes them, wherever it is.
+    #[test]
+    fn images_can_be_decoded_in_a_parallel_loop() {
+        for threads in [4, 16] {
+            ends(threads, || {
+                for k in 0..100 {
+                    let (o, g) = object(waves(k), ImageMode::Mask, Vec2::ONE, 0.0);
+                    let fields = (0..64).into_par_iter().map(|_| ImageField::of(&o, &g));
+                    assert!(fields.all(|f| f.is_some()));
+                }
+            });
         }
     }
 
