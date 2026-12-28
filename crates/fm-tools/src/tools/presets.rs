@@ -2,6 +2,7 @@
 //! with colors derived from a base color. Color maps show the hand-painted part, maps "pbr" the
 //! material: metal, roughness, relief, wear.
 
+use super::finish::MATERIAL_LENGTH_MAX;
 use fm_core::{ToolError, ToolResult};
 use fm_paint::color::shift;
 use fm_scene::paint::{
@@ -253,24 +254,25 @@ fn material(name: &str) -> Material {
 }
 
 impl Material {
-    /// Set it on `f`, with every length multiplied by `s`.
+    /// Set it on `f`, with every length multiplied by `s`, up to what `set_finish` accepts.
     fn put(self, f: &mut FinishOverride, s: f32) {
+        let scaled = |v: f32| (v * s).min(MATERIAL_LENGTH_MAX);
         f.surface = SurfaceOverride {
             metallic: Some(self.metallic),
             roughness: Some(self.roughness),
             roughness_variation: self.roughness_variation,
             ..Default::default()
         };
-        f.relief.grain = self.grain.map(|v| v * s);
+        f.relief.grain = self.grain.map(scaled);
         if let Some(j) = self.joints {
             f.relief = ReliefOverride {
-                joint: Some(j.depth * s),
-                bevel: Some(j.bevel * s),
+                joint: Some(scaled(j.depth)),
+                bevel: Some(scaled(j.bevel)),
                 cavity: Some(j.cavity),
                 ..f.relief
             };
         }
-        f.edges.round = Some(self.round * s);
+        f.edges.round = Some(scaled(self.round));
         if let Some(w) = self.wear {
             f.edges.wear = Some(w.amount);
             f.edges.wear_tint = Some(hex(w.tint));

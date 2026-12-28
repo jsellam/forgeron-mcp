@@ -938,7 +938,7 @@ No parameters.
 
 ### set_paint_mode
 
-*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and its material (PALETTE_FULL past 256 different pairs). In either mode, `maps` chooses what the object is made of: "color" (default) for one hand-painted texture, "pbr" for materials with metal, roughness and emitted light. Settings the current maps do not use are kept, and reported in `warnings` when you set them. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024,"maps":"pbr"}
+*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and, with maps "pbr", its material (PALETTE_FULL past 256 different entries). Converting with maps "color" does not keep materials: set maps "pbr" in the same call to keep them. In either mode, `maps` chooses what the object is made of: "color" (default) for one hand-painted texture, "pbr" for materials with metal, roughness and emitted light. Settings the current maps do not use are kept, and reported in `warnings` when you set them. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024,"maps":"pbr"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -972,7 +972,7 @@ No parameters.
 
 ### paint_faces
 
-*mutates*. Paint faces with a flat color ("#RRGGBB" / "#RRGGBBAA") or a palette_index. Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, and faces later split by modeling keep it. Example: paint_faces {"object":"house","node":"house","selector":{"group":"roof"},"color":"#8B3A3A"}
+*mutates*. Paint faces with a flat color ("#RRGGBB" / "#RRGGBBAA") or a palette_index. Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; with maps "pbr" the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, and faces later split by modeling keep it. Example: paint_faces {"object":"house","node":"house","selector":{"group":"roof"},"color":"#8B3A3A"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

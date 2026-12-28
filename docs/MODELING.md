@@ -336,10 +336,10 @@ outline matches from the reference's camera, and the remaining differences are d
   engine with physically based lighting. Keep the default `"color"` for a hand-painted look. Then `set_finish` with
   `surface`: bare metal is `metallic` 1 and `roughness` 0.2-0.5, varnish 0 and 0.15-0.3, stone 0 and 0.9 or more; do not
   use a `metallic` in between. The presets of `paint_material` set all of this, relief included; `bare_metal`,
-  `worn_metal`, `varnished_wood` and `plastic` are made for these maps. `edges.wear` shows another material along the edges, such as metal under chipped paint.
-  Faces painted with `paint_material` have a finish of their own: pass a `selector` to change it. Check each map with
-  `render_texture` channels `roughness`, `metallic`, `occlusion` and `emissive`; the person can do the same in the
-  view modes of the preview.
+  `worn_metal`, `varnished_wood` and `plastic` are made for these maps. `edges.wear` shows another material along the
+  edges, such as metal under chipped paint. Faces painted with `paint_material` have a finish of their own: pass a
+  `selector` to change it. Check each map with `render_texture` channels `roughness`, `metallic`, `occlusion` and
+  `emissive`; the person can do the same in the view modes of the preview.
 - **Relief without geometry** (`"maps":"pbr"` only): a normal map shows height on a flat face. It is enough for
   engraving, rivets, joints, panel lines and other details under 1-2 % of the object's size, seen from the front.
   Model anything that changes the silhouette or casts a visible shadow.

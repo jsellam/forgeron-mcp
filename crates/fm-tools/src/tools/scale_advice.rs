@@ -61,13 +61,20 @@ pub(super) fn scale_warning(
     let calls: Vec<String> = a.calls.iter().map(|(t, a)| format!("{t} {a}")).collect();
     out.push_str(&format!(": {}", calls.join(", then ")));
     let mut notes = a.notes;
-    let sharing = sharing(o, &a.joined);
-    if !sharing.is_empty() {
-        notes.push(format!(
-            "It still shares its texels with {}: pack_uvs separates them",
-            listed(&sharing)
-        ));
-    }
+    let with = listed(&sharing(o, &a.joined));
+    let shared = match (with.is_empty(), joins_copies(o, &a.joined)) {
+        (true, false) => None,
+        (false, false) => Some(format!("'{}' still shares its texels with {with}", a.into)),
+        (true, true) => Some(format!(
+            "The parts of '{}' still share their texels",
+            a.into
+        )),
+        (false, true) => Some(format!(
+            "The parts of '{}' still share their texels, with each other and with {with}",
+            a.into
+        )),
+    };
+    notes.extend(shared.map(|s| format!("{s}: pack_uvs separates them")));
     let done: Vec<&str> = a.joined.iter().map(|n| o.node_name(*n)).collect();
     nodes.retain(|n| !done.contains(n));
     if !nodes.is_empty() {
@@ -89,6 +96,8 @@ struct Advice {
     calls: Vec<(&'static str, Value)>,
     /// The nodes whose geometry goes into the new node.
     joined: Vec<NodeId>,
+    /// The name that the new node ends up with.
+    into: String,
     notes: Vec<String>,
 }
 
@@ -120,6 +129,13 @@ fn sharing<'a>(o: &'a Object, joined: &[NodeId]) -> Vec<&'a str> {
     let users = meshes.into_iter().flat_map(|m| o.mesh_users(m));
     let others = users.filter(|n| !joined.contains(n));
     others.map(|n| o.node_name(n)).collect()
+}
+
+/// Whether several of `joined` use one mesh: its copies in the new node have the same UVs.
+fn joins_copies(o: &Object, joined: &[NodeId]) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut meshes = joined.iter().filter_map(|n| o.node(*n).mesh);
+    meshes.any(|m| !seen.insert(m))
 }
 
 /// Whether a node at `m` shows relief wrong.
@@ -197,6 +213,7 @@ fn for_root(o: &Object) -> Advice {
         node: id,
         calls,
         joined: vec![id],
+        into: even,
         notes,
     }
 }
@@ -259,6 +276,7 @@ fn for_child(o: &Object, n: NodeId) -> Advice {
         node: id,
         calls,
         joined,
+        into: node.name.clone(),
         notes,
     }
 }

@@ -156,6 +156,9 @@ pub(super) struct SetFinishParams {
     pub reset: bool,
 }
 
+/// The largest height or width of relief and rounded edges, in meters.
+pub(super) const MATERIAL_LENGTH_MAX: f32 = 1.0;
+
 pub(super) fn check_range(
     v: Option<f32>,
     field: &str,
@@ -177,6 +180,10 @@ pub(super) fn check_range(
 
 pub(super) fn opt_color(v: &Option<String>, field: &str) -> ToolResult<Option<Rgba>> {
     v.as_deref().map(|c| parse_color(c, field)).transpose()
+}
+
+fn check_length(v: Option<f32>, field: &str) -> ToolResult<Option<f32>> {
+    check_range(v, field, 0.0, MATERIAL_LENGTH_MAX, false)
 }
 
 impl SetFinishParams {
@@ -209,7 +216,7 @@ impl SetFinishParams {
                     1.0,
                     false,
                 )?,
-                round: check_range(e.round, "edges.round", 0.0, 1.0, false)?,
+                round: check_length(e.round, "edges.round")?,
             };
         }
         if let Some(a) = &self.ao {
@@ -231,10 +238,10 @@ impl SetFinishParams {
         }
         if let Some(r) = &self.relief {
             o.relief = ReliefOverride {
-                joint: check_range(r.joint, "relief.joint", 0.0, 1.0, false)?,
-                bevel: check_range(r.bevel, "relief.bevel", 0.0, 1.0, false)?,
+                joint: check_length(r.joint, "relief.joint")?,
+                bevel: check_length(r.bevel, "relief.bevel")?,
                 bevel_curve: r.bevel_curve,
-                grain: check_range(r.grain, "relief.grain", 0.0, 1.0, false)?,
+                grain: check_length(r.grain, "relief.grain")?,
                 grain_scale: check_range(r.grain_scale, "relief.grain_scale", 0.0, 1000.0, true)?,
                 cavity: check_range(r.cavity, "relief.cavity", 0.0, 1.0, false)?,
             };

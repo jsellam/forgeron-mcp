@@ -446,7 +446,8 @@ fn a_new_color_keeps_the_metal_and_a_preset_replaces_it() {
     env.call(
         "set_finish",
         json!({"object": "box", "selector": faces["top"], "surface": {"metallic": 1},
-               "relief": {"grain": 0.001}, "edges": {"highlight": 0.8, "wear": 0.5, "round": 0.01}}),
+               "relief": {"joint": 0.01, "cavity": 0.9, "grain": 0.003},
+               "edges": {"highlight": 0.8, "wear": 0.5, "round": 0.02}}),
     );
     let before = op(&env, &faces["top"]).finish;
 
@@ -496,12 +497,16 @@ fn a_new_color_keeps_the_metal_and_a_preset_replaces_it() {
     let after = op(&env, &faces["top"]).finish;
     let (s, _) = state(&env);
     let resolved = s.paint.finish.resolve(&after);
-    // All of the material is the preset's.
+    // All of the material is the preset's, none of which the faces had.
     let (_, preset) = presets::expand("fabric", None, 1.0, 0).unwrap();
-    assert_eq!(resolved.surface.metallic, 0.0);
-    assert_eq!(resolved.edges.wear, 0.0);
-    assert_eq!(Some(resolved.edges.round), preset.edges.round);
-    assert_eq!(Some(resolved.relief.grain), preset.relief.grain);
+    let alone = Finish::default().resolve(&preset);
+    let had = s.paint.finish.resolve(&before);
+    assert_ne!(had.relief.grain, alone.relief.grain);
+    assert_ne!(had.edges.round, alone.edges.round);
+    assert_eq!(resolved.surface, alone.surface);
+    assert_eq!(resolved.relief, alone.relief);
+    assert_eq!(resolved.edges.wear, alone.edges.wear);
+    assert_eq!(resolved.edges.round, alone.edges.round);
     assert_eq!(after.edges.highlight, Some(0.15));
 }
 
@@ -549,8 +554,8 @@ fn a_preset_ignores_the_material_of_the_object() {
     env.call(
         "set_finish",
         json!({"object": "box", "surface": {"metallic": 1, "emissive": "#FF0000"},
-               "relief": {"joint": 0.01, "grain": 0.01},
-               "edges": {"wear": 0.5, "round": 0.01, "angle": 50}}),
+               "relief": {"joint": 0.01, "cavity": 0.9, "grain": 0.003},
+               "edges": {"wear": 0.5, "round": 0.02, "angle": 50}}),
     );
     let r = env.call(
         "paint_material",
@@ -577,6 +582,93 @@ fn a_preset_ignores_the_material_of_the_object() {
     for hidden in ["emissive", "joint", "wear"] {
         assert!(!echoed.contains(hidden), "{hidden} in {echoed}");
     }
+}
+
+/// With color maps, the material that came with a preset changes nothing later: the answers,
+/// the palette and its GLB are those of the colors alone.
+#[test]
+fn color_maps_ignore_the_material_of_a_preset() {
+    let red = json!({"color": "#C02020"});
+    // Paint two faces with `first`, one of them again in the red of a plain face, then switch.
+    let run = |name: &str, maps: &str, to: Value, first: &dyn Fn(&Env, &Value)| {
+        let env = Env::new(&format!("m16-preset-palette-{name}"));
+        let faces = textured_box(&env, maps);
+        first(&env, &faces);
+        let on_plain = paint(&env, faces["front"].clone(), red.clone());
+        assert_eq!(on_plain.get("kept_material"), None);
+        let kept = paint(&env, faces["top"].clone(), red.clone());
+        let kept = kept.get("kept_material").is_some();
+        let colors = env.engine.read("box", |o| {
+            let mesh = o.state.meshes.keys().next().unwrap();
+            Ok(fm_paint::face_colors(o, *mesh))
+        });
+        env.call("set_paint_mode", to);
+        env.call("export_glb", json!({"object": "box", "path": "box.glb"}));
+        let glb = std::fs::read(env.engine.project_dir().join("box.glb")).unwrap();
+        (kept, colors.unwrap(), state(&env).0.paint, glb)
+    };
+    let with_presets = |env: &Env, faces: &Value| {
+        for (face, preset) in [("top", "bare_metal"), ("left", "painted_metal")] {
+            let a = json!({"object": "box", "selector": faces[face], "preset": preset});
+            env.call("paint_material", a);
+        }
+    };
+    let to = |maps: Option<&str>| {
+        let mut a = json!({"object": "box", "mode": "palette"});
+        if let Some(maps) = maps {
+            a["maps"] = json!(maps);
+        }
+        a
+    };
+    // The maps after the call are what counts.
+    let (kept, colors, paint_a, glb_a) = run("a", "color", to(None), &with_presets);
+    assert!(!kept);
+    let (kept, _, paint_b, glb_b) = run("b", "pbr", to(Some("color")), &with_presets);
+    assert!(kept);
+    let (_, _, plain, glb) = run("c", "color", to(None), &|env, faces| {
+        let ids = IdList::parse(faces["left"].as_str().unwrap()).unwrap();
+        let color = colors[&ids.sorted()[0]].hex();
+        paint(env, faces["left"].clone(), json!({"color": color}));
+    });
+    assert_eq!(plain.palette.len(), 3);
+    for (paint, exported) in [(paint_a, glb_a), (paint_b, glb_b)] {
+        assert_eq!(paint.palette, plain.palette);
+        assert!(paint.palette_surface.is_empty());
+        assert!(exported == glb, "another GLB");
+    }
+    for (name, from, maps) in [("d", "color", Some("pbr")), ("e", "pbr", None)] {
+        let (_, _, paint, _) = run(name, from, to(maps), &with_presets);
+        // Red metal and plain red are two entries.
+        assert_eq!(paint.palette.len(), 4, "{name}");
+        let metals = paint.palette_surface.values();
+        let metals = metals.filter(|s| s.metallic == Some(1.0)).count();
+        assert_eq!(metals, 1, "{name}");
+    }
+}
+
+#[test]
+fn a_large_preset_has_lengths_that_set_finish_accepts() {
+    let env = Env::new("m16-preset-large");
+    let faces = textured_box(&env, "pbr");
+    for preset in presets::NAMES {
+        let r = env.call(
+            "paint_material",
+            json!({"object": "box", "selector": faces["top"], "preset": preset, "scale": 100}),
+        );
+        let ov = &r.json["finish"];
+        let mut again = json!({"object": "box", "selector": faces["top"],
+                               "edges": {"round": ov["edges"]["round"]}});
+        if let Some(relief) = ov.get("relief") {
+            again["relief"] = relief.clone();
+        }
+        env.call("set_finish", again);
+    }
+    let (_, large) = presets::expand("rough_stone", None, 100.0, 0).unwrap();
+    let (_, normal) = presets::expand("rough_stone", None, 1.0, 0).unwrap();
+    assert_eq!(large.edges.round, Some(1.0));
+    assert_eq!(large.relief.grain, Some(1.0));
+    // What color maps show keeps its size.
+    assert_eq!(large.edges.width, normal.edges.width.map(|w| w * 100.0));
 }
 
 /// The 1 m crate of [`presets_fit_a_crate`] and others, unwrapped, packed and in texture mode.
@@ -3001,8 +3093,54 @@ fn nodes_that_shared_a_mesh_still_share_texels() {
         draw_line(&env, "logo", 0.05, 0.02);
         let w = follow_scale_advice(&env, "plate");
         let with = if root { "other" } else { "plate" };
-        let note = format!("It still shares its texels with {with}: pack_uvs separates them");
+        // The geometry of the root goes to another node.
+        let name = if root { "even" } else { "other" };
+        let note = format!("'{name}' still shares its texels with {with}: pack_uvs separates them");
         assert!(w[0].contains(&note), "{note}: {w:?}");
+        assert_ne!(overlaps(&env), 0);
+        env.call("pack_uvs", json!({"object": "plate"}));
+        assert_eq!(overlaps(&env), 0);
+    }
+    // Two copies that are joined into one node share them with each other, whoever else does.
+    for more in [false, true] {
+        let env = Env::new(&format!("m16-advice-texels-joined-{more}"));
+        env.call("create_object", json!({"object": "plate"}));
+        env.call(
+            "create_plane",
+            json!({"object": "plate", "node": "wing", "parent": "plate", "size": [1, 1]}),
+        );
+        let copy = |node: &str, parent: &str, x: f32| {
+            let args = json!({"object": "plate", "source": "wing", "node": node, "parent": parent,
+                              "transform": {"position": [x, 0, 0]}});
+            env.call("instance_node", args);
+        };
+        copy("tip", "wing", 2.0);
+        if more {
+            copy("spare", "plate", -4.0);
+        }
+        env.call("unwrap", json!({"object": "plate", "method": "planar"}));
+        env.call(
+            "set_paint_mode",
+            json!({"object": "plate", "mode": "texture", "resolution": 512, "maps": "pbr"}),
+        );
+        env.call(
+            "paint_decal",
+            json!({"object": "plate", "node": "wing", "name": "logo",
+                   "at": {"point": [0, 0, 0], "normal": [0, 1, 0]},
+                   "shapes": [{"stroke": {"points": [[-0.3, 0], [0.3, 0]], "width": 0.05},
+                               "height": -0.001, "bevel": 0.02}]}),
+        );
+        env.call(
+            "set_transform",
+            json!({"object": "plate", "node": "wing", "scale": [1.5, 1, 1]}),
+        );
+        let w = follow_scale_advice(&env, "plate");
+        let note = if more {
+            "The parts of 'wing' still share their texels, with each other and with spare: pack_uvs separates them"
+        } else {
+            "The parts of 'wing' still share their texels: pack_uvs separates them"
+        };
+        assert!(w[0].contains(note), "{note}: {w:?}");
         assert_ne!(overlaps(&env), 0);
         env.call("pack_uvs", json!({"object": "plate"}));
         assert_eq!(overlaps(&env), 0);

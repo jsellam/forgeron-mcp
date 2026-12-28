@@ -272,7 +272,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Switch paint mode. \"palette\" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. \
 \"texture\": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and \
-paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and its material (PALETTE_FULL past 256 different pairs). \
+paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and, with maps \"pbr\", its material (PALETTE_FULL past 256 different entries). Converting with maps \"color\" does not keep materials: set maps \"pbr\" in the same call to keep them. \
 In either mode, `maps` chooses what the object is made of: \"color\" (default) for one hand-painted texture, \"pbr\" for materials with metal, roughness and emitted light. \
 Settings the current maps do not use are kept, and reported in `warnings` when you set them. \
 Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\":1024,\"maps\":\"pbr\"}",
@@ -303,7 +303,7 @@ Example: set_palette_color {\"object\":\"house\",\"index\":0,\"color\":\"#B03A2E
             Mutate,
             Object,
             "Paint faces with a flat color (\"#RRGGBB\" / \"#RRGGBBAA\") or a palette_index. \
-Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, \
+Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; with maps \"pbr\" the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, \
 and faces later split by modeling keep it. Example: paint_faces {\"object\":\"house\",\"node\":\"house\",\"selector\":{\"group\":\"roof\"},\"color\":\"#8B3A3A\"}",
             paint_faces,
         ),
@@ -571,6 +571,7 @@ struct Painted {
     /// Other nodes sharing the mesh.
     instances: Vec<String>,
     /// Whether a painted face shows a material it had before, its own or the object's.
+    /// Never with color maps, which do not show materials.
     kept_material: bool,
 }
 
@@ -585,18 +586,19 @@ fn assign_op(
 ) -> ToolResult<Painted> {
     let mesh = o.require_mesh(node)?;
     let paint = &o.state.paint;
-    let kept_material = faces.iter().any(|&f| {
-        let slot = mesh.face(f).and_then(|x| x.paint);
-        let old = slot.and_then(|s| paint.ops.get(s as usize));
-        // Resolved: the material may be the object's, or be cancelled on these faces.
-        let mut kept = paint
-            .finish
-            .resolve(&old.map(|x| x.finish).unwrap_or_default());
-        if surface.is_some() {
-            kept.surface = SurfaceFinish::default();
-        }
-        has_material(&kept)
-    });
+    let kept_material = paint.maps == Maps::Pbr
+        && faces.iter().any(|&f| {
+            let slot = mesh.face(f).and_then(|x| x.paint);
+            let old = slot.and_then(|s| paint.ops.get(s as usize));
+            // Resolved: the material may be the object's, or be cancelled on these faces.
+            let mut kept = paint
+                .finish
+                .resolve(&old.map(|x| x.finish).unwrap_or_default());
+            if surface.is_some() {
+                kept.surface = SurfaceFinish::default();
+            }
+            has_material(&kept)
+        });
     let instances = retarget(o, node, faces, |old| {
         let mut finish = old.map(|x| x.finish).unwrap_or_default();
         if let Some(s) = surface {
@@ -778,6 +780,9 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
                 gc_ops(o);
             }
             (PaintMode::Texture, PaintMode::Palette) => {
+                // Color maps have no use for materials: entries are then told apart by color
+                // only, or one color would take several entries for no visible reason.
+                let materials = p.maps.unwrap_or(o.state.paint.maps) == Maps::Pbr;
                 let mut approximated = 0;
                 let mut slots: BTreeMap<u32, BTreeMap<u32, Option<u16>>> = BTreeMap::new();
                 let mut palette = o.state.paint.clone();
@@ -792,13 +797,15 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
                                 if !matches!(op.kind, PaintKind::Fill { .. }) {
                                     approximated += 1;
                                 }
-                                let resolved = o.state.paint.finish.resolve(&op.finish);
-                                let material = palette_material(&resolved.surface);
-                                Some(
-                                    palette
-                                        .find_or_add_material(colors[&fid], &material)
-                                        .ok_or_else(|| palette_full(o))?,
-                                )
+                                let color = colors[&fid];
+                                let entry = if materials {
+                                    let resolved = o.state.paint.finish.resolve(&op.finish);
+                                    let material = palette_material(&resolved.surface);
+                                    palette.find_or_add_material(color, &material)
+                                } else {
+                                    palette.find_or_add(color)
+                                };
+                                Some(entry.ok_or_else(|| palette_full(o))?)
                             }
                         };
                         per.insert(fid, slot);
