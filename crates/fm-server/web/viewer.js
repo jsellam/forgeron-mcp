@@ -210,16 +210,21 @@ composer.addPass(new OutputPass());
 // ------------------------------------------------------------------ apply settings
 
 // A photographed studio with two softboxes, served by the daemon and loaded at its first use.
-// The drawn studio stands in until it is there, and stays if it cannot be read.
+// The drawn studio stands in until it is there. If it cannot be read, the drawn one stays until
+// the settings or the model change, which tries again.
 let photoMap = null;
 let photoLoad = null;
 function photoEnvironment() {
+  if (photoMap) return photoMap;
   photoLoad ??= new HDRLoader().loadAsync('photo-studio.hdr').then((texture) => {
     photoMap = pmrem.fromEquirectangular(texture).texture;
     texture.dispose();
     applyPbr();
-  }).catch((e) => console.warn('photo-studio.hdr:', e));
-  return photoMap ?? envMap;
+  }).catch((e) => {
+    photoLoad = null;
+    console.warn('photo-studio.hdr:', e);
+  });
+  return envMap;
 }
 
 function pbrEnvironment() {

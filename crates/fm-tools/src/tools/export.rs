@@ -6,8 +6,8 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ToolError, ToolResult};
 use fm_export::{
-    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, Tangents,
-    TextureFilter, write_glb,
+    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, NotFinite,
+    Tangents, TextureFilter, write_glb,
 };
 use fm_scene::paint::{Maps, PaintMode};
 use fm_scene::{MeshId, NodeId, Object};
@@ -322,7 +322,26 @@ fn do_export(
         },
     };
     write_glb(&scene).map_err(|e| {
-        ToolError::invalid(format!("cannot export: {e}"))
+        let (object, why) = match e {
+            NotFinite::Mesh(i) => {
+                let name = &scene.meshes[i].name;
+                let why = format!("the mesh of '{name}' has numbers that are not finite");
+                (meshes[i].1, why)
+            }
+            NotFinite::Node(i) => {
+                // The nodes of an object follow its root.
+                let k = scene.roots.partition_point(|&r| r <= i) - 1;
+                let end = scene.roots.get(k + 1).copied();
+                let nodes = &scene.nodes[i..end.unwrap_or(scene.nodes.len())];
+                // Next to others, an object is moved by its size: a bad node inside it spoils
+                // the place of its root too, and is the one to repair.
+                let inside = nodes[1..].iter().find(|n| !n.is_finite());
+                let name = &inside.unwrap_or(&nodes[0]).name;
+                let why = format!("node '{name}' has a transform that is not finite");
+                (objs[k], why)
+            }
+        };
+        ToolError::invalid(format!("cannot export object '{}': {why}", object.name))
             .hint("set that transform again, or remove the faces with bad positions or UVs")
     })
 }

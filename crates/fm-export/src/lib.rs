@@ -18,6 +18,23 @@ pub struct ExportNode {
     pub children: Vec<usize>,
 }
 
+impl ExportNode {
+    /// Whether viewers can read its transform.
+    pub fn is_finite(&self) -> bool {
+        // A rotation next to zero has no direction left.
+        let rotation = self.rotation.normalize();
+        self.translation.is_finite() && rotation.is_finite() && self.scale.is_finite()
+    }
+}
+
+/// What has numbers that are infinite or not numbers: an index into the meshes or the nodes of
+/// the [`ExportScene`]. Viewers refuse such a file, or show nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFinite {
+    Mesh(usize),
+    Node(usize),
+}
+
 /// Vertex color of a face.
 pub type ColorFn<'a> = dyn Fn(FaceId) -> [u8; 4] + 'a;
 
@@ -312,9 +329,8 @@ fn material(m: &ExportMaterial, bin: &mut Bin, textures: &mut Textures) -> Value
 /// Lets emitted light exceed 1. Viewers without it show the glow dimmer, so it is never required.
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
 
-/// Write a GLB file. The error says which mesh or node has numbers that are infinite or not
-/// numbers: viewers refuse such a file, or show nothing.
-pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), String> {
+/// Write a GLB file, unless it would hold numbers that viewers cannot read.
+pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), NotFinite> {
     let mut bin = Bin {
         data: Vec::new(),
         views: Vec::new(),
@@ -326,7 +342,7 @@ pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), String> 
         ..Default::default()
     };
     let mut meshes = Vec::new();
-    for em in &scene.meshes {
+    for (i, em) in scene.meshes.iter().enumerate() {
         let tangents = match scene.tangents {
             Tangents::Auto => scene
                 .materials
@@ -347,10 +363,7 @@ pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), String> 
             && g.uvs.iter().all(|v| v.is_finite())
             && g.tangents.iter().all(|v| v.is_finite());
         if !finite {
-            return Err(format!(
-                "the mesh of '{}' has numbers that are not finite",
-                em.name
-            ));
+            return Err(NotFinite::Mesh(i));
         }
         let mut attrs = serde_json::Map::new();
         attrs.insert("POSITION".into(), json!(bin.floats(&pos, "VEC3", n, true)));
@@ -387,15 +400,8 @@ pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), String> 
         };
         meshes.push(json!({ "name": em.name, "primitives": [{ "attributes": attrs, "indices": indices, "material": em.material, "mode": 4 }] }));
     }
-    for n in &scene.nodes {
-        // A rotation next to zero has no direction left.
-        let rotation = n.rotation.normalize();
-        if !(n.translation.is_finite() && rotation.is_finite() && n.scale.is_finite()) {
-            return Err(format!(
-                "node '{}' has a transform that is not finite",
-                n.name
-            ));
-        }
+    if let Some(i) = scene.nodes.iter().position(|n| !n.is_finite()) {
+        return Err(NotFinite::Node(i));
     }
     let mut root = json!({
         "asset": { "version": "2.0", "generator": scene.generator },

@@ -432,18 +432,60 @@ fn numbers_that_are_not_finite_are_not_exported() {
         e.message
     };
     let lamp = fixture(5).find_node("lamp").unwrap();
-    let node = "cannot export: node 'lamp' has a transform that is not finite";
+    let node = "cannot export object 'v5': node 'lamp' has a transform that is not finite";
     let still = glam::Quat::from_xyzw(0.0, 0.0, 0.0, 1e-30);
     let e = refused(&|s| s.nodes.get_mut(&lamp).unwrap().rotation = still);
     assert_eq!(e, node);
     let e = refused(&|s| s.nodes.get_mut(&lamp).unwrap().scale.x = f32::INFINITY);
     assert_eq!(e, node);
-    let mesh = "cannot export: the mesh of 'old' has numbers that are not finite";
+    let mesh = "cannot export object 'v5': the mesh of 'old' has numbers that are not finite";
     let e = refused(&|s| {
         let mesh = Arc::make_mut(s.meshes.get_mut(&0).unwrap());
         mesh.face_mut(3).unwrap().uvs.as_mut().unwrap()[0].x = f32::NAN;
     });
     assert_eq!(e, mesh);
+}
+
+/// The nodes of two objects can have the same names: the message says which object to repair.
+#[test]
+fn a_scene_that_cannot_be_exported_names_the_object() {
+    let env = Env::new("m16-not-finite-scene");
+    let lamp = fixture(5).find_node("lamp").unwrap();
+    let put = |name: &str, damage: &dyn Fn(&mut ObjectState)| {
+        let mut o = fixture(5);
+        o.name = name.into();
+        o.state.paint.resolution = 64;
+        damage(&mut o.state);
+        env.engine.insert_object_quiet(o).unwrap();
+    };
+    let transform = |s: &mut ObjectState| s.nodes.get_mut(&lamp).unwrap().scale.x = f32::INFINITY;
+    let mesh = |s: &mut ObjectState| {
+        let mesh = Arc::make_mut(s.meshes.get_mut(&0).unwrap());
+        mesh.face_mut(3).unwrap().uvs.as_mut().unwrap()[0].x = f32::NAN;
+    };
+    let cases: [(&dyn Fn(&mut ObjectState), &str); 2] = [
+        (&transform, "node 'lamp' has a transform that is not finite"),
+        (&mesh, "the mesh of 'old' has numbers that are not finite"),
+    ];
+    for (damage, why) in cases {
+        for bad in ["left", "right"] {
+            for name in ["left", "right"] {
+                put(name, if name == bad { damage } else { &|_| {} });
+            }
+            let expected = format!("cannot export object '{bad}': {why}");
+            let names = ["left", "right"].map(String::from);
+            let e = env.err(
+                "export_scene_glb",
+                json!({"objects": names, "path": "scene.glb"}),
+            );
+            assert_eq!(e.message, expected);
+            let shown = fm_tools::tools::export::preview_glb(&env.engine, &names);
+            assert_eq!(shown.err().unwrap().message, expected);
+            for name in ["left", "right"] {
+                env.call("delete_object", json!({"object": name}));
+            }
+        }
+    }
 }
 
 /// Numbers that are the same on every run (SplitMix64).
