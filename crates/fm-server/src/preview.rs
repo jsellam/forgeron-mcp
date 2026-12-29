@@ -26,6 +26,8 @@ pub use tokio_util::sync::CancellationToken;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const VIEWER_JS: &str = include_str!("../web/viewer.js");
+/// "Studio Kontrast 04" by Grzegorz Wronkowski, Poly Haven, CC0.
+const PHOTO_STUDIO: &[u8] = include_bytes!("../web/photo-studio.hdr");
 
 type Body = BoxBody<Bytes, Infallible>;
 type OnActivity = Arc<dyn Fn() + Send + Sync>;
@@ -348,6 +350,7 @@ async fn handle(sh: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body
     let resp = match rest.as_str() {
         "" | "index.html" => respond(StatusCode::OK, "text/html; charset=utf-8", INDEX_HTML),
         "viewer.js" => respond(StatusCode::OK, "text/javascript; charset=utf-8", VIEWER_JS),
+        "photo-studio.hdr" => respond(StatusCode::OK, "image/vnd.radiance", PHOTO_STUDIO),
         "api/scene" => {
             touch(&sh);
             // Reading waits for the edit in progress, if any: not on the async workers.
@@ -573,6 +576,14 @@ mod tests {
         assert_eq!(page.status(), 200);
         assert!(page.text().await.unwrap().contains("viewer.js"));
 
+        // The one other file that the page asks for by name.
+        assert!(VIEWER_JS.contains("loadAsync('photo-studio.hdr')"));
+        let hdr = http.get(format!("{base}photo-studio.hdr")).send().await;
+        let hdr = hdr.unwrap();
+        assert_eq!(hdr.status(), 200);
+        assert_eq!(hdr.headers()["content-type"], "image/vnd.radiance");
+        assert!(hdr.bytes().await.unwrap().starts_with(b"#?RADIANCE\n"));
+
         let scene: serde_json::Value = http
             .get(format!("{base}api/scene"))
             .send()
@@ -713,7 +724,8 @@ mod tests {
         }
     }
 
-    /// The environments are drawn in the page: it downloads three.js and nothing else.
+    /// The environments are drawn in the page or served by the daemon: it downloads three.js and
+    /// nothing else.
     #[test]
     fn the_page_downloads_only_three() {
         let three = "https://cdn.jsdelivr.net/npm/three@0.187.0/";

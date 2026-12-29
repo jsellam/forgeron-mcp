@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -43,7 +44,7 @@ const MAP_MODES = {
   'Occlusion': 'map-occlusion',
   'Emissive': 'map-emissive',
 };
-const ENVIRONMENTS = { 'Studio': 'studio', 'Outdoor': 'outdoor' };
+const ENVIRONMENTS = { 'Studio': 'studio', 'Photo studio (HDR)': 'photo', 'Outdoor': 'outdoor' };
 const TONE_MAPPINGS = {
   'Neutral': THREE.NeutralToneMapping,
   'AgX': THREE.AgXToneMapping,
@@ -208,6 +209,27 @@ composer.addPass(new OutputPass());
 
 // ------------------------------------------------------------------ apply settings
 
+// A photographed studio with two softboxes, served by the daemon and loaded at its first use.
+// The drawn studio stands in until it is there, and stays if it cannot be read.
+let photoMap = null;
+let photoLoad = null;
+function photoEnvironment() {
+  photoLoad ??= new HDRLoader().loadAsync('photo-studio.hdr').then((texture) => {
+    photoMap = pmrem.fromEquirectangular(texture).texture;
+    texture.dispose();
+    applyPbr();
+  }).catch((e) => console.warn('photo-studio.hdr:', e));
+  return photoMap ?? envMap;
+}
+
+function pbrEnvironment() {
+  switch (settings.pbrEnvironment) {
+    case 'photo': return photoEnvironment();
+    case 'outdoor': return outdoorEnvironment();
+    default: return envMap;
+  }
+}
+
 const lineMaterial = new THREE.LineBasicMaterial();
 const hiddenMaterial = new THREE.MeshBasicMaterial({ visible: false });
 
@@ -258,8 +280,7 @@ function applyPbr() {
   model.traverse((o) => {
     const m = o.userData.material;
     if (!m || !isPbr(m)) return;
-    m.envMap = !settings.environment ? null
-      : settings.pbrEnvironment === 'outdoor' ? outdoorEnvironment() : envMap;
+    m.envMap = settings.environment ? pbrEnvironment() : null;
     m.envMapIntensity = settings.pbrEnvIntensity;
     m.envMapRotation.y = THREE.MathUtils.degToRad(settings.pbrEnvRotation);
     m.aoMapIntensity = bakedAO.value;
