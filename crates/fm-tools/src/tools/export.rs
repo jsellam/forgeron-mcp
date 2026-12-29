@@ -385,21 +385,13 @@ fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolO
     if names.is_empty() {
         return Err(ToolError::invalid("there are no objects to export"));
     }
-    let arcs = names
-        .iter()
-        .map(|n| ctx.engine.object(n))
-        .collect::<ToolResult<Vec<_>>>()?;
-    let guards: Vec<_> = arcs
-        .iter()
-        .map(|a| a.read().unwrap_or_else(|e| e.into_inner()))
-        .collect();
-    let objs: Vec<&Object> = guards.iter().map(|g| &**g).collect();
-    let (bytes, stats) = do_export(&objs, false, p.texture_filter, true, p.tangents)?;
-    let warnings = objs
-        .iter()
-        .filter_map(|o| Some(format!("{}: {}", o.name, relief_warning(o, false)?)));
-    let warnings = warnings.collect();
-    drop(guards);
+    let (bytes, stats, warnings) = ctx.engine.read_many(&names, |objs| {
+        let (bytes, stats) = do_export(objs, false, p.texture_filter, true, p.tangents)?;
+        let warnings = objs
+            .iter()
+            .filter_map(|o| Some(format!("{}: {}", o.name, relief_warning(o, false)?)));
+        Ok((bytes, stats, warnings.collect()))
+    })?;
     write_atomic(&path, &bytes)?;
     let answer = json!({
         "objects": names, "path": path.display().to_string(),
@@ -431,20 +423,13 @@ pub fn preview_glb(engine: &crate::Engine, objects: &[String]) -> ToolResult<Pre
     if names.is_empty() {
         return Err(ToolError::invalid("there are no objects to show"));
     }
-    let arcs = names
-        .iter()
-        .map(|n| engine.object(n))
-        .collect::<ToolResult<Vec<_>>>()?;
-    let guards: Vec<_> = arcs
-        .iter()
-        .map(|a| a.read().unwrap_or_else(|e| e.into_inner()))
-        .collect();
-    let objs: Vec<&Object> = guards
-        .iter()
-        .map(|g| &**g)
-        .filter(|o| o.face_count() > 0)
-        .collect();
-    let versions = guards.iter().map(|g| (g.name.clone(), g.version)).collect();
+    engine.read_many(&names, build_preview)
+}
+
+fn build_preview(all: &[&Object]) -> ToolResult<PreviewGlb> {
+    let versions = all.iter().map(|o| (o.name.clone(), o.version)).collect();
+    let mut objs = all.to_vec();
+    objs.retain(|o| o.face_count() > 0);
     if objs.is_empty() {
         return Err(
             ToolError::invalid("nothing to show yet: the objects have no geometry")

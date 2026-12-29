@@ -365,6 +365,26 @@ impl Engine {
         f(&obj)
     }
 
+    /// Read several objects at once, given to `f` in the order of `names` (a name can be
+    /// repeated). Never lock two objects any other way. A thread that locks one twice, or two
+    /// threads that lock the same ones in different orders, wait forever once a writer waits
+    /// between their locks: so each is locked once, in one order for everybody.
+    pub fn read_many<R>(
+        &self,
+        names: &[String],
+        f: impl FnOnce(&[&Object]) -> ToolResult<R>,
+    ) -> ToolResult<R> {
+        let arcs = names
+            .iter()
+            .map(|n| self.object(n))
+            .collect::<ToolResult<Vec<_>>>()?;
+        // By address, which a rename does not change.
+        let locks: BTreeMap<_, _> = arcs.iter().map(|a| (Arc::as_ptr(a), a)).collect();
+        let guards: BTreeMap<_, _> = locks.into_iter().map(|(at, a)| (at, read(a))).collect();
+        let objects: Vec<&Object> = arcs.iter().map(|a| &*guards[&Arc::as_ptr(a)]).collect();
+        f(&objects)
+    }
+
     fn check_owner(&self, ctx: &ToolContext, obj: &mut Object) -> ToolResult<()> {
         if let (Some(owner), Some(seen)) = (&obj.owner, obj.owner_seen) {
             if seen.elapsed() > self.config.owner_timeout {
