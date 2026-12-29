@@ -488,6 +488,60 @@ fn a_scene_that_cannot_be_exported_names_the_object() {
     }
 }
 
+#[test]
+fn a_hidden_object_does_not_change_which_one_is_named() {
+    let env = Env::new("m16-not-finite-hidden");
+    let lamp = fixture(5).find_node("lamp").unwrap();
+    for hidden in ["left", "right", "third"] {
+        for bad in ["left", "right", "third"] {
+            for name in ["left", "right", "third"] {
+                let mut o = fixture(5);
+                o.name = name.into();
+                o.state.paint.resolution = 64;
+                let root = o.root();
+                o.state.nodes.get_mut(&root).unwrap().visible = name != hidden;
+                if name == bad {
+                    o.state.nodes.get_mut(&lamp).unwrap().scale.x = f32::INFINITY;
+                }
+                env.engine.insert_object_quiet(o).unwrap();
+            }
+            let args = json!({"objects": ["left", "right", "third"], "path": "scene.glb"});
+            if bad == hidden {
+                // Its numbers are not written.
+                env.call("export_scene_glb", args);
+                let glb = std::fs::read(env.engine.project_dir().join("scene.glb")).unwrap();
+                let (doc, _) = glb_chunks(&glb);
+                let roots = doc["scenes"][0]["nodes"].as_array().unwrap();
+                assert_eq!(roots.len(), 2, "{roots:?}");
+                assert_ne!(roots[0], roots[1]);
+            } else {
+                let e = env.err("export_scene_glb", args);
+                let why = "node 'lamp' has a transform that is not finite";
+                assert_eq!(e.message, format!("cannot export object '{bad}': {why}"));
+            }
+            for name in ["left", "right", "third"] {
+                env.call("delete_object", json!({"object": name}));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_bad_node_is_named() {
+    let env = Env::new("m16-not-finite-first");
+    let mut o = fixture(5);
+    let root = o.root();
+    for name in ["one", "two"] {
+        let id = o.add_node(name, root).unwrap();
+        o.state.nodes.get_mut(&id).unwrap().scale.x = f32::INFINITY;
+    }
+    o.state.paint.resolution = 64;
+    env.engine.insert_object_quiet(o).unwrap();
+    let e = env.err("export_glb", json!({"object": "v5", "path": "v5.glb"}));
+    let why = "cannot export object 'v5': node 'one' has a transform that is not finite";
+    assert_eq!(e.message, why);
+}
+
 /// Numbers that are the same on every run (SplitMix64).
 struct Dice(u64);
 

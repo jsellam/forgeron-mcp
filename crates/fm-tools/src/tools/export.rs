@@ -186,14 +186,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> ToolResult<()> {
     })
 }
 
-/// Collect export nodes of one object (appended to `nodes`). Returns the root index.
+/// Collect export nodes of one object (appended to `nodes`). Returns the root index, `None`
+/// when the root is hidden: nothing of the object is written.
 fn collect<'a>(
     o: &'a Object,
     include_hidden: bool,
     nodes: &mut Vec<ExportNode>,
     meshes: &mut Vec<(MeshId, &'a Object)>,
     mesh_index: &mut BTreeMap<(String, MeshId), usize>,
-) -> usize {
+) -> Option<usize> {
     fn walk<'a>(
         o: &'a Object,
         id: NodeId,
@@ -229,7 +230,7 @@ fn collect<'a>(
         nodes[idx].children = children;
         Some(idx)
     }
-    walk(o, o.root(), include_hidden, nodes, meshes, mesh_index).unwrap_or(0)
+    walk(o, o.root(), include_hidden, nodes, meshes, mesh_index)
 }
 
 fn do_export(
@@ -243,9 +244,13 @@ fn do_export(
     let mut meshes: Vec<(MeshId, &Object)> = Vec::new();
     let mut mesh_index = BTreeMap::new();
     let mut roots = Vec::new();
+    // The object of each node.
+    let mut owners: Vec<&Object> = Vec::new();
     let mut x = 0.0f32;
     for o in objs {
         let r = collect(o, include_hidden, &mut nodes, &mut meshes, &mut mesh_index);
+        owners.resize(nodes.len(), o);
+        let Some(r) = r else { continue };
         if side_by_side && let Some((lo, hi)) = o.world_bounds(o.root(), include_hidden) {
             nodes[r].translation += Vec3::new(x - lo.x, 0.0, 0.0);
             x += (hi.x - lo.x) + 1.0;
@@ -329,16 +334,18 @@ fn do_export(
                 (meshes[i].1, why)
             }
             NotFinite::Node(i) => {
-                // The nodes of an object follow its root.
-                let k = scene.roots.partition_point(|&r| r <= i) - 1;
-                let end = scene.roots.get(k + 1).copied();
-                let nodes = &scene.nodes[i..end.unwrap_or(scene.nodes.len())];
                 // Next to others, an object is moved by its size: a bad node inside it spoils
                 // the place of its root too, and is the one to repair.
-                let inside = nodes[1..].iter().find(|n| !n.is_finite());
-                let name = &inside.unwrap_or(&nodes[0]).name;
-                let why = format!("node '{name}' has a transform that is not finite");
-                (objs[k], why)
+                let o = owners[i];
+                let bad = &scene.nodes[i];
+                let moved = scene.roots.contains(&i)
+                    && !bad.translation.is_finite()
+                    && o.node(o.root()).translation.is_finite();
+                let mut others = scene.nodes.iter().zip(&owners).skip(i + 1);
+                let inside = others.find(|(n, of)| std::ptr::eq(**of, o) && !n.is_finite());
+                let bad = inside.filter(|_| moved).map_or(bad, |(n, _)| n);
+                let why = format!("node '{}' has a transform that is not finite", bad.name);
+                (o, why)
             }
         };
         ToolError::invalid(format!("cannot export object '{}': {why}", object.name))
