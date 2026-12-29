@@ -117,8 +117,8 @@ pub fn tools() -> Vec<ToolSpec> {
         "server",
         ToolKind::Read,
         Scope::Server,
-        "Return the modeling guide: how to build an asset that matches its reference (silhouette-first block-out, \
-shaping at vertex level, secondary details, checking against the reference, paint, export) and the mistakes to avoid. \
+        "Return the modeling guide: how to build an asset that matches its reference (polygon budget and kind of paint, silhouette-first block-out, \
+shaping at vertex level, secondary details, checking against the reference, paint, PBR textures, export) and the mistakes to avoid. \
 Without a topic: the principles, the workflow and the list of topics. Read it before modeling, and the topic of each \
 stage when you reach it. Example: guide {}; guide {\"topic\":\"blockout\"}",
         guide,
@@ -153,6 +153,9 @@ mod tests {
             "shaping",
             "detail",
             "checking",
+            "brief",
+            "paint",
+            "texture",
             "cli",
             "mistakes",
         ] {

@@ -96,6 +96,7 @@ fn guide_names_existing_tools_and_parameters() {
         "forgeron-mcp",
         "low",
         "body",
+        "px_per_m",
         // paint_material presets (a free string parameter, not an enum)
         "wood_planks",
         "stone_bricks",
