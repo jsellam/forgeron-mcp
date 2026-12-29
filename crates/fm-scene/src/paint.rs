@@ -351,15 +351,8 @@ impl FinishOverride {
             && self.relief.is_empty()
     }
 
-    /// Whether a material setting is set: `surface`, `relief`, or the wear or rounding of
-    /// the edges. The other fields change how the paint looks, not what it is made of.
-    pub fn has_material(&self) -> bool {
-        let mut rest = *self;
-        rest.clear_material();
-        rest != *self
-    }
-
-    /// Unset the material settings (see [`Self::has_material`]), keeping the others.
+    /// Unset the material settings: `surface`, `relief`, and the wear and rounding of the
+    /// edges. The other fields change how the paint looks, not what it is made of: they stay.
     pub fn clear_material(&mut self) {
         self.surface = SurfaceOverride::default();
         self.relief = ReliefOverride::default();
@@ -638,10 +631,9 @@ mod tests {
 
     #[test]
     fn material_sections_resolve_and_clear() {
+        // A highlight is not a material.
         let mut o = FinishOverride::default();
-        assert!(!o.has_material());
         o.edges.highlight = Some(0.6);
-        assert!(!o.has_material(), "a highlight is not a material");
         let only_highlight = o;
         for set in [
             |o: &mut FinishOverride| o.surface.metallic = Some(1.0),
@@ -654,8 +646,10 @@ mod tests {
         ] {
             let mut one = FinishOverride::default();
             set(&mut one);
-            assert!(one.has_material() && !one.is_empty(), "{one:?}");
+            assert!(!one.is_empty(), "{one:?}");
             o.merge(&one);
+            one.clear_material();
+            assert!(one.is_empty(), "{one:?}");
         }
 
         let r = Finish::default().resolve(&o);

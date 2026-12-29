@@ -2066,10 +2066,6 @@ fn golden_engraved_plate() {
     check_golden("m16_engraved_plate", &r.images[0].png);
 }
 
-/// Presets, relief and drawings together: a crate of planks with worn metal corners, held by
-/// domed rivets, and an engraved brass plate. The plate and the corners are geometry of their own,
-/// or the joints of the planks would show through them. Under the render, the maps: color, normal,
-/// then occlusion, roughness and metallic. Look at the golden image before you replace it.
 /// The showcase of the maps: a crate of planks, worn metal corners with rivets and an engraved
 /// brass plate, unwrapped and painted, as "crate".
 fn showcase(env: &Env) {
@@ -2175,6 +2171,10 @@ fn showcase(env: &Env) {
     );
 }
 
+/// Presets, relief and drawings together: a crate of planks with worn metal corners, held by
+/// domed rivets, and an engraved brass plate. The plate and the corners are geometry of their own,
+/// or the joints of the planks would show through them. Under the render, the maps: color, normal,
+/// then occlusion, roughness and metallic. Look at the golden image before you replace it.
 #[test]
 fn golden_showcase() {
     let env = Env::new("m16-golden-showcase");
@@ -3292,15 +3292,34 @@ fn the_showcase_glb_is_well_formed() {
         let r = env.call("export_glb", json!({"object": "crate", "path": name}));
         std::fs::read(r.json["path"].as_str().unwrap()).unwrap()
     };
-    let used = assert_well_formed(&export("showcase.glb"));
+    let assert_maps = |glb: &[u8], glows: bool| {
+        let (json, _) = glb_chunks(glb);
+        assert!(!list(&json, "materials").is_empty());
+        for m in list(&json, "materials") {
+            let pbr = &m["pbrMetallicRoughness"];
+            for texture in [
+                &m["normalTexture"],
+                &pbr["metallicRoughnessTexture"],
+                &m["occlusionTexture"],
+            ] {
+                assert!(texture["index"].is_u64(), "{m}");
+            }
+            assert_eq!(m["emissiveTexture"]["index"].is_u64(), glows, "{m}");
+        }
+    };
+    let glb = export("showcase.glb");
+    let used = assert_well_formed(&glb);
     assert_eq!(used, BTreeSet::new(), "nothing glows");
+    assert_maps(&glb, false);
     // The same with a glowing plate, for the emissive texture and its extension.
     env.call(
         "set_finish",
         json!({"object": "crate", "node": "plate",
                "surface": {"emissive": "#FFAA33", "emissive_strength": 3}}),
     );
-    let used = assert_well_formed(&export("glowing.glb"));
+    let glb = export("glowing.glb");
+    assert_maps(&glb, true);
+    let used = assert_well_formed(&glb);
     assert_eq!(
         used,
         BTreeSet::from(["KHR_materials_emissive_strength".to_string()])

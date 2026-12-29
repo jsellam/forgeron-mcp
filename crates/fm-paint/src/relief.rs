@@ -31,8 +31,8 @@ pub fn curve(c: BevelCurve, t: f32) -> f32 {
     }
 }
 
-/// The part (0-1) of its full height that a shape reaches `inside` its outline. Without a
-/// bevel it is a step.
+/// The part (0-1) of its full height that a shape reaches at the distance `inside` its outline
+/// (negative outside). Without a bevel it is a step. One that goes down follows the same curve.
 fn rise(inside: f32, bevel: f32, c: BevelCurve) -> f32 {
     if bevel > 0.0 {
         curve(c, inside / bevel)
@@ -46,12 +46,6 @@ fn rise(inside: f32, bevel: f32, c: BevelCurve) -> f32 {
 /// The width of a bevel stored as `bevel`: 0 means as wide as its shape is high or deep.
 pub(crate) fn bevel_width(bevel: f32, height: f32) -> f32 {
     if bevel > 0.0 { bevel } else { height.abs() }
-}
-
-/// Height at the distance `inside` the outline (positive inside, negative outside) of a
-/// shape of full `height`. A negative one goes down along the same curve.
-pub fn profile(inside: f32, height: f32, bevel: f32, c: BevelCurve) -> f32 {
-    height * rise(inside, bevel, c)
 }
 
 /// Signed distance from `p` to an ellipse centered on the origin, negative inside. Exact,
@@ -566,20 +560,19 @@ mod tests {
     }
 
     #[test]
-    fn profiles_rise_from_the_outline_inward() {
-        for (inside, h) in [
+    fn shapes_rise_from_the_outline_inward() {
+        for (inside, part) in [
             (-1.0, 0.0),
             (0.0, 0.0),
-            (0.01, 0.1),
-            (0.04, 0.4),
-            (9.0, 0.4),
+            (0.01, 0.25),
+            (0.04, 1.0),
+            (9.0, 1.0),
         ] {
-            near(profile(inside, 0.4, 0.04, BevelCurve::Linear), h);
-            near(profile(inside, -0.4, 0.04, BevelCurve::Linear), -h);
+            near(rise(inside, 0.04, BevelCurve::Linear), part);
         }
         // No bevel: a step.
-        let step = |inside| profile(inside, 0.4, 0.0, BevelCurve::Linear);
-        assert_eq!((step(-1e-9), step(0.0), step(1e-9)), (0.0, 0.4, 0.4));
+        let step = |inside| rise(inside, 0.0, BevelCurve::Linear);
+        assert_eq!((step(-1e-9), step(0.0), step(1e-9)), (0.0, 1.0, 1.0));
     }
 
     #[test]
