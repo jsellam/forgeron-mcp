@@ -419,7 +419,7 @@ impl Default for PaintData {
             palette: Vec::new(),
             ops: Vec::new(),
             resolution: 512,
-            padding: 4,
+            padding: PaintData::PADDING,
             finish: Finish::default(),
             decals: Vec::new(),
             maps: Maps::Color,
@@ -429,8 +429,16 @@ impl Default for PaintData {
 }
 
 impl PaintData {
+    /// The `padding` of a new object.
+    pub const PADDING: u32 = 4;
     /// The largest `padding`.
     pub const MAX_PADDING: u32 = 64;
+
+    /// The default `padding` of PBR maps. Viewers shrink a large texture until it fits the
+    /// screen: a border that is thin for its size lets the background show along the seams.
+    pub fn pbr_padding(resolution: u32) -> u32 {
+        (resolution / 256).max(PaintData::PADDING)
+    }
 
     /// Whether a texture can have this resolution.
     pub fn is_resolution(r: u32) -> bool {

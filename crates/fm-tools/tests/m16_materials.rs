@@ -985,6 +985,53 @@ fn material_values_are_checked() {
     assert_eq!(state(&env), before);
 }
 
+/// Viewers shrink the texture, and its islands take the color of what is around them.
+#[test]
+fn the_border_of_the_islands_follows_the_resolution() {
+    let env = Env::new("m16-border");
+    env.call("create_object", json!({"object": "box"}));
+    env.call("create_box", json!({"object": "box", "size": [1, 1, 1]}));
+    env.call("unwrap", json!({"object": "box", "method": "box"}));
+    let border = |tool: &str, with: Value| {
+        let mut args = json!({"object": "box"});
+        if tool == "set_paint_mode" {
+            args["mode"] = json!("texture");
+        }
+        let with = with.as_object().unwrap().clone();
+        args.as_object_mut().unwrap().extend(with);
+        let shown = env.call(tool, args).json["padding_px"].clone();
+        assert_eq!(shown, state(&env).0.paint.padding);
+        shown
+    };
+    // Color maps keep theirs, whatever the resolution.
+    assert_eq!(border("set_paint_mode", json!({"resolution": 2048})), 4);
+    assert_eq!(border("bake_texture", json!({"resolution": 4096})), 4);
+    assert_eq!(border("set_paint_mode", json!({"resolution": 2048})), 4);
+    // Turning pbr on at the same resolution, then changing it.
+    assert_eq!(border("set_paint_mode", json!({"maps": "pbr"})), 8);
+    for (resolution, px) in [(4096, 16), (1024, 4), (2048, 8), (64, 4), (4096, 16)] {
+        assert_eq!(
+            border("bake_texture", json!({"resolution": resolution})),
+            px
+        );
+    }
+    assert_eq!(border("set_paint_mode", json!({"resolution": 512})), 4);
+    assert_eq!(border("set_paint_mode", json!({"resolution": 4096})), 16);
+    // One that was given stays, unless it is the default of that resolution.
+    let given = json!({"resolution": 2048, "padding_px": 6});
+    assert_eq!(border("bake_texture", given), 6);
+    assert_eq!(border("bake_texture", json!({"resolution": 4096})), 6);
+    assert_eq!(border("set_paint_mode", json!({"maps": "color"})), 6);
+    assert_eq!(border("set_paint_mode", json!({"maps": "pbr"})), 6);
+    let given = json!({"resolution": 4096, "padding_px": 4});
+    assert_eq!(border("set_paint_mode", given), 4);
+    // Nothing changes, so neither does the border: files made before this rule bake as they did.
+    let same = json!({"maps": "pbr", "resolution": 4096});
+    assert_eq!(border("set_paint_mode", same), 4);
+    assert_eq!(border("bake_texture", json!({"resolution": 4096})), 4);
+    assert_eq!(border("bake_texture", json!({})), 4);
+}
+
 #[test]
 fn bake_texture_lists_the_textures() {
     let env = Env::new("m16-bake-maps");

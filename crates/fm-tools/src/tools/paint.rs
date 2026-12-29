@@ -41,7 +41,10 @@ pub struct SetPaintModeParams {
     /// 1.2-1.4 GB of memory while baking.
     #[serde(default)]
     pub resolution: Option<u32>,
-    /// Border dilation when baking, in pixels (default 4).
+    /// Border painted around the UV islands, in pixels (0-64, default 4). With maps="pbr" the
+    /// default follows the resolution: 4 up to 1024, 8 at 2048, 16 at 4096. It is set when the
+    /// resolution changes or pbr is turned on; a value you gave stays, unless it is 4 or the
+    /// default of the resolution before.
     #[serde(default)]
     pub padding_px: Option<u32>,
 }
@@ -242,7 +245,8 @@ pub struct BakeParams {
     /// of memory while baking.
     #[serde(default)]
     pub resolution: Option<u32>,
-    /// New border dilation in pixels.
+    /// New border around the UV islands, in pixels. Left out: unchanged, but with maps="pbr" a
+    /// default one follows a new resolution (4 up to 1024, 8 at 2048, 16 at 4096).
     #[serde(default)]
     pub padding_px: Option<u32>,
 }
@@ -741,6 +745,20 @@ fn paint_flat(
 
 // ---------------------------------------------------------------- tools
 
+/// Change what is given. The border of PBR maps follows the resolution as long as it is a
+/// default one: files do not say whether somebody chose it.
+fn set_texture(d: &mut PaintData, maps: Option<Maps>, res: Option<u32>, pad: Option<u32>) {
+    let before = (d.maps, d.resolution);
+    d.maps = maps.unwrap_or(d.maps);
+    d.resolution = res.unwrap_or(d.resolution);
+    let is_default = [PaintData::PADDING, PaintData::pbr_padding(before.1)].contains(&d.padding);
+    if let Some(pad) = pad {
+        d.padding = pad;
+    } else if d.maps == Maps::Pbr && (d.maps, d.resolution) != before && is_default {
+        d.padding = PaintData::pbr_padding(d.resolution);
+    }
+}
+
 fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOutput> {
     let res = p.resolution.map(check_resolution).transpose()?;
     let pad = p.padding_px.map(check_padding).transpose()?;
@@ -833,15 +851,7 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
             }
             _ => {}
         }
-        if let Some(maps) = p.maps {
-            o.state.paint.maps = maps;
-        }
-        if let Some(r) = res {
-            o.state.paint.resolution = r;
-        }
-        if let Some(pd) = pad {
-            o.state.paint.padding = pd;
-        }
+        set_texture(&mut o.state.paint, p.maps, res, pad);
         out.insert("maps".into(), json!(o.state.paint.maps));
         out.insert("mode".into(), json!(o.state.paint.mode));
         out.insert("previous_mode".into(), json!(from));
@@ -1454,12 +1464,7 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
     if res.is_some() || pad.is_some() {
         ctx.engine.mutate(ctx, &p.object, |o| {
             check(o)?;
-            if let Some(r) = res {
-                o.state.paint.resolution = r;
-            }
-            if let Some(pd) = pad {
-                o.state.paint.padding = pd;
-            }
+            set_texture(&mut o.state.paint, None, res, pad);
             Ok(())
         })?;
     }

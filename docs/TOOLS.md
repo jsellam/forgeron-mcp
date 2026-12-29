@@ -946,7 +946,7 @@ No parameters.
 | `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes). |
 | `maps` | "color" \| "pbr" |  |  | "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting. |
 | `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). With maps="pbr", 4096 takes 1.2-1.4 GB of memory while baking. |
-| `padding_px` | integer |  |  | Border dilation when baking, in pixels (default 4). |
+| `padding_px` | integer |  |  | Border painted around the UV islands, in pixels (0-64, default 4). With maps="pbr" the default follows the resolution: 4 up to 1024, 8 at 2048, 16 at 4096. It is set when the resolution changes or pbr is turned on; a value you gave stays, unless it is 4 or the default of the resolution before. |
 
 ### get_palette
 
@@ -1107,7 +1107,7 @@ No parameters.
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `resolution` | integer |  |  | New texture resolution (power of two, 64-4096). With maps="pbr", 4096 takes 1.2-1.4 GB of memory while baking. |
-| `padding_px` | integer |  |  | New border dilation in pixels. |
+| `padding_px` | integer |  |  | New border around the UV islands, in pixels. Left out: unchanged, but with maps="pbr" a default one follows a new resolution (4 up to 1024, 8 at 2048, 16 at 4096). |
 
 ### render_texture
 
