@@ -518,6 +518,20 @@ pub(super) fn names_warning<S: AsRef<str>>(maps: Maps, names: &[S]) -> Option<St
 /// At most this many warnings about fine relief in one response.
 const FINE_SHOWN: usize = 5;
 
+/// Name one resolution, enough for all of them: following the warnings one by one would lower it
+/// again. What no resolution makes visible keeps its own advice.
+pub(super) fn share_resolution(fine: &mut [FineRelief]) {
+    let needed = |f: &FineRelief| match (f.resolution, f.weight) {
+        // Its weight counts on the largest one.
+        (0, Some(_)) => 4096,
+        (r, _) => r,
+    };
+    let enough = fine.iter().map(needed).max().unwrap_or(0);
+    for f in fine.iter_mut().filter(|f| f.resolution != 0) {
+        f.resolution = enough;
+    }
+}
+
 /// The warnings for relief too fine for the texture, the finest first.
 pub(super) fn fine_warnings(fine: &[FineRelief]) -> Vec<String> {
     let mut out: Vec<String> = fine

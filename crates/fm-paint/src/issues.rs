@@ -10,7 +10,7 @@ use fm_scene::decal::{DecalGeom, ImageMode};
 use fm_scene::paint::{Finish, Maps, PaintKind, PaintMode, PaintSpace, PatternKind};
 use fm_scene::{MeshId, Object};
 use glam::{DMat3, Mat3, Mat4, Vec2, Vec3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Under this many texels, a line or a joint is too thin to show.
 const MIN_LINE: f32 = 3.0;
@@ -76,26 +76,11 @@ pub fn relief_issues(o: &Object) -> ReliefIssues {
         return out;
     }
     for (mid, mesh) in &o.state.meshes {
-        let users = o.mesh_users(*mid);
-        let (Some(first), Some(thin)) = (users.first(), scan(o, *mid, mesh)) else {
+        let Some(thin) = scan(o, *mid, mesh, None) else {
             continue;
         };
-        for (what, t) in thin {
-            let resolution = resolution(paint.resolution, t.texels, t.enough);
-            let at = match resolution {
-                0 => MAX_RESOLUTION / paint.resolution.max(1),
-                _ => 1,
-            };
-            out.fine.push(FineRelief {
-                node: o.node_name(*first).to_string(),
-                what,
-                texels: t.texels,
-                resolution,
-                weight: weight(o, *mid, t.density, t.enough / (t.texels * at as f32)),
-                drawing: t.drawing,
-            });
-        }
-        for n in users {
+        out.fine.extend(fine(o, *mid, thin));
+        for n in o.mesh_users(*mid) {
             let m = Mat3::from_mat4(o.world_matrix(n));
             if m.determinant() < 0.0 {
                 out.mirrored.push(o.node_name(n).to_string());
@@ -108,6 +93,45 @@ pub fn relief_issues(o: &Object) -> ReliefIssues {
     // Stable, so equals stay in the order of the scene.
     out.fine.sort_by(|a, b| a.texels.total_cmp(&b.texels));
     out
+}
+
+/// The `fine` part of [`relief_issues`] for these faces of a mesh, with the drawings that reach
+/// them: what an edit of these faces has to answer for.
+pub fn fine_relief_on(o: &Object, mid: MeshId, faces: &BTreeSet<u32>) -> Vec<FineRelief> {
+    let paint = &o.state.paint;
+    if paint.maps != Maps::Pbr || paint.mode != PaintMode::Texture {
+        return Vec::new();
+    }
+    let thin = scan(o, mid, &o.state.meshes[&mid], Some(faces));
+    let mut out: Vec<_> = fine(o, mid, thin.unwrap_or_default()).collect();
+    out.sort_by(|a, b| a.texels.total_cmp(&b.texels));
+    out
+}
+
+/// What was found on the mesh `mid`, with what makes it visible.
+fn fine(
+    o: &Object,
+    mid: MeshId,
+    thin: BTreeMap<String, Worst>,
+) -> impl Iterator<Item = FineRelief> + '_ {
+    let now = o.state.paint.resolution;
+    let first = o.mesh_users(mid).first().copied();
+    let found = first.map(|n| thin.into_iter().map(move |t| (n, t)));
+    found.into_iter().flatten().map(move |(node, (what, t))| {
+        let resolution = resolution(now, t.texels, t.enough);
+        let at = match resolution {
+            0 => MAX_RESOLUTION / now.max(1),
+            _ => 1,
+        };
+        FineRelief {
+            node: o.node_name(node).to_string(),
+            what,
+            texels: t.texels,
+            resolution,
+            weight: weight(o, mid, t.density, t.enough / (t.texels * at as f32)),
+            drawing: t.drawing,
+        }
+    })
 }
 
 /// The resolution where something of `texels` texels at `res` has `enough` of them, or 0.
@@ -358,8 +382,14 @@ fn joint_names(p: PatternKind) -> (&'static str, &'static str) {
     }
 }
 
-/// What is too thin on a mesh. `None` when the normal map shows nothing on it.
-fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, Worst>> {
+/// What is too thin on a mesh, or only on some of its faces. `None` when the normal map shows
+/// nothing there.
+fn scan(
+    o: &Object,
+    mid: MeshId,
+    mesh: &Mesh,
+    only: Option<&BTreeSet<u32>>,
+) -> Option<BTreeMap<String, Worst>> {
     let paint = &o.state.paint;
     let res = paint.resolution;
     let ev = Evaluator::new(o, mid);
@@ -374,7 +404,8 @@ fn scan(o: &Object, mid: MeshId, mesh: &Mesh) -> Option<BTreeMap<String, Worst>>
         .collect();
     let mut edges = None;
     let (mut any, mut thin) = (false, Thin::default());
-    for (id, face) in mesh.faces().filter(|(_, f)| f.uvs.is_some()) {
+    let asked = |id: &u32| only.is_none_or(|only| only.contains(id));
+    for (id, face) in mesh.faces().filter(|(id, f)| f.uvs.is_some() && asked(id)) {
         let texel = |m| texel_size(mesh, face, m, res);
         thin.density = face.uvs.as_deref().map_or(0.0, uv_area) / mesh.face_area(face);
         if let Some((kind, f)) = face.paint.and_then(|i| ops.get(i as usize)) {

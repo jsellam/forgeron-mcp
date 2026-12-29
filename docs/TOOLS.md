@@ -945,7 +945,7 @@ No parameters.
 | `object` | string | yes |  |  |
 | `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes). |
 | `maps` | "color" \| "pbr" |  |  | "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting. |
-| `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). |
+| `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). With maps="pbr", 4096 takes 1.2-1.4 GB of memory while baking. |
 | `padding_px` | integer |  |  | Border dilation when baking, in pixels (default 4). |
 
 ### get_palette
@@ -1101,12 +1101,12 @@ No parameters.
 
 ### bake_texture
 
-*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `maps`, the textures made (with maps="pbr", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
+*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, the textures made (with maps="pbr", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `resolution` | integer |  |  | New texture resolution (power of two, 64-4096). |
+| `resolution` | integer |  |  | New texture resolution (power of two, 64-4096). With maps="pbr", 4096 takes 1.2-1.4 GB of memory while baking. |
 | `padding_px` | integer |  |  | New border dilation in pixels. |
 
 ### render_texture

@@ -6,6 +6,7 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::math::{rotation_out, round_vec};
 use fm_core::{ToolError, ToolResult};
+use fm_scene::paint::Maps;
 use fm_scene::{NodeId, Object};
 use glam::Vec3;
 use schemars::JsonSchema;
@@ -187,14 +188,18 @@ fn list_objects(ctx: &ToolContext, _p: NoParams) -> ToolResult<ToolOutput> {
     let mut out = Vec::new();
     for name in ctx.engine.object_names() {
         if let Ok(v) = ctx.engine.read(&name, |o| {
-            Ok(json!({
+            let mut v = json!({
                 "object": o.name,
                 "owner": o.owner,
                 "version": o.version,
                 "nodes": o.state.nodes.len(),
                 "faces": o.face_count(),
                 "paint_mode": o.state.paint.mode,
-            }))
+            });
+            if o.state.paint.maps == Maps::Pbr {
+                v["maps"] = json!(Maps::Pbr);
+            }
+            Ok(v)
         }) {
             out.push(v);
         }
@@ -407,6 +412,9 @@ fn describe(ctx: &ToolContext, p: DescribeParams) -> ToolResult<ToolOutput> {
         );
         m.insert("tree".into(), node_json(o, id, p.detail));
         m.insert("paint_mode".into(), json!(o.state.paint.mode));
+        if o.state.paint.maps == Maps::Pbr {
+            m.insert("maps".into(), json!(Maps::Pbr));
+        }
         m.insert("palette_colors".into(), json!(o.state.paint.palette.len()));
         m.insert(
             "checkpoints".into(),

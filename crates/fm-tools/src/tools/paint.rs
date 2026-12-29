@@ -4,7 +4,7 @@ use super::common::*;
 use super::finish::{
     SetFinishParams, SurfaceParam, digits4, entry_surface, fine_warnings, finish_json,
     has_material, material_json, names_warning, opt_color, override_json, palette_material, r3,
-    shield_material, unused_fields, unused_warning,
+    share_resolution, shield_material, unused_fields, unused_warning,
 };
 use super::scale_advice::scale_warning;
 use super::uv::AxisParam;
@@ -37,7 +37,8 @@ pub struct SetPaintModeParams {
     /// "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting.
     #[serde(default)]
     pub maps: Option<Maps>,
-    /// Texture resolution: power of two, 64-4096 (default 512).
+    /// Texture resolution: power of two, 64-4096 (default 512). With maps="pbr", 4096 takes
+    /// 1.2-1.4 GB of memory while baking.
     #[serde(default)]
     pub resolution: Option<u32>,
     /// Border dilation when baking, in pixels (default 4).
@@ -237,7 +238,8 @@ pub struct ClearPaintParams {
 #[serde(deny_unknown_fields)]
 pub struct BakeParams {
     pub object: String,
-    /// New texture resolution (power of two, 64-4096).
+    /// New texture resolution (power of two, 64-4096). With maps="pbr", 4096 takes 1.2-1.4 GB
+    /// of memory while baking.
     #[serde(default)]
     pub resolution: Option<u32>,
     /// New border dilation in pixels.
@@ -396,7 +398,7 @@ with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,
             "paint",
             Mutate,
             Object,
-            "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `maps`, \
+            "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, \
 the textures made (with maps=\"pbr\", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
             bake_texture,
         ),
@@ -888,6 +890,9 @@ fn get_palette(ctx: &ToolContext, p: ObjectOnly) -> ToolResult<ToolOutput> {
             .collect();
         let mut m = resp(&o.name, None, o.version);
         m.insert("mode".into(), json!(o.state.paint.mode));
+        if o.state.paint.maps == Maps::Pbr {
+            m.insert("maps".into(), json!(Maps::Pbr));
+        }
         m.insert("colors".into(), json!(colors));
         m.insert("capacity".into(), json!(PALETTE_MAX));
         if o.state.paint.mode == PaintMode::Texture {
@@ -1224,7 +1229,7 @@ pub(crate) fn override_faces(
     faces: &BTreeSet<u32>,
     ov: &FinishOverride,
     reset: bool,
-) -> ToolResult<(usize, Vec<String>, FinishOverride)> {
+) -> ToolResult<(BTreeSet<u32>, Vec<String>, FinishOverride)> {
     let mesh = o.require_mesh(node)?;
     let painted: BTreeSet<u32> = faces
         .iter()
@@ -1247,7 +1252,7 @@ pub(crate) fn override_faces(
     let first = *painted.iter().next().unwrap();
     let mesh = o.require_mesh(node)?;
     let slot = mesh.face(first).and_then(|f| f.paint).unwrap();
-    Ok((painted.len(), inst, o.state.paint.ops[slot as usize].finish))
+    Ok((painted, inst, o.state.paint.ops[slot as usize].finish))
 }
 
 /// A paint kind as tool JSON (ramps and patterns).
@@ -1285,6 +1290,12 @@ fn kind_json(k: &PaintKind) -> Value {
     }
 }
 
+/// The relief too fine on faces of a node that were just edited.
+fn fine_relief(o: &Object, node: NodeId, faces: &BTreeSet<u32>) -> Vec<fm_paint::FineRelief> {
+    let mesh = o.node(node).mesh;
+    mesh.map_or_else(Vec::new, |m| fm_paint::fine_relief_on(o, m, faces))
+}
+
 fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolOutput> {
     let base = opt_color(&p.base, "base")?;
     let scale = check_positive(p.scale.unwrap_or(1.0), "scale")?;
@@ -1315,10 +1326,10 @@ fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolO
                     kept_material: false,
                 },
                 o.state.paint.maps,
-                (fm_paint::thin_edge_nodes(o), fm_paint::relief_issues(o)),
+                (fm_paint::thin_edge_nodes(o), fine_relief(o, id, &faces)),
             ))
         })?;
-    let (thin, issues) = found;
+    let (thin, fine) = found;
     let mut extra = json!({
         "preset": p.preset,
         "operation": kind_json(&kind),
@@ -1332,7 +1343,7 @@ fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolO
         ));
     }
     warnings.extend(thin_warning(&thin));
-    warnings.extend(fine_warnings(&issues.fine));
+    warnings.extend(fine_warnings(&fine));
     if !warnings.is_empty() {
         extra["warnings"] = json!(warnings);
     }
@@ -1342,7 +1353,7 @@ fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolO
 fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
     let ov = p.to_override()?;
     let scoped = p.node.is_some() || p.selector.is_some();
-    let ((node, count, inst, resolved, (thin, issues), maps), version) =
+    let ((node, count, inst, resolved, (thin, fine), maps), version) =
         ctx.engine.mutate(ctx, &p.object, |o| {
             require_texture(o, "set_finish")?;
             let maps = o.state.paint.maps;
@@ -1357,20 +1368,23 @@ fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
                     None,
                     Vec::new(),
                     f,
-                    (fm_paint::thin_edge_nodes(o), fm_paint::relief_issues(o)),
+                    (
+                        fm_paint::thin_edge_nodes(o),
+                        fm_paint::relief_issues(o).fine,
+                    ),
                     maps,
                 ));
             }
             let id = o.resolve_node(p.node.as_deref())?;
             let faces = select(o, id, p.selector.as_ref().unwrap_or(&Selector::All))?;
-            let (n, inst, fo) = override_faces(o, id, &faces, &ov, p.reset)?;
+            let (edited, inst, fo) = override_faces(o, id, &faces, &ov, p.reset)?;
             let f = o.state.paint.finish.resolve(&fo);
             Ok((
                 Some(o.node_name(id).to_string()),
-                Some(n),
+                Some(edited.len()),
                 inst,
                 f,
-                (fm_paint::thin_edge_nodes(o), fm_paint::relief_issues(o)),
+                (fm_paint::thin_edge_nodes(o), fine_relief(o, id, &edited)),
                 maps,
             ))
         })?;
@@ -1385,7 +1399,7 @@ fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
     let warnings: Vec<String> = [unused_warning(maps, &ov), thin_warning(&thin)]
         .into_iter()
         .flatten()
-        .chain(fine_warnings(&issues.fine))
+        .chain(fine_warnings(&fine))
         .collect();
     if !warnings.is_empty() {
         m.insert("warnings".into(), json!(warnings));
@@ -1452,7 +1466,8 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
     let (maps, stats, relief, version, padding) = ctx.engine.read(&p.object, |o| {
         check(o)?;
         let (m, s) = fm_paint::bake_with_stats(o);
-        let issues = fm_paint::relief_issues(o);
+        let mut issues = fm_paint::relief_issues(o);
+        share_resolution(&mut issues.fine);
         let mut relief = fine_warnings(&issues.fine);
         relief.extend(scale_warning(o, &issues.mirrored, &issues.stretched));
         Ok((m, s, relief, o.version, o.state.paint.padding))
@@ -1461,7 +1476,7 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
     let total = (tex.width * tex.height) as f64;
     let mut m = resp(&p.object, None, version);
     m.insert("resolution".into(), json!(tex.width));
-    m.insert("maps".into(), json!(map_names(&maps)));
+    m.insert("textures".into(), json!(texture_names(&maps)));
     m.insert("padding_px".into(), json!(padding));
     m.insert("faces_baked".into(), json!(stats.faces_baked));
     m.insert("faces_without_uvs".into(), json!(stats.faces_without_uvs));
@@ -1485,7 +1500,7 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
 }
 
 /// The textures of a set, as tools name them.
-fn map_names(m: &MapSet) -> Vec<&'static str> {
+fn texture_names(m: &MapSet) -> Vec<&'static str> {
     [
         ("color", true),
         ("normal", m.normal.is_some()),

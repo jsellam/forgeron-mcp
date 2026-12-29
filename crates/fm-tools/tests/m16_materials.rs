@@ -986,7 +986,7 @@ fn material_values_are_checked() {
 }
 
 #[test]
-fn bake_texture_lists_the_maps() {
+fn bake_texture_lists_the_textures() {
     let env = Env::new("m16-bake-maps");
     let faces = textured_box(&env, "color");
     let finish = |args: Value| {
@@ -996,7 +996,7 @@ fn bake_texture_lists_the_maps() {
             .extend(args.as_object().unwrap().clone());
         env.call("set_finish", a).json
     };
-    let maps = || env.call("bake_texture", json!({"object": "box"})).json["maps"].clone();
+    let maps = || env.call("bake_texture", json!({"object": "box"})).json["textures"].clone();
     // A uniform metal is two factors, and color maps have a single texture anyway.
     finish(json!({"surface": {"metallic": 1, "roughness": 0.3}}));
     assert_eq!(maps(), json!(["color"]));
@@ -1076,7 +1076,7 @@ fn render_texture_shows_the_material_channels() {
 fn relief_makes_a_normal_map() {
     let env = Env::new("m16-normal-map");
     let top = decal_box(&env, "pbr");
-    let baked = || env.call("bake_texture", json!({"object": "box"})).json["maps"].clone();
+    let baked = || env.call("bake_texture", json!({"object": "box"})).json["textures"].clone();
     assert_eq!(baked(), json!(["color"]));
     mark(
         &env,
@@ -1209,7 +1209,10 @@ fn a_glowing_shape_exports_emissive() {
     mark(&env, top, json!([square]));
     let r = env.call("bake_texture", json!({"object": "box"})).json;
     assert!(
-        r["maps"].as_array().unwrap().contains(&json!("emissive")),
+        r["textures"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("emissive")),
         "{r}"
     );
     let maps = maps_of(&env);
@@ -2589,6 +2592,131 @@ fn a_long_list_of_fine_relief_is_cut() {
         "{w:?}"
     );
     assert!(w[5].starts_with("and 3 more"), "{w:?}");
+}
+
+/// Editing one part of an object says nothing about the others.
+#[test]
+fn fine_relief_is_reported_where_it_was_edited() {
+    let env = Env::new("m16-fine-scope");
+    let faces = unwrapped_box(&env, 1);
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "resolution": 512, "maps": "pbr"}),
+    );
+    paint(&env, json!({"all": true}), json!({"color": "#808080"}));
+    let side = |face: &str, normal: [i32; 3], name: &str| {
+        let point = normal.map(|n| n as f32 * 0.5);
+        let line = json!({"stroke": {"points": [[-0.3, 0], [0.3, 0]], "width": 0.002},
+                          "height": -0.001, "bevel": 0.05});
+        let args = json!({"object": "box", "name": name, "shapes": [line],
+                          "at": {"point": point, "normal": normal}});
+        env.call("paint_decal", args);
+        faces[face].clone()
+    };
+    let right = side("right", [1, 0, 0], "right_line");
+    let front = side("front", [0, 0, 1], "front_line");
+    let about = |r: &Value| {
+        let w = warnings(r);
+        let named = ["right_line", "front_line", "rounded edges", "joint of"];
+        named.map(|n| w.iter().filter(|w| w.contains(n)).count())
+    };
+    let finish = |mut args: Value| {
+        args["object"] = json!("box");
+        env.call("set_finish", args).json
+    };
+    let round = |face: &Value, r: f32| finish(json!({"selector": face, "edges": {"round": r}}));
+
+    let r = round(&faces["left"], 0.001);
+    assert_eq!(about(&r), [0, 0, 1, 0], "{r}");
+    // The drawing on the faces edited is one of theirs, and the left side is not.
+    let r = round(&right, 0.0);
+    assert_eq!(about(&r), [1, 0, 0, 0], "{r}");
+    let bricks =
+        json!({"object": "box", "selector": front, "preset": "stone_bricks", "scale": 0.05});
+    let r = env.call("paint_material", bricks).json;
+    // This preset also rounds the edges of the front.
+    assert_eq!(about(&r), [0, 1, 1, 1], "{r}");
+    let r = round(&faces["back"], 0.0);
+    assert_eq!(about(&r), [0, 0, 0, 0], "{r}");
+    // A finish of the object is about all of it, and so is a bake.
+    let r = finish(json!({"relief": {"cavity": 0.4}}));
+    assert_eq!(about(&r), [1, 1, 1, 1], "{r}");
+    let r = env.call("bake_texture", json!({"object": "box"})).json;
+    assert_eq!(about(&r), [1, 1, 1, 1], "{r}");
+}
+
+/// The resolutions named in warnings on fine relief, without repeats.
+fn resolutions(warnings: &[String]) -> BTreeSet<u32> {
+    let named = warnings.iter().filter_map(|w| {
+        let (_, rest) = w.split_once("resolution ")?;
+        rest.split(' ').next()?.parse().ok()
+    });
+    named.collect()
+}
+
+#[test]
+fn a_bake_names_one_resolution_for_all() {
+    let env = Env::new("m16-fine-one-resolution");
+    plate(&env, "pbr");
+    let bake = |args: Value| {
+        let mut a = json!({"object": "plate"});
+        a.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        warnings(&env.call("bake_texture", a).json)
+    };
+    // A texel is 2 mm: 1.5, 0.75 and 0.4 texels, of the 3 needed.
+    draw_line(&env, "a", 0.003, 0.05);
+    draw_line(&env, "b", 0.0015, 0.05);
+    assert_eq!(resolutions(&bake(json!({}))), [2048].into());
+    draw_line(&env, "c", 0.0008, 0.05);
+    let w = bake(json!({}));
+    assert_eq!((w.len(), resolutions(&w)), (3, [4096].into()), "{w:?}");
+    // Also when the one that needs it is not shown.
+    for i in 0..6 {
+        draw_line(&env, &format!("fine{i}"), 0.00001, 0.05);
+    }
+    let w = bake(json!({}));
+    assert!(w[5].starts_with("and 4 more"), "{w:?}");
+    // It is enough, but for what no resolution can show.
+    let w = bake(json!({"resolution": 4096}));
+    assert!(
+        w.iter().all(|w| !w.contains("'a'") && !w.contains("'c'")),
+        "{w:?}"
+    );
+    assert_eq!(w.len(), 6, "{w:?}");
+    assert!(w[0].contains("make it wider"), "{w:?}");
+}
+
+/// What tools say of an object tells whether it has PBR maps. Responses for others are as before.
+#[test]
+fn pbr_objects_are_told_apart() {
+    let env = Env::new("m16-told-apart");
+    unwrapped_box(&env, 1);
+    let said = || {
+        let object = json!({"object": "box"});
+        [
+            env.call("list_objects", json!({})).json["objects"][0].clone(),
+            env.call("describe", object.clone()).json,
+            env.call("get_palette", object).json,
+        ]
+    };
+    let set = |mode: &str, maps: &str| {
+        env.call(
+            "set_paint_mode",
+            json!({"object": "box", "mode": mode, "maps": maps}),
+        );
+    };
+    for mode in ["texture", "palette"] {
+        set(mode, "pbr");
+        for r in said() {
+            assert_eq!(r["maps"], "pbr", "{r}");
+        }
+        set(mode, "color");
+        for r in said() {
+            assert_eq!(r.get("maps"), None, "{r}");
+        }
+    }
 }
 
 /// The warnings of the tools that write maps.
