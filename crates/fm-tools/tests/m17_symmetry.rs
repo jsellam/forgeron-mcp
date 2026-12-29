@@ -807,6 +807,59 @@ fn a_second_plane_makes_four_images() {
     );
 }
 
+/// The plane of the world is a diagonal of the plate, and the drawing is symmetric across it. Its
+/// copy is across the plane of the node, at another angle.
+#[test]
+fn a_copy_at_another_angle_does_not_double_a_symmetric_drawing() {
+    let disc = json!([{"ellipse": {"center": [0, 0], "size": [0.2, 0.2]}, "fill": "#FF0000",
+        "opacity": 0.5, "height": -0.02}]);
+    for whole in [false, true] {
+        let env = half_plate(&format!("mirror-angle-{whole}"), "pbr", false);
+        if whole {
+            // The copy reaches the plate too, so it needs an image.
+            env.call("mirror", json!({"object": "o", "axis": "x"}));
+            env.call("unwrap", json!({"object": "o", "method": "planar"}));
+        }
+        env.call(
+            "set_transform",
+            json!({"object": "o", "node": "o", "rotation_deg": [0, 45, 0]}),
+        );
+        // A point of the diagonal, in the space of the node.
+        let on_plane = |z: f32| {
+            read(&env, |o| o.world_matrix(o.root()))
+                .transform_point3(Vec3::new(-0.2, 0.0, z))
+                .x
+        };
+        let z = if on_plane(0.2).abs() < 1e-4 {
+            0.2
+        } else {
+            -0.2
+        };
+        assert!(on_plane(z).abs() < 1e-4);
+        let place = json!({"point": [-0.2, 0, z], "normal": [0, 1, 0], "space": "local"});
+        draw(&env, disc.clone(), json!({"at": place, "mirror": "x"}));
+        let r = mirror(&env, json!({"space": "world"}));
+        let all = decals(&env);
+        if whole {
+            assert_eq!(
+                r["drawings_mirrored"],
+                json!([{"name": "d", "added": "d_mirror"}]),
+                "{r}"
+            );
+            assert_eq!(all.len(), 2);
+            assert!(
+                all[1].mirrored.is_none(),
+                "the disc on the plane is drawn twice"
+            );
+        } else {
+            assert!(r.get("drawings_mirrored").is_none(), "{r}");
+            assert_eq!(all.len(), 1);
+        }
+        let height = read(&env, |o| at(o, -0.2, z).0);
+        assert!((height + 0.02).abs() < 1e-6, "{height}");
+    }
+}
+
 #[test]
 fn joining_a_mirrored_instance_is_the_same() {
     // Drawn on one half, ending on the plane, then across it; not opaque, to see it doubled.

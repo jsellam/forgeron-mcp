@@ -410,24 +410,31 @@ pub fn mirror_drawings(
             continue;
         }
         let placed: Vec<Placed> = decal::placements(o, d).collect();
-        if !placed.iter().any(|p| reaches(p, &faces, originals, 0.0)) {
+        let is_there = |a: &Placed| {
+            let image = a.to_decal * m;
+            is_symmetric_at(o, d, a.to_decal, m)
+                || placed.iter().any(|b| same_place(d, b.to_decal, image))
+        };
+        let shown = |p: &&Placed| reaches(p, &faces, originals, 0.0);
+        if !placed.iter().any(|p| shown(&p)) {
             continue;
         }
-        let places: Vec<Mat4> = placed.iter().map(|p| p.to_decal).collect();
-        let is_there = |a: &Mat4| {
-            is_symmetric_at(o, d, *a, m) || places.iter().any(|b| same_place(d, *b, *a * m))
-        };
-        let image = !places.iter().all(is_there);
+        // The drawing and its copy are not at the same angle to this plane: one can have its
+        // image and not the other.
+        let missing = || placed.iter().filter(|p| !is_there(p));
+        let image = missing().any(|p| shown(&p));
         // The image of the first half: next to the plane it only touches that half.
         let mut there = d.clone();
-        there.to_decal = d.to_decal * m;
-        there.mirrored = d.mirrored.map(|n| n * m);
+        let mut images = missing().map(|p| p.to_decal * m);
+        there.to_decal = images.next().unwrap_or(d.to_decal);
+        there.mirrored = images.next();
         let by = same_within(d);
         let crosses =
             image && decal::placements(o, &there).any(|p| reaches(&p, &faces, originals, by));
         // Across another plane: the image is that of the drawing and of its copy.
         let second = image && d.mirrored.is_some();
-        let flipped = !second && d.mirrored.is_some() && d.shapes.iter().any(|s| !s.flip);
+        let one = !second || there.mirrored.is_none();
+        let flipped = one && d.mirrored.is_some() && d.shapes.iter().any(|s| !s.flip);
         let name = d.name.clone();
         let mut added = None;
         if second {
@@ -440,11 +447,12 @@ pub fn mirror_drawings(
             there.name = free_name(o, mesh, &name);
             added = Some(there.name.clone());
             o.state.paint.decals.push(there);
-        } else if image || flipped {
-            let d = &mut o.state.paint.decals[k];
-            d.mirrored = d.mirrored.or(Some(there.to_decal));
-            // The two halves show the same texels.
-            for s in &mut d.shapes {
+        } else if image {
+            o.state.paint.decals[k].mirrored = Some(there.to_decal);
+        }
+        // The two halves show the same texels.
+        if one && (image || flipped) {
+            for s in &mut o.state.paint.decals[k].shapes {
                 s.flip = true;
             }
         }
