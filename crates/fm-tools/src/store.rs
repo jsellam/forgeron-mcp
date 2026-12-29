@@ -8,6 +8,7 @@
 use crate::engine::{ChangeListener, Engine, UnreadableFile, panic_message};
 use fm_core::{ToolError, ToolResult};
 use fm_scene::Object;
+use fm_scene::paint::PaintData;
 use fm_scene::v3::ObjectV3;
 use fm_scene::v4::ObjectV4;
 use serde::{Deserialize, Serialize};
@@ -89,8 +90,29 @@ pub fn decode(bytes: &[u8], source: &str) -> ToolResult<Object> {
                 .object
         }
     };
+    check(&o).map_err(|e| ToolError::io(format!("{source} is corrupt: {e}")))?;
     o.after_load();
     Ok(o)
+}
+
+/// Refuse what decodes but that no tool could have made, and that would harm the other objects
+/// too: nodes that go round in circles never end, and a bake takes the memory and the time that
+/// the resolution and the padding ask for.
+fn check(o: &Object) -> Result<(), String> {
+    let checkpoints = o.history.checkpoints.values().map(|c| &c.state);
+    for state in std::iter::once(&o.state).chain(checkpoints) {
+        if !state.is_tree() {
+            return Err("its nodes are not a tree".into());
+        }
+        let r = state.paint.resolution;
+        if !PaintData::is_resolution(r) {
+            return Err(format!("texture resolution {r}"));
+        }
+        if state.paint.padding > PaintData::MAX_PADDING {
+            return Err(format!("texture padding {}", state.paint.padding));
+        }
+    }
+    Ok(())
 }
 
 pub fn scene_dir(project: &Path) -> PathBuf {

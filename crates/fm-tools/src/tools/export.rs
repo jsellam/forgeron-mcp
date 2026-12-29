@@ -321,7 +321,10 @@ fn do_export(
             Some(false) => Tangents::Never,
         },
     };
-    Ok(write_glb(&scene))
+    write_glb(&scene).map_err(|e| {
+        ToolError::invalid(format!("cannot export: {e}"))
+            .hint("set that transform again, or remove the faces with bad positions or UVs")
+    })
 }
 
 /// The `textures` of an export's response: every image embedded in the file.

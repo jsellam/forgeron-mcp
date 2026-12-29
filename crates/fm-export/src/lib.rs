@@ -312,8 +312,9 @@ fn material(m: &ExportMaterial, bin: &mut Bin, textures: &mut Textures) -> Value
 /// Lets emitted light exceed 1. Viewers without it show the glow dimmer, so it is never required.
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
 
-/// Write a GLB file.
-pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
+/// Write a GLB file. The error says which mesh or node has numbers that are infinite or not
+/// numbers: viewers refuse such a file, or show nothing.
+pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), String> {
     let mut bin = Bin {
         data: Vec::new(),
         views: Vec::new(),
@@ -341,6 +342,16 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
         let n = g.positions.len();
         let pos: Vec<f32> = g.positions.iter().flat_map(|p| p.to_array()).collect();
         let nor: Vec<f32> = g.normals.iter().flat_map(|p| p.to_array()).collect();
+        let mut parts = pos.iter().chain(&nor);
+        let finite = parts.all(|v| v.is_finite())
+            && g.uvs.iter().all(|v| v.is_finite())
+            && g.tangents.iter().all(|v| v.is_finite());
+        if !finite {
+            return Err(format!(
+                "the mesh of '{}' has numbers that are not finite",
+                em.name
+            ));
+        }
         let mut attrs = serde_json::Map::new();
         attrs.insert("POSITION".into(), json!(bin.floats(&pos, "VEC3", n, true)));
         attrs.insert("NORMAL".into(), json!(bin.floats(&nor, "VEC3", n, false)));
@@ -375,6 +386,16 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
             bin.accessor(v, 5125, g.indices.len(), "SCALAR", json!({}))
         };
         meshes.push(json!({ "name": em.name, "primitives": [{ "attributes": attrs, "indices": indices, "material": em.material, "mode": 4 }] }));
+    }
+    for n in &scene.nodes {
+        // A rotation next to zero has no direction left.
+        let rotation = n.rotation.normalize();
+        if !(n.translation.is_finite() && rotation.is_finite() && n.scale.is_finite()) {
+            return Err(format!(
+                "node '{}' has a transform that is not finite",
+                n.name
+            ));
+        }
     }
     let mut root = json!({
         "asset": { "version": "2.0", "generator": scene.generator },
@@ -459,7 +480,7 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
         out.extend_from_slice(&bin.data);
     }
     stats.bytes = out.len();
-    (out, stats)
+    Ok((out, stats))
 }
 
 #[cfg(test)]
@@ -525,7 +546,7 @@ mod tests {
             }],
             tangents: Tangents::Never,
         };
-        let (bytes, stats) = write_glb(&scene);
+        let (bytes, stats) = write_glb(&scene).unwrap();
         assert_eq!(stats.triangles, 12 + 8 * 2 + 2 * 6);
         let (doc, buffers, _) = gltf::import_slice(&bytes).expect("valid glb");
         assert_eq!(doc.nodes().count(), 3);
@@ -627,7 +648,7 @@ mod tests {
                 }],
                 tangents,
             };
-            let (bytes, _) = write_glb(&scene);
+            let (bytes, _) = write_glb(&scene).unwrap();
             let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
             let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
             doc["meshes"][0]["primitives"][0]["attributes"]
@@ -674,7 +695,7 @@ mod tests {
             }],
             tangents: Tangents::Never,
         };
-        let (bytes, stats) = write_glb(&scene);
+        let (bytes, stats) = write_glb(&scene).unwrap();
         let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
         let names: Vec<_> = stats

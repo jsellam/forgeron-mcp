@@ -106,6 +106,30 @@ pub struct ObjectState {
     pub paint: PaintData,
 }
 
+impl ObjectState {
+    /// Whether the nodes form a tree and use meshes that exist. Walking them ends only then, so
+    /// a state read from a file has to be checked first.
+    pub fn is_tree(&self) -> bool {
+        let root = self.nodes.get(&self.root);
+        if root.is_none_or(|r| r.parent.is_some()) {
+            return false;
+        }
+        let mut seen = BTreeSet::from([self.root]);
+        let mut next = vec![self.root];
+        while let Some(id) = next.pop() {
+            for c in &self.nodes[&id].children {
+                let ours = self.nodes.get(c).is_some_and(|n| n.parent == Some(id));
+                if !ours || !seen.insert(*c) {
+                    return false;
+                }
+                next.push(*c);
+            }
+        }
+        let meshes = |n: &Node| n.mesh.is_none_or(|m| self.meshes.contains_key(&m));
+        seen.len() == self.nodes.len() && self.nodes.values().all(meshes)
+    }
+}
+
 /// Counters that are never rolled back (§4.3).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Counters {

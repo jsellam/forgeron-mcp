@@ -159,7 +159,7 @@ impl Placed<'_> {
             let s = &self.decal.shapes[k];
             // Its place in the copy: `at` undoes itself.
             let (a, b) = s.geom.bounds();
-            let (a, b) = (self.at(s, a), self.at(s, b));
+            let (a, b) = (self.at(k, a), self.at(k, b));
             (lo, hi) = (lo.max(a.min(b)), hi.min(a.max(b)));
             // Clip shapes come first, so this ends.
             next = s.clip.map(usize::from).filter(|c| *c < k);
@@ -171,7 +171,7 @@ impl Placed<'_> {
     fn coverage(&self, i: usize, p: Vec2, texel: f32) -> f32 {
         let s: &DecalShape = &self.decal.shapes[i];
         let w = s.softness.max(texel).max(1e-7);
-        let q = self.at(s, p);
+        let q = self.at(i, p);
         let d = match self.image(i) {
             Some(image) => image.distance(q),
             None => distance(&s.geom, q),
@@ -189,13 +189,15 @@ impl Placed<'_> {
         }
     }
 
-    /// `p` as seen by a shape: shapes that do not flip are undone in the mirrored copy.
+    /// `p` as seen by shape `i`: shapes that do not flip are undone in the mirrored copy.
     /// Their place is mirrored, not their drawing, so they turn around the clip shape's
     /// center (or the drawing's origin).
-    pub fn at(&self, s: &DecalShape, p: Vec2) -> Vec2 {
+    pub fn at(&self, i: usize, p: Vec2) -> Vec2 {
+        let s = &self.decal.shapes[i];
         if self.mirrored && !s.flip {
-            let c = s.clip.map_or(0.0, |k| {
-                let (lo, hi) = self.decal.shapes[k as usize].geom.bounds();
+            let clip = s.clip.map(usize::from).filter(|k| *k < i);
+            let c = clip.map_or(0.0, |k| {
+                let (lo, hi) = self.decal.shapes[k].geom.bounds();
                 (lo.x + hi.x) * 0.5
             });
             Vec2::new(2.0 * c - p.x, p.y)
@@ -227,7 +229,7 @@ impl<'a> Decals<'a> {
             if let Some(f) = &s.fill {
                 let a = d.coverage(i, xy, texel) * s.opacity;
                 if a > 0.0 {
-                    c = over(c, fill(f, d.at(s, xy)), a);
+                    c = over(c, fill(f, d.at(i, xy)), a);
                 }
             }
         });

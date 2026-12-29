@@ -7,6 +7,9 @@ use crate::{FaceCtx, MeshCtx, Sample, finish};
 use fm_scene::paint::{Finish, Rgba, SurfaceFinish, SurfaceOverride};
 use glam::Vec3;
 
+/// The largest `emissive_strength`.
+const MAX_STRENGTH: f32 = 100.0;
+
 /// How a point reflects and emits light.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Surface {
@@ -30,6 +33,20 @@ impl Surface {
             metallic: s.metallic,
             roughness: s.roughness,
             emissive: light(s.emissive, s.emissive_strength),
+        }
+    }
+
+    /// This surface within what tools accept, for the values of a damaged file: they would end
+    /// up in the GLB, which has no way to write some of them. Values in range do not change.
+    pub(crate) fn bounded(self) -> Surface {
+        let within = |v: f32, max: f32, other: f32| match v.is_nan() {
+            true => other,
+            false => v.clamp(0.0, max),
+        };
+        Surface {
+            metallic: within(self.metallic, 1.0, Surface::MATTE.metallic),
+            roughness: within(self.roughness, 1.0, Surface::MATTE.roughness),
+            emissive: self.emissive.map(|v| within(v, MAX_STRENGTH, 0.0)),
         }
     }
 
@@ -122,7 +139,7 @@ pub(crate) fn lit(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, ao: f32) -> Lit {
         return Lit {
             color: c.0,
             open: 1.0,
-            surface: decals(Surface::MATTE),
+            surface: decals(Surface::MATTE).bounded(),
         };
     };
     let p = fc.world.transform_point3(s.local);
@@ -143,7 +160,7 @@ pub(crate) fn lit(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, ao: f32) -> Lit {
     Lit {
         color: color.0,
         open: (1.0 - f.ao.strength * ao) * (1.0 - f.edges.crease * crease) * (1.0 - cavity),
-        surface: decals(base(f, joint, p)).mix(worn, wear),
+        surface: decals(base(f, joint, p)).mix(worn, wear).bounded(),
     }
 }
 

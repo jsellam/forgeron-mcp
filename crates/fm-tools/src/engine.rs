@@ -447,6 +447,8 @@ impl Engine {
                         return Err(ToolError::internal(msg));
                     }
                 }
+                // A saved object that breaks this cannot be loaded again.
+                debug_assert!(obj.state.is_tree(), "the nodes are no longer a tree");
                 let nodes = changed_nodes(&before, &obj.state);
                 if record {
                     obj.history.push(before);

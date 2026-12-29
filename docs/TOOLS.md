@@ -1101,7 +1101,7 @@ No parameters.
 
 ### bake_texture
 
-*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, the textures made (with maps="pbr", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
+*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, the list of those made (with maps="pbr", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

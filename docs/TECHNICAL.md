@@ -225,7 +225,7 @@ paint_decal {"object":"house","name":"carving","at":{"point":[1,1.5,2],"normal":
 
 With `mode: "mask"` (default) the image is a black and white shape: its opaque part if it has transparency, else its white part, and `invert` swaps them. With `mode: "height"` it is a height map: mid-grey is the surface, white `+height`, black `-height`. Files over 64 MB are refused. The pixels are copied into the object and saved in its `.mfo` as a grayscale PNG of at most 1024 px on a side, 16 bits when the file has 16: about 30 KB for a logo, 2 MB at most. The file is not read again.
 
-**Scene files.** A `.mfo` file is the magic `MFOBJ`, a format version and the object encoded with postcard, images and checkpoints included. This build writes version 5 and also reads versions 3 and 4, checkpoints included: their objects get `maps: "color"` and bake as before. A file is rewritten in version 5 at its next change, and older builds then refuse it. Images that neither the object nor its checkpoints use are left out when saving.
+**Scene files.** A `.mfo` file is the magic `MFOBJ`, a format version and the object encoded with postcard, images and checkpoints included. This build writes version 5 and also reads versions 3 and 4, checkpoints included: their objects get `maps: "color"` and bake as before. A file is rewritten in version 5 at its next change, and older builds then refuse it. Images that neither the object nor its checkpoints use are left out when saving. A damaged file whose nodes are not a tree, or whose texture resolution or padding is out of range, is refused as unreadable. Other damage can load; an object with infinite or missing numbers in its geometry is not exported, and a material out of range is brought back in it.
 
 ## Conventions
 

@@ -237,7 +237,7 @@ impl<'a> DecalRelief<'a> {
                 let (part, sunk) = match map {
                     // The bevel only fades the border of the image.
                     Some((heights, (d, xy))) => {
-                        let v = heights.at(d.at(&d.decal.shapes[g.shapes.start], xy));
+                        let v = heights.at(d.at(g.shapes.start, xy));
                         (rise * v, rise * heights.sunk(v, g.height > 0.0))
                     }
                     None => (rise, if g.height < 0.0 { rise } else { 0.0 }),
@@ -268,7 +268,7 @@ impl<'a> DecalRelief<'a> {
     /// out of its bounds is as good as infinitely far.
     fn shape(&self, i: usize, d: &Placed, p: Vec2) -> f32 {
         let s: &DecalShape = &d.decal.shapes[i];
-        let p = d.at(s, p);
+        let p = d.at(i, p);
         let (lo, hi) = self.bounds[i];
         if p.cmplt(lo).any() || p.cmpgt(hi).any() {
             return f32::NEG_INFINITY;

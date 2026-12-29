@@ -436,6 +436,14 @@ impl Default for PaintData {
 }
 
 impl PaintData {
+    /// The largest `padding`.
+    pub const MAX_PADDING: u32 = 64;
+
+    /// Whether a texture can have this resolution.
+    pub fn is_resolution(r: u32) -> bool {
+        (64..=4096).contains(&r) && r.is_power_of_two()
+    }
+
     /// Color of a face given its palette slot.
     pub fn face_color(&self, slot: Option<u16>) -> Rgba {
         slot.and_then(|i| self.palette.get(i as usize).copied())

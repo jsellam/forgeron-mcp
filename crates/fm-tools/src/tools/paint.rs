@@ -15,8 +15,8 @@ use fm_core::selector::Selector;
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_paint::Channel;
 use fm_scene::paint::{
-    Finish, FinishOverride, MapSet, Maps, PALETTE_MAX, PaintKind, PaintMode, PaintOp, PaintSpace,
-    PatternKind, Rgba, SurfaceFinish, SurfaceOverride, Texture,
+    Finish, FinishOverride, MapSet, Maps, PALETTE_MAX, PaintData, PaintKind, PaintMode, PaintOp,
+    PaintSpace, PatternKind, Rgba, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{NodeId, Object};
 use glam::{Vec2, Vec3};
@@ -399,7 +399,7 @@ with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,
             Mutate,
             Object,
             "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, \
-the textures made (with maps=\"pbr\", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
+the list of those made (with maps=\"pbr\", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
             bake_texture,
         ),
         ToolSpec::new(
@@ -426,7 +426,7 @@ pub(super) fn parse_color(s: &str, field: &str) -> ToolResult<Rgba> {
 }
 
 fn check_resolution(r: u32) -> ToolResult<u32> {
-    if !(64..=4096).contains(&r) || !r.is_power_of_two() {
+    if !PaintData::is_resolution(r) {
         return Err(ToolError::invalid(format!(
             "resolution {r} must be a power of two between 64 and 4096"
         )));
@@ -435,7 +435,7 @@ fn check_resolution(r: u32) -> ToolResult<u32> {
 }
 
 fn check_padding(p: u32) -> ToolResult<u32> {
-    if p > 64 {
+    if p > PaintData::MAX_PADDING {
         return Err(ToolError::invalid("padding_px must be between 0 and 64"));
     }
     Ok(p)

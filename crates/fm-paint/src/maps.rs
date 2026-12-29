@@ -237,7 +237,7 @@ fn entry_surface(s: &SurfaceOverride) -> Surface {
         surface: *s,
         ..Default::default()
     };
-    Surface::new(&Finish::default().resolve(&ov).surface)
+    Surface::new(&Finish::default().resolve(&ov).surface).bounded()
 }
 
 #[cfg(test)]
@@ -801,5 +801,90 @@ mod tests {
         let t = channel_texture(&o, Channel::Emissive);
         assert_eq!(texel(&o, &t, f, TOP), [0, 0, 0, 255]);
         assert_eq!(*channel_texture(&o, Channel::Color), *crate::baked(&o));
+    }
+
+    /// Values that no tool accepts, but that a damaged file can hold.
+    #[test]
+    fn damaged_materials_stay_in_range() {
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 7.0, 1e30];
+        let check = |o: &Object| {
+            let m = baked_maps(o);
+            let factors = [m.metallic, m.roughness];
+            assert!(
+                factors.iter().all(|v| (0.0..=1.0).contains(v)),
+                "{factors:?}"
+            );
+            let strength = m.emissive_strength;
+            assert!((1.0..=100.0).contains(&strength), "{strength}");
+        };
+        for v in odd {
+            let all = SurfaceOverride {
+                metallic: Some(v),
+                roughness: Some(v),
+                roughness_variation: Some(v),
+                emissive: Some(Rgba([255, 255, 255, 255])),
+                emissive_strength: Some(v),
+            };
+            // On all the object, then on one face, in a drawing, and on worn edges.
+            let mut o = pbr(cube());
+            o.state.paint.resolution = 64;
+            let ov = FinishOverride {
+                surface: all,
+                ..Default::default()
+            };
+            o.state.paint.finish = o.state.paint.finish.resolve(&ov);
+            check(&o);
+            let mut o = pbr(cube());
+            o.state.paint.resolution = 64;
+            let f = top(&o);
+            with_surface(&mut o, f, all);
+            check(&o);
+            let mut o = pbr(cube());
+            o.state.paint.resolution = 64;
+            let d = square(&o, 0.5, None, all);
+            o.state.paint.decals.push(d);
+            check(&o);
+            let mut o = pbr(cube());
+            o.state.paint.resolution = 64;
+            hard_edges(&mut o, 0.2);
+            let e = &mut o.state.paint.finish.edges;
+            (e.wear, e.wear_metallic, e.wear_roughness) = (v, v, v);
+            check(&o);
+            // And on a color of the palette.
+            let mut o = pbr(cube());
+            o.state.paint.mode = PaintMode::Palette;
+            o.state.paint.palette = vec![Rgba(GREY)];
+            o.state.paint.palette_surface.insert(0, all);
+            check(&o);
+        }
+    }
+
+    /// A shape is clipped by an earlier one: a damaged file can say otherwise.
+    #[test]
+    fn a_clip_shape_that_does_not_come_first_is_ignored() {
+        let mut o = pbr(cube());
+        o.state.paint.resolution = 64;
+        let mut d = square(
+            &o,
+            0.3,
+            Some(DecalFill::Flat(Rgba([9, 9, 9, 255]))),
+            metal(1.0),
+        );
+        d.mirrored = Some(d.to_decal);
+        (d.shapes[0].flip, d.shapes[0].height) = (false, 0.05);
+        o.state.paint.decals.push(d);
+        let maps = |clip: Option<u16>| {
+            let mut o = o.clone();
+            o.state.paint.decals[0].shapes[0].clip = clip;
+            o.version += 1;
+            let _ = crate::relief_issues(&o);
+            baked_maps(&o)
+        };
+        let alone = maps(None);
+        for clip in [0, 1, u16::MAX] {
+            let m = maps(Some(clip));
+            assert_eq!(m.color, alone.color);
+            assert_eq!((&m.orm, &m.normal), (&alone.orm, &alone.normal));
+        }
     }
 }
