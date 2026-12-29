@@ -316,33 +316,49 @@ fn is_symmetric_at(o: &Object, d: &Decal, to_decal: Mat4, m: Mat4) -> bool {
 
 // ---------------------------------------------------------------- mirrored meshes
 
-/// The faces that share all their texels with their mirror image: another face with the same
-/// UVs, where the reflection `m` puts this one.
-pub(crate) fn shared_faces(mesh: &Mesh, m: Mat4) -> HashSet<FaceId> {
-    let mut by_uvs: HashMap<Vec<[u32; 2]>, Vec<FaceId>> = HashMap::new();
-    for (id, f) in mesh.faces() {
-        if let Some(uvs) = &f.uvs {
-            let mut key: Vec<_> = uvs.iter().map(|p| p.to_array().map(f32::to_bits)).collect();
-            key.sort_unstable();
-            by_uvs.entry(key).or_default().push(id);
-        }
-    }
-    let (lo, hi) = mesh.bounds().unwrap_or_default();
-    let by = (hi - lo).max_element() * 1e-4;
-    let center = |f: &FaceId| mesh.face(*f).map_or(Vec3::NAN, |f| mesh.face_centroid(f));
-    let mut out = HashSet::new();
-    for faces in by_uvs.values().filter(|f| f.len() > 1) {
-        for f in faces {
-            let image = m.transform_point3(center(f));
-            if faces
-                .iter()
-                .any(|g| g != f && center(g).distance(image) <= by)
-            {
-                out.insert(*f);
+/// The faces of a mesh that have the UVs of other ones, so share all their texels.
+#[derive(Default)]
+pub(crate) struct SameUvs {
+    /// The centers of the faces of each set.
+    sets: Vec<Vec<(FaceId, Vec3)>>,
+    /// How far apart two centers are the same.
+    by: f32,
+}
+
+impl SameUvs {
+    pub fn of(mesh: &Mesh) -> SameUvs {
+        let mut by_uvs: HashMap<Vec<[u32; 2]>, Vec<FaceId>> = HashMap::new();
+        for (id, f) in mesh.faces() {
+            if let Some(uvs) = &f.uvs {
+                let mut key: Vec<_> = uvs.iter().map(|p| p.to_array().map(f32::to_bits)).collect();
+                key.sort_unstable();
+                by_uvs.entry(key).or_default().push(id);
             }
         }
+        let (lo, hi) = mesh.bounds().unwrap_or_default();
+        let center = |f: FaceId| mesh.face(f).map_or(Vec3::NAN, |f| mesh.face_centroid(f));
+        let sets = by_uvs.into_values().filter(|f| f.len() > 1);
+        let sets = sets.map(|s| s.into_iter().map(|f| (f, center(f))).collect());
+        SameUvs {
+            sets: sets.collect(),
+            by: (hi - lo).max_element() * 1e-4,
+        }
     }
-    out
+
+    /// The faces whose image by `m` is another face with the same texels.
+    pub fn shared(&self, m: Mat4) -> HashSet<FaceId> {
+        let mut out = HashSet::new();
+        for faces in &self.sets {
+            for (f, center) in faces {
+                let image = m.transform_point3(*center);
+                let mut others = faces.iter().filter(|(g, _)| g != f);
+                if others.any(|(_, c)| c.distance(image) <= self.by) {
+                    out.insert(*f);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Whether a drawing placed there reaches one of these faces, by more than `by` meters.
@@ -377,6 +393,15 @@ fn same_place(d: &Decal, a: Mat4, b: Mat4) -> bool {
     points.all(|p| there.transform_point3(*p).distance(*p) <= same_within(d).max(1e-6))
 }
 
+/// Whether two decals show one drawing, the second where a reflection puts the first.
+pub(crate) fn is_image(a: &Decal, b: &Decal) -> bool {
+    if (a.depth, a.max_angle, &a.shapes) != (b.depth, b.max_angle, &b.shapes) {
+        return false;
+    }
+    let m = a.to_decal.inverse() * b.to_decal;
+    m.determinant() < 0.0 && same_place(a, a.to_decal * m * m, a.to_decal)
+}
+
 /// A drawing that [`mirror_drawings`] changed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirroredDrawing {
@@ -404,8 +429,10 @@ pub fn mirror_drawings(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    for k in 0..o.state.paint.decals.len() {
-        let d = &o.state.paint.decals[k];
+    let mut next = 0;
+    while let Some(d) = o.state.paint.decals.get(next) {
+        let k = next;
+        next += 1;
         if d.mesh != mesh {
             continue;
         }
@@ -433,8 +460,13 @@ pub fn mirror_drawings(
             image && decal::placements(o, &there).any(|p| reaches(&p, &faces, originals, by));
         // Across another plane: the image is that of the drawing and of its copy.
         let second = image && d.mirrored.is_some();
-        let one = !second || there.mirrored.is_none();
-        let flipped = one && d.mirrored.is_some() && d.shapes.iter().any(|s| !s.flip);
+        // A shape that keeps its side in the copy cannot do so on the texels of the first half,
+        // nor in the image of that copy alone.
+        let must_flip = d.mirrored.is_some_and(|n| {
+            same_place(d, n, d.to_decal * m)
+                || second && there.mirrored.is_none() && same_place(d, there.to_decal, n * m)
+        });
+        let flipped = must_flip && d.shapes.iter().any(|s| !s.flip);
         let name = d.name.clone();
         let mut added = None;
         if second {
@@ -446,13 +478,18 @@ pub fn mirror_drawings(
             }
             there.name = free_name(o, mesh, &name);
             added = Some(there.name.clone());
-            o.state.paint.decals.push(there);
+            // Under what is over the drawing. It has all its images.
+            o.state.paint.decals.insert(next, there);
+            next += 1;
         } else if image {
             o.state.paint.decals[k].mirrored = Some(there.to_decal);
         }
-        // The two halves show the same texels.
-        if one && (image || flipped) {
-            for s in &mut o.state.paint.decals[k].shapes {
+        if flipped || image && !second {
+            let alone = usize::from(second);
+            for s in o.state.paint.decals[k..=k + alone]
+                .iter_mut()
+                .flat_map(|d| &mut d.shapes)
+            {
                 s.flip = true;
             }
         }
@@ -469,51 +506,67 @@ pub fn mirror_drawings(
     Ok(out)
 }
 
+/// What [`pair_drawings`] did, by names of drawings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PairedDrawings {
+    /// They hold the image of another now.
+    pub mirrored: Vec<String>,
+    /// New ones that a symmetric drawing did not need.
+    pub removed: Vec<String>,
+    /// Their mirrored copy had shapes that were not flipped, and now are.
+    pub flipped: Vec<String>,
+}
+
 /// After a mesh got a mirrored copy of its own half, drawings included (the `old` ones are those
 /// it had): a new drawing that is the mirror image of another one becomes its mirrored copy, or
 /// goes when it is there already. Apart, their heights and their opacity would add up where
-/// they meet. Returns the names of the drawings that hold the image of another now.
-pub fn pair_drawings(o: &mut Object, mesh: MeshId, old: &BTreeSet<String>) -> Vec<String> {
-    let mut out = Vec::new();
+/// they meet. One that needs two decals for its four images gets the new one right after it,
+/// under what is over it.
+pub fn pair_drawings(o: &mut Object, mesh: MeshId, old: &BTreeSet<String>) -> PairedDrawings {
+    let mut out = PairedDrawings::default();
     let mut k = 0;
     while k < o.state.paint.decals.len() {
         let new = &o.state.paint.decals[k];
         let is_new = new.mesh == mesh && !old.contains(&new.name);
         let of = o.state.paint.decals[..k].iter().position(|d| {
-            let m = d.to_decal.inverse() * new.to_decal;
             is_new
                 && d.mesh == mesh
-                && (d.depth, d.max_angle, &d.shapes) == (new.depth, new.max_angle, &new.shapes)
-                && m.determinant() < 0.0
-                && same_place(d, d.to_decal * m * m, d.to_decal)
-                && match (d.mirrored, new.mirrored) {
-                    (None, None) => true,
-                    // Two drawings are needed for four images, but not for the same two.
-                    (Some(a), Some(b)) => {
-                        let places = [d.to_decal, a];
-                        [new.to_decal, b].iter().all(|n| {
-                            places.iter().any(|p| same_place(d, *p, *n))
-                                || is_symmetric_at(o, d, *n, m)
-                        })
-                    }
-                    _ => false,
-                }
+                && d.mirrored.is_some() == new.mirrored.is_some()
+                && is_image(d, new)
         });
         let Some(i) = of else {
             k += 1;
             continue;
         };
-        let to_decal = new.to_decal;
         let d = &o.state.paint.decals[i];
-        let whole = is_symmetric(o, d, d.to_decal.inverse() * to_decal);
+        let m = d.to_decal.inverse() * new.to_decal;
+        // Two drawings are needed for four images, but not for the same two.
+        let is_there = |n: Mat4| {
+            let places = [Some(d.to_decal), d.mirrored];
+            let mut places = places.into_iter().flatten();
+            places.any(|p| same_place(d, p, n)) || is_symmetric_at(o, d, n, m)
+        };
+        if let Some(b) = new.mirrored
+            && !(is_there(new.to_decal) && is_there(b))
+        {
+            let new = o.state.paint.decals.remove(k);
+            o.state.paint.decals.insert(i + 1, new);
+            k += 1;
+            continue;
+        }
+        let new = new.clone();
+        let whole = is_symmetric(o, d, m);
         let d = &mut o.state.paint.decals[i];
-        if !whole {
-            d.mirrored = d.mirrored.or(Some(to_decal));
+        if whole {
+            out.removed.push(new.name);
+        } else {
             // The two halves show the same texels.
-            for s in &mut d.shapes {
-                s.flip = true;
+            if d.mirrored.is_some() && d.shapes.iter().any(|s| !s.flip) {
+                out.flipped.push(d.name.clone());
             }
-            out.push(d.name.clone());
+            d.shapes.iter_mut().for_each(|s| s.flip = true);
+            d.mirrored = d.mirrored.or(Some(new.to_decal));
+            out.mirrored.push(d.name.clone());
         }
         o.state.paint.decals.remove(k);
     }

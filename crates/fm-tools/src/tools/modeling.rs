@@ -1263,6 +1263,14 @@ fn mirror(ctx: &ToolContext, p: MirrorParams) -> ToolResult<ToolOutput> {
     Ok(finish(&p.object, &out, extra))
 }
 
+/// Say that `flip: false` was turned off in these drawings.
+pub(super) fn flip_warning(names: &[String]) -> String {
+    format!(
+        "the mirrored copy of these drawings is on the texels of the drawing, or needs an image of its own, so every shape is flipped in it now (`flip`: false does not hold): '{}'",
+        names.join("', '")
+    )
+}
+
 /// Say which drawings follow the new half, and what may surprise.
 pub(super) fn describe_mirrored(drawings: &[MirroredDrawing], m: &mut Map<String, Value>) {
     let mirrored = drawings.iter().filter(|d| d.image);
@@ -1275,18 +1283,17 @@ pub(super) fn describe_mirrored(drawings: &[MirroredDrawing], m: &mut Map<String
     if !list.is_empty() {
         m.insert("drawings_mirrored".into(), json!(list));
     }
-    let named = |f: fn(&MirroredDrawing) -> bool| -> Option<String> {
+    let named = |f: fn(&MirroredDrawing) -> bool| -> Option<Vec<String>> {
         let names = drawings.iter().filter(|d| f(d));
-        let names: Vec<String> = names.map(|d| format!("'{}'", d.name)).collect();
-        (!names.is_empty()).then(|| names.join(", "))
+        let names: Vec<String> = names.map(|d| d.name.clone()).collect();
+        (!names.is_empty()).then_some(names)
     };
     let warnings: Vec<String> = [
         named(|d| d.crosses).map(|n| format!(
-            "drawings that cross the plane and are not symmetric now show their mirror image over the half that was there: {n}. Draw them with `symmetric` in paint_decal"
+            "drawings that cross the plane and are not symmetric now show their mirror image over the half that was there: '{}'. Draw them with `symmetric` in paint_decal",
+            n.join("', '")
         )),
-        named(|d| d.flipped).map(|n| format!(
-            "both halves share their texels, so the mirrored copy of these drawings now flips every shape (`flip`: false does not hold): {n}"
-        )),
+        named(|d| d.flipped).map(|n| flip_warning(&n)),
     ]
     .into_iter()
     .flatten()

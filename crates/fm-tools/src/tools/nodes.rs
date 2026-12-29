@@ -1,6 +1,7 @@
 //! Node and transform tools (§14.2).
 
 use super::common::*;
+use super::modeling::flip_warning;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -447,9 +448,23 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
     m.insert("faces_added".into(), json!(added));
     m.insert("target_faces".into(), json!(target_faces));
     m.insert("reparented".into(), json!(rep.reparented));
-    if !paired.is_empty() {
-        let list: Vec<Value> = paired.iter().map(|n| json!({ "name": n })).collect();
+    if !paired.mirrored.is_empty() {
+        let names = paired.mirrored.iter();
+        let list: Vec<Value> = names.map(|n| json!({ "name": n })).collect();
         m.insert("drawings_mirrored".into(), json!(list));
+    }
+    let mut warnings = Vec::new();
+    if !paired.removed.is_empty() {
+        warnings.push(format!(
+            "removed drawings that a symmetric one shows already: {}",
+            paired.removed.join(", ")
+        ));
+    }
+    if !paired.flipped.is_empty() {
+        warnings.push(flip_warning(&paired.flipped));
+    }
+    if !warnings.is_empty() {
+        m.insert("warnings".into(), json!(warnings));
     }
     Ok(ToolOutput::json(Value::Object(m)))
 }

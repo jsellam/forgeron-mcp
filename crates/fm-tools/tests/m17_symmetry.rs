@@ -557,12 +557,21 @@ fn a_full_drawing_is_saved() {
 
 /// The half of the plate where x is below 0, or its quarter where z is below 0 too.
 fn half_plate(name: &str, maps: &str, quarter: bool) -> Env {
+    let (depth, z) = if quarter { (0.5, -0.25) } else { (1.0, 0.0) };
+    piece(name, maps, [0.5, depth], [-0.25, 0.0, z])
+}
+
+/// The half where z is below 0: y is above 0 in the drawings.
+fn back_plate(name: &str, maps: &str) -> Env {
+    piece(name, maps, [1.0, 0.5], [0.0, 0.0, -0.25])
+}
+
+fn piece(name: &str, maps: &str, size: [f32; 2], center: [f32; 3]) -> Env {
     let env = Env::new(&format!("m17-{name}"));
     env.call("create_object", json!({"object": "o"}));
-    let (depth, z) = if quarter { (0.5, -0.25) } else { (1.0, 0.0) };
     env.call(
         "create_plane",
-        json!({"object": "o", "size": [0.5, depth], "center": [-0.25, 0, z]}),
+        json!({"object": "o", "size": size, "center": center}),
     );
     env.call("unwrap", json!({"object": "o", "method": "planar"}));
     texture(&env, maps);
@@ -894,6 +903,30 @@ fn joining_a_mirrored_instance_is_the_same() {
         assert_eq!(same, all);
         env.call("delete_object", json!({"object": "o"}));
     }
+    // What goes or changes is said.
+    let env = half_plate("join-says", "pbr", false);
+    let mut light = disc(0.1, 0.0, 0.05, "#FFFFFF");
+    light["flip"] = json!(false);
+    draw(
+        &env,
+        json!([disc(0.0, 0.0, 0.3, "#000000")]),
+        json!({"name": "whole"}),
+    );
+    draw(
+        &env,
+        json!([light]),
+        json!({"name": "light", "mirror": "x"}),
+    );
+    env.call(
+        "instance_node",
+        json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"scale": [-1, 1, 1]}}),
+    );
+    let r = env
+        .call("join_nodes", json!({"object": "o", "target": "o"}))
+        .json;
+    assert_eq!(names(&env), ["whole", "light"]);
+    let said = r["warnings"].to_string();
+    assert!(said.contains("whole_2") && said.contains("'light'"), "{r}");
     // A copy that is only moved, or a drawing of another shape, stays as it is.
     let env = half_plate("join-moved", "pbr", false);
     draw(&env, rich(-0.05), json!({}));
@@ -904,4 +937,163 @@ fn joining_a_mirrored_instance_is_the_same() {
     env.call("join_nodes", json!({"object": "o", "target": "o"}));
     let all = decals(&env);
     assert_eq!((all.len(), all[1].name.as_str()), (2, "d_2"));
+}
+
+fn disc(x: f32, y: f32, size: f32, color: &str) -> Value {
+    json!({"ellipse": {"center": [x, y], "size": [size, size]}, "fill": color})
+}
+
+fn names(env: &Env) -> Vec<String> {
+    decals(env).into_iter().map(|d| d.name).collect()
+}
+
+#[test]
+fn drawings_keep_their_order() {
+    // By `mirror`, and by a mirrored instance that is joined.
+    for join in [false, true] {
+        let env = back_plate(&format!("order-{join}"), "pbr");
+        let half = |mut s: Value| {
+            s["opacity"] = json!(0.6);
+            s["height"] = json!(-0.01);
+            json!([s])
+        };
+        let put = |name: &str, shape: Value, mut extra: Value| {
+            extra["name"] = json!(name);
+            draw(&env, half(shape), extra);
+        };
+        put(
+            "disc",
+            disc(0.25, 0.25, 0.3, "#FFFFFF"),
+            json!({"mirror": "x"}),
+        );
+        put("dot", disc(0.25, 0.25, 0.1, "#FF0000"), json!({}));
+        put(
+            "wide",
+            disc(0.3, 0.2, 0.2, "#0000FF"),
+            json!({"mirror": "x"}),
+        );
+        put("last", disc(0.2, 0.2, 0.15, "#00FF00"), json!({}));
+        let before = maps(&env);
+        if join {
+            env.call(
+                "instance_node",
+                json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"scale": [1, 1, -1]}}),
+            );
+            env.call("join_nodes", json!({"object": "o", "target": "o"}));
+            assert_eq!(
+                names(&env),
+                ["disc", "disc_2", "dot", "wide", "wide_2", "last"]
+            );
+        } else {
+            env.call("mirror", json!({"object": "o", "axis": "z"}));
+            let all = ["disc", "disc_mirror", "dot", "wide", "wide_mirror", "last"];
+            assert_eq!(names(&env), all);
+        }
+        assert_same(&env, &before);
+        let shown = |x: f32, z: f32| read(&env, |o| at(o, x, z));
+        for (x, z) in [
+            (0.25, 0.25),
+            (0.35, 0.2),
+            (-0.25, 0.25),
+            (0.2, 0.15),
+            (0.4, 0.45),
+        ] {
+            let (a, b) = (shown(x, z), shown(x, -z));
+            assert!(
+                (a.0 - b.0).abs() < 1e-6 && a.1 == b.1,
+                "{x} {z}: {a:?} {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_copy_across_another_plane_keeps_its_light() {
+    // A light that keeps its side in the copy: at the second plane, and away from it.
+    for y in [0.0, 0.2] {
+        let env = back_plate(&format!("light-{y}"), "pbr");
+        let mut eye = disc(0.25, y, 0.3, "#000000");
+        eye["id"] = json!("eye");
+        let mut light = disc(0.3, y, 0.06, "#FFFFFF");
+        light["clip"] = json!("eye");
+        light["flip"] = json!(false);
+        draw(&env, json!([eye, light]), json!({"mirror": "x"}));
+        let before = maps(&env);
+        let r = env.call("mirror", json!({"object": "o", "axis": "z"})).json;
+        assert!(r.get("warnings").is_none(), "{r}");
+        assert_eq!(names(&env).len(), if y == 0.0 { 1 } else { 2 });
+        assert!(decals(&env).iter().all(|d| !d.shapes[1].flip));
+        assert_same(&env, &before);
+        for z in [-y - 0.01, y + 0.01] {
+            let light = |x: f32| read(&env, |o| at(o, x, z).1[0]) > 200;
+            let lit = [-0.3, -0.2, 0.2, 0.3].map(light);
+            assert_eq!(lit, [false, true, false, true], "{y} {z}");
+        }
+    }
+}
+
+/// The two drawings that hold the four images of one are one drawing where they meet.
+#[test]
+fn a_second_plane_adds_nothing_up() {
+    for kind in ["pbr", "color"] {
+        for (low, name) in [(0.0, "ends"), (-0.05, "crosses")] {
+            let env = back_plate(&format!("second-{name}-{kind}"), kind);
+            let mut half = polygon(json!([[0.1, low], [0.35, low], [0.3, 0.3], [0.13, 0.25]]));
+            half["opacity"] = json!(0.5);
+            half["metallic"] = json!(1);
+            let half = json!([half]);
+            let mirror_z = || {
+                let before = maps(&env);
+                env.call("mirror", json!({"object": "o", "axis": "z"}));
+                let after = maps(&env);
+                (differences(&before, &after), after)
+            };
+            // Across one plane only: what it has to be.
+            draw(&env, half.clone(), json!({}));
+            let (one, expected) = mirror_z();
+            let height = |x: f32, z: f32| read(&env, |o| at(o, x, z).0);
+            let heights =
+                || [(0.2, 0.0), (0.2, 0.02), (0.2, -0.01), (0.3, -0.04)].map(|(x, z)| height(x, z));
+            let first = heights();
+            env.call("undo", json!({"object": "o"}));
+
+            draw(&env, half, json!({"mirror": "x"}));
+            let (two, after) = mirror_z();
+            assert_eq!(names(&env), ["d", "d_mirror"]);
+            if low == 0.0 {
+                assert!(two.0 <= 1 && two.1 <= 6, "{kind}: {two:?}");
+            }
+            assert_eq!(two, one, "{kind} {name}");
+            assert_eq!(heights(), first, "{kind} {name}");
+            // The side of x above 0 is the same as without the first copy.
+            let mut sides = [0; 2];
+            for (a, b) in expected.color.rgba.iter().zip(&after.color.rgba) {
+                sides[(a != b) as usize] += 1;
+            }
+            let painted = |c: &&[u8; 4]| **c != expected.color.rgba[0];
+            let drawn = expected.color.rgba.iter().filter(painted).count();
+            assert!(sides[1] > 0 && sides[1] <= drawn, "{sides:?} {drawn}");
+        }
+    }
+}
+
+#[test]
+fn eight_images_have_one_height() {
+    let env = back_plate("eight", "pbr");
+    let mut s = disc(0.05, 0.1, 0.4, "#000000");
+    s["height"] = json!(-0.02);
+    s["bevel"] = json!(0.03);
+    draw(&env, json!([s]), json!({"mirror": "x"}));
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    env.call(
+        "set_transform",
+        json!({"object": "o", "node": "o", "rotation_deg": [0, 45, 0]}),
+    );
+    env.call(
+        "mirror",
+        json!({"object": "o", "axis": "x", "space": "world"}),
+    );
+    assert_eq!(decals(&env).len(), 4);
+    let height = read(&env, |o| at(o, 0.0, -0.01).0);
+    assert!((height + 0.02).abs() < 1e-5, "{height}");
 }

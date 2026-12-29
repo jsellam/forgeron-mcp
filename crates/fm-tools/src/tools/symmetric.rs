@@ -103,9 +103,9 @@ impl Half {
         let first = arrivals.next();
         if arrivals.next().is_some() {
             return Err(ToolError::invalid(format!(
-                "{what}: it touches the plane of symmetry in several places, so the whole shape would have a hole, which a polygon cannot have"
+                "{what}: it comes to the plane of symmetry in several places, so it does not make one outline with its mirror image (it would have a hole, or parts that only touch in a point)"
             ))
-            .hint("draw a ring as a stroke with both ends on the plane, or cut the polygon into pieces that touch the plane once"));
+            .hint("draw a ring as a stroke with both ends on the plane, cut the polygon into pieces that touch the plane once, or move a lone point off the plane"));
         }
         match first {
             Some(first) => {

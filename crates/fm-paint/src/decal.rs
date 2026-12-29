@@ -210,11 +210,65 @@ impl Placed<'_> {
     }
 }
 
-/// A decal: its one or two placements.
+/// The most places of one drawing: those that 4 planes of symmetry make.
+pub(crate) const MAX_PLACES: usize = 16;
+
+/// The decals of a mesh, those that hold the images of one drawing together. A decal has two
+/// places at most: `mirror` and `join_nodes` put the images that a second plane makes in
+/// another one, right after it. A decal is drawn as seen from outside, so only these two make
+/// one that is the mirror image of another.
+pub(crate) fn drawings(o: &Object, mesh: MeshId) -> Vec<Vec<&Decal>> {
+    let mut out: Vec<Vec<&Decal>> = Vec::new();
+    for d in o.state.paint.decals.iter().filter(|d| d.mesh == mesh) {
+        match out.last_mut() {
+            Some(of)
+                if of.len() < MAX_PLACES / 2
+                    && of.iter().any(|b| {
+                        (b.mirrored.is_some() || d.mirrored.is_some()) && symmetry::is_image(b, d)
+                    }) =>
+            {
+                of.push(d)
+            }
+            _ => out.push(vec![d]),
+        }
+    }
+    out
+}
+
+/// A place of a drawing that reaches a point: its index, the place and what `reach` says of it.
+type Reached<'p, 'a, R> = Option<(usize, &'p Placed<'a>, R)>;
+
+/// The places of a drawing that reach a point.
+pub(crate) fn reached<'p, 'a, R: Copy>(
+    placements: &'p [Placed<'a>],
+    reach: impl Fn(&Placed) -> Option<R>,
+) -> Option<[Reached<'p, 'a, R>; MAX_PLACES]> {
+    let places = placements.iter().enumerate();
+    let mut found = places.filter_map(|(k, d)| Some((k, d, reach(d)?)));
+    // Most points are in no drawing.
+    let first = found.next()?;
+    let mut out = [None; MAX_PLACES];
+    for (slot, r) in out.iter_mut().zip(std::iter::once(first).chain(found)) {
+        *slot = Some(r);
+    }
+    Some(out)
+}
+
+/// A drawing: its places, in one decal or more.
 struct Drawn<'a> {
     placements: Vec<Placed<'a>>,
-    /// Faces that share their texels with their mirror image, in the plane of the copy.
-    shared: HashSet<FaceId>,
+    /// Faces that share their texels with their image by what leads from one place to another,
+    /// with these two places.
+    shared: Vec<(usize, usize, HashSet<FaceId>)>,
+}
+
+impl Drawn<'_> {
+    /// Whether the texels of `face` show what is at the places `a` and `b`.
+    fn meet(&self, face: FaceId, a: usize, b: usize) -> bool {
+        let pair = (a.min(b), a.max(b));
+        let mut shared = self.shared.iter();
+        shared.any(|(a, b, faces)| (*a, *b) == pair && faces.contains(&face))
+    }
 }
 
 /// The decals of one mesh, ready to evaluate.
@@ -222,13 +276,26 @@ pub struct Decals<'a>(Vec<Drawn<'a>>);
 
 impl<'a> Decals<'a> {
     pub fn new(o: &'a Object, mesh: MeshId) -> Decals<'a> {
-        let decals = o.state.paint.decals.iter().filter(|d| d.mesh == mesh);
-        let drawn = decals.map(|d| Drawn {
-            placements: placements(o, d).collect(),
-            shared: match (d.mirrored, o.state.meshes.get(&mesh)) {
-                (Some(m), Some(mesh)) => symmetry::shared_faces(mesh, d.to_decal.inverse() * m),
-                _ => HashSet::new(),
-            },
+        let faces = o.state.meshes.get(&mesh);
+        let mut same_uvs = None;
+        let drawn = drawings(o, mesh).into_iter().map(|decals| {
+            let placements = decals.into_iter().flat_map(|d| placements(o, d));
+            let placements: Vec<Placed> = placements.collect();
+            let mut shared = Vec::new();
+            for (b, to) in placements.iter().enumerate() {
+                for (a, from) in placements[..b].iter().enumerate() {
+                    let m = from.to_decal.inverse() * to.to_decal;
+                    let faces = {
+                        let of =
+                            || faces.map_or_else(Default::default, |f| symmetry::SameUvs::of(f));
+                        same_uvs.get_or_insert_with(of).shared(m)
+                    };
+                    if !faces.is_empty() {
+                        shared.push((a, b, faces));
+                    }
+                }
+            }
+            Drawn { placements, shared }
         });
         Decals(drawn.collect())
     }
@@ -287,30 +354,29 @@ impl<'a> Decals<'a> {
         for drawn in &self.0 {
             let shapes = &drawn.placements[0].decal.shapes;
             let shapes = || (0..shapes.len()).filter(|i| wanted(&shapes[*i]));
-            // At most two placements.
-            let mut reached = [None; 2];
-            for (r, d) in reached.iter_mut().zip(&drawn.placements) {
-                *r = d.reach(p, n, texel).map(|(xy, _)| (d, xy));
-            }
-            let reached = reached.iter().flatten();
-            if !drawn.shared.contains(&face) {
-                for (d, xy) in reached {
-                    for i in shapes() {
-                        show(d, i, *xy, d.coverage(i, *xy, texel));
-                    }
-                }
+            let reach = |d: &Placed| d.reach(p, n, texel).map(|(xy, _)| xy);
+            let Some(mut left) = reached(&drawn.placements, reach) else {
                 continue;
-            }
-            // Both halves show the same texel. Each shape is there once, or its border would
-            // be painted twice next to the plane, where it meets its mirror image.
-            for i in shapes() {
-                let covers = reached
-                    .clone()
-                    .map(|(d, xy)| (*d, *xy, d.coverage(i, *xy, texel)));
-                // The first of equals.
-                let most = covers.reduce(|a, b| if b.2 > a.2 { b } else { a });
-                if let Some((d, xy, a)) = most {
-                    show(d, i, xy, a);
+            };
+            for first in 0..left.len() {
+                let Some((a, ..)) = left[first] else {
+                    continue;
+                };
+                // Faces on both sides of a plane can show the same texel. Each shape is there
+                // once, or its border would be painted twice next to the plane, where it meets
+                // its mirror image.
+                let mut here = [None; MAX_PLACES];
+                for (slot, place) in here.iter_mut().zip(&mut left[first..]) {
+                    *slot = place.take_if(|(b, ..)| a == *b || drawn.meet(face, a, *b));
+                }
+                for i in shapes() {
+                    let covers = here.iter().flatten();
+                    let covers = covers.map(|(_, d, xy)| (d, xy, d.coverage(i, *xy, texel)));
+                    // The first of equals.
+                    let most = covers.reduce(|a, b| if b.2 > a.2 { b } else { a });
+                    if let Some((d, xy, a)) = most {
+                        show(d, i, *xy, a);
+                    }
                 }
             }
         }

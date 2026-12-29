@@ -163,7 +163,7 @@ struct Outline {
     curve: BevelCurve,
 }
 
-/// A decal with relief: its groups of shapes, and its one or two placements.
+/// A drawing with relief: its groups of shapes, and its places, in one decal or more.
 struct DecalRelief<'a> {
     placements: Vec<Placed<'a>>,
     groups: Vec<Group>,
@@ -172,8 +172,9 @@ struct DecalRelief<'a> {
 }
 
 impl<'a> DecalRelief<'a> {
-    /// `None` when the drawing is flat.
-    fn new(o: &Object, d: &'a Decal) -> Option<DecalRelief<'a>> {
+    /// `None` when the drawing is flat. All its decals have the same shapes.
+    fn new(o: &Object, decals: Vec<&'a Decal>) -> Option<DecalRelief<'a>> {
+        let d = *decals.first()?;
         let mut groups: Vec<Group> = Vec::new();
         let raised = d.shapes.iter().enumerate();
         for (i, s) in raised.filter(|(_, s)| s.height != 0.0) {
@@ -206,9 +207,10 @@ impl<'a> DecalRelief<'a> {
         if groups.is_empty() {
             return None;
         }
-        let placements: Vec<Placed> = decal::placements(o, d).collect();
+        let placements = decals.into_iter().flat_map(|d| decal::placements(o, d));
+        let placements: Vec<Placed> = placements.collect();
         for g in groups.iter_mut().filter(|g| g.map) {
-            // Both placements show the same image.
+            // All the places show the same image.
             g.heights = placements[0]
                 .image(g.outlines[0].shapes[0])
                 .and_then(|i| i.heights());
@@ -221,16 +223,16 @@ impl<'a> DecalRelief<'a> {
     }
 
     fn add(&self, h: &mut Height, p: Vec3, n: Vec3) {
-        // At most two placements, each with the point in the drawing and the stretch.
-        let mut reached = [None; 2];
-        for (r, d) in reached.iter_mut().zip(&self.placements) {
-            *r = d.reach(p, n, 0.0).map(|(xy, n)| (d, xy, n.length()));
-        }
+        // With the point in the drawing and the stretch.
+        let reach = |d: &Placed| d.reach(p, n, 0.0).map(|(xy, n)| (xy, n.length()));
+        let Some(reached) = decal::reached(&self.placements, reach) else {
+            return;
+        };
         for g in &self.groups {
-            // The highest of its outlines, the mirrored copy too: a drawing that crosses the
+            // The highest of its outlines, the mirror images too: a drawing that crosses the
             // plane of symmetry is not twice as high there.
             let (mut high, mut stretch, mut shown) = (0.0, 0.0, None);
-            for (d, xy, s) in reached.iter().flatten() {
+            for (_, d, (xy, s)) in reached.iter().flatten() {
                 for o in &g.outlines {
                     let inside = self.inside(o, g.clip, d, *xy);
                     if inside > 0.0 {
@@ -347,12 +349,12 @@ impl<'a> HeightField<'a> {
                 stretch,
             }));
         }
-        let decals = paint.decals.iter().filter(|d| d.mesh == mesh);
+        let drawings = decal::drawings(o, mesh).into_iter();
         HeightField {
             ev,
             ops,
             faces,
-            decals: decals.filter_map(|d| DecalRelief::new(o, d)).collect(),
+            decals: drawings.filter_map(|d| DecalRelief::new(o, d)).collect(),
         }
     }
 
