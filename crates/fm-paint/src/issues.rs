@@ -352,7 +352,7 @@ impl<'a> Drawing<'a> {
 }
 
 /// Whether a triangle and the box from `lo` to `hi` have a part in common.
-fn overlap(t: [Vec2; 3], lo: Vec2, hi: Vec2) -> bool {
+pub(crate) fn overlap(t: [Vec2; 3], lo: Vec2, hi: Vec2) -> bool {
     if lo.cmpge(hi).any() {
         return false;
     }

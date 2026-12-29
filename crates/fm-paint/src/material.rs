@@ -133,8 +133,11 @@ impl Lit {
 /// The material at sample `s` of the face `fc`, given its ambient occlusion `ao`.
 pub(crate) fn lit(mc: &MeshCtx, fc: &FaceCtx, s: &Sample, ao: f32) -> Lit {
     let (c, joint) = mc.ev.color_and_joint(fc.slot, s.local, fc.normal);
-    let c = mc.decals.apply(c, s.local, fc.normal, fc.texel);
-    let decals = |base| mc.decals.apply_surface(base, s.local, fc.normal, fc.texel);
+    let c = mc.decals.apply(c, s.face, s.local, fc.normal, fc.texel);
+    let decals = |base| {
+        mc.decals
+            .apply_surface(base, s.face, s.local, fc.normal, fc.texel)
+    };
     let Some(f) = &fc.finish else {
         return Lit {
             color: c.0,

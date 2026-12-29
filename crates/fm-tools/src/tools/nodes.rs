@@ -378,7 +378,7 @@ fn set_transform(ctx: &ToolContext, p: SetTransformParams) -> ToolResult<ToolOut
 }
 
 fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
-    let ((rep, target_faces), v) = ctx.engine.mutate(ctx, &p.object, |o| {
+    let ((rep, target_faces, paired), v) = ctx.engine.mutate(ctx, &p.object, |o| {
         let target = o.resolve_node(Some(&p.target))?;
         let mut excluded = std::collections::BTreeSet::new();
         for name in &p.exclude {
@@ -425,9 +425,15 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
             return Err(ToolError::invalid("no node left to join")
                 .hint("check nodes / exclude, or set include_hidden=true for hidden nodes"));
         }
+        let mesh = o.node(target).mesh;
+        let decals = o.state.paint.decals.iter();
+        let old = decals.filter(|d| Some(d.mesh) == mesh);
+        let old = old.map(|d| d.name.clone()).collect();
         let rep = o.join_nodes(target, &sources, p.name_groups)?;
         let faces = o.node_mesh(target).map(|m| m.face_count()).unwrap_or(0);
-        Ok((rep, faces))
+        let mesh = o.node(target).mesh;
+        let paired = mesh.map(|m| fm_paint::symmetry::pair_drawings(o, m, &old));
+        Ok((rep, faces, paired.unwrap_or_default()))
     })?;
     let mut m = resp(&p.object, Some(&p.target), v);
     let per_node: serde_json::Map<String, Value> = rep
@@ -441,6 +447,10 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
     m.insert("faces_added".into(), json!(added));
     m.insert("target_faces".into(), json!(target_faces));
     m.insert("reparented".into(), json!(rep.reparented));
+    if !paired.is_empty() {
+        let list: Vec<Value> = paired.iter().map(|n| json!({ "name": n })).collect();
+        m.insert("drawings_mirrored".into(), json!(list));
+    }
     Ok(ToolOutput::json(Value::Object(m)))
 }
 

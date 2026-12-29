@@ -5,9 +5,11 @@ use common::*;
 use fm_paint::relief::HeightField;
 use fm_scene::Object;
 use fm_scene::decal::{Decal, DecalGeom};
+use fm_scene::paint::{MapSet, Texture};
 use fm_tools::ErrorCode;
 use glam::{Vec2, Vec3};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const RES: u32 = 256;
 
@@ -549,4 +551,304 @@ fn a_full_drawing_is_saved() {
     assert_eq!(back.state.paint.decals, [d]);
     let e = refused(&env, (0..65).map(dot).collect(), json!({"symmetric": "x"}));
     assert!(e.contains("64"), "{e}");
+}
+
+// ---------------------------------------------------------------- mirrored meshes
+
+/// The half of the plate where x is below 0, or its quarter where z is below 0 too.
+fn half_plate(name: &str, maps: &str, quarter: bool) -> Env {
+    let env = Env::new(&format!("m17-{name}"));
+    env.call("create_object", json!({"object": "o"}));
+    let (depth, z) = if quarter { (0.5, -0.25) } else { (1.0, 0.0) };
+    env.call(
+        "create_plane",
+        json!({"object": "o", "size": [0.5, depth], "center": [-0.25, 0, z]}),
+    );
+    env.call("unwrap", json!({"object": "o", "method": "planar"}));
+    texture(&env, maps);
+    env
+}
+
+fn maps(env: &Env) -> Arc<MapSet> {
+    read(env, fm_paint::baked_maps)
+}
+
+/// The largest difference of a channel between two textures.
+fn difference(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> u8 {
+    let (Some(a), Some(b)) = (a, b) else {
+        assert_eq!(a.is_some(), b.is_some(), "a map comes or goes");
+        return 0;
+    };
+    let texels = a.rgba.iter().flatten().zip(b.rgba.iter().flatten());
+    texels.map(|(x, y)| x.abs_diff(*y)).max().unwrap()
+}
+
+/// The same for two sets of maps: all of them but the normal map, then that one.
+fn differences(a: &MapSet, b: &MapSet) -> (u8, u8) {
+    let paint = [
+        difference(&Some(a.color.clone()), &Some(b.color.clone())),
+        difference(&a.orm, &b.orm),
+        difference(&a.emissive, &b.emissive),
+    ];
+    let normal = difference(&a.normal, &b.normal);
+    (paint.into_iter().max().unwrap(), normal)
+}
+
+/// The texels are those of before, within rounding.
+#[track_caller]
+fn assert_same(env: &Env, before: &MapSet) {
+    let d = differences(before, &maps(env));
+    assert!(d.0 <= 1 && d.1 <= 1, "{d:?}");
+}
+
+fn mirror(env: &Env, extra: Value) -> Value {
+    let mut a = json!({"object": "o", "axis": "x"});
+    a.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    env.call("mirror", a).json
+}
+
+/// Shapes with all that a shape can set, at `x` or ending there.
+fn rich(x: f32) -> Value {
+    json!([
+        {"id": "a", "polygon": {"points": [[x, -0.2], [x, 0.2], [x - 0.2, 0.2], [x - 0.15, -0.2]]},
+         "fill": {"gradient": ["#FF0000", "#0000FF"], "angle_deg": 20}, "opacity": 0.7,
+         "height": -0.02, "bevel": 0.03, "metallic": 1, "roughness": 0.2},
+        {"polygon": {"points": [[x, -0.05], [x, 0.05], [x - 0.3, 0.05]]}, "clip": "a", "softness": 0.02,
+         "fill": "#00FF00", "emissive": "#FFFF00", "height": 0.01},
+        {"stroke": {"points": [[x, 0.1], [x - 0.1, -0.1]], "width": 0.03}, "fill": "#FFFFFF80", "height": -0.02},
+    ])
+}
+
+#[test]
+fn mirror_keeps_the_drawings_of_the_first_half() {
+    for kind in ["pbr", "color"] {
+        for (x, name) in [(-0.05, "away"), (0.0, "ends")] {
+            let env = half_plate(&format!("mirror-{name}-{kind}"), kind, false);
+            let mut shapes = rich(x);
+            if name == "ends" {
+                // Without the line, whose round end goes over the plane.
+                shapes.as_array_mut().unwrap().pop();
+            }
+            draw(&env, shapes, json!({}));
+            let (drawn, before) = (decals(&env), maps(&env));
+            let r = mirror(&env, json!({}));
+            assert_eq!(r["drawings_mirrored"], json!([{"name": "d"}]), "{r}");
+            assert!(r.get("warnings").is_none(), "{r}");
+            assert!(assert_symmetric(&env) > 20 || kind == "color");
+            if name == "away" {
+                assert_same(&env, &before);
+            } else {
+                // The slope of the texels on the plane is measured across it, where the
+                // surface now goes on.
+                let after = maps(&env);
+                let d = differences(&before, &after);
+                assert!(d.0 <= 1 && d.1 <= 6, "{kind}: {d:?}");
+                read(&env, |o| {
+                    let mesh = o.state.meshes.values().next().unwrap();
+                    let face = mesh.face(mesh.face_ids()[0]).unwrap();
+                    let (Some(a), Some(b)) = (&before.normal, &after.normal) else {
+                        return;
+                    };
+                    for (x, z) in places() {
+                        let uv = mesh.uv_at(face, Vec3::new(-x - 0.006, 0.0, z)).unwrap();
+                        let (a, b) = (a.sample_nearest(uv), b.sample_nearest(uv));
+                        assert!((0..4).all(|k| a[k].abs_diff(b[k]) <= 1), "{x} {z}");
+                    }
+                });
+            }
+            env.call("undo", json!({"object": "o"}));
+            assert_eq!(decals(&env), drawn);
+        }
+    }
+}
+
+#[test]
+fn a_drawing_across_the_plane_says_so() {
+    let env = half_plate("mirror-cross", "pbr", false);
+    draw(&env, rich(0.05), json!({}));
+    let r = mirror(&env, json!({}));
+    assert_eq!(r["drawings_mirrored"], json!([{"name": "d"}]), "{r}");
+    let w = r["warnings"][0].as_str().unwrap();
+    assert!(w.contains("'d'") && w.contains("`symmetric`"), "{w}");
+    assert_symmetric(&env);
+}
+
+#[test]
+fn mirror_follows_the_plane_of_the_world() {
+    for (turn, normal) in [(90, 1), (20, 40)] {
+        let env = half_plate(&format!("mirror-world-{turn}"), "pbr", false);
+        env.call(
+            "set_transform",
+            json!({"object": "o", "node": "o", "position": [-0.6, 0.3, 0], "rotation_deg": [0, turn, 0]}),
+        );
+        // Not where the shapes of `args` are: the node has moved.
+        let at = json!({"point": [-0.25, 0, 0], "normal": [0, 1, 0], "space": "local"});
+        draw(&env, rich(0.05), json!({"at": at}));
+        let before = maps(&env);
+        let r = mirror(&env, json!({"space": "world"}));
+        assert_eq!(r["drawings_mirrored"], json!([{"name": "d"}]), "{r}");
+        // Slopes are measured along two directions of the space of the node. Across an oblique
+        // plane, the image has others: a little more or less on the borders of a bevel.
+        let d = differences(&before, &maps(&env));
+        assert!(d.0 <= 1 && d.1 <= normal, "{turn}: {d:?}");
+    }
+}
+
+#[test]
+fn mirror_leaves_alone_what_is_symmetric_or_elsewhere() {
+    let env = half_plate("mirror-sym", "pbr", false);
+    let mut half = polygon(json!([[0, -0.2], [-0.3, -0.2], [-0.3, 0.1], [0, 0.2]]));
+    half["opacity"] = json!(0.5);
+    whole(&env, json!([half]));
+    let (drawn, before) = (decals(&env), maps(&env));
+    let r = mirror(&env, json!({}));
+    assert!(r.get("drawings_mirrored").is_none(), "{r}");
+    assert_eq!(decals(&env), drawn);
+    assert_same(&env, &before);
+    assert!(assert_symmetric(&env) > 20);
+
+    // Drawn on both sides already.
+    let env = half_plate("mirror-both", "pbr", false);
+    draw(&env, rich(-0.05), json!({"mirror": "x"}));
+    let (drawn, before) = (decals(&env), maps(&env));
+    let r = mirror(&env, json!({}));
+    assert!(r.get("drawings_mirrored").is_none(), "{r}");
+    assert_eq!(decals(&env), drawn);
+    assert_same(&env, &before);
+
+    // With shapes that kept their side in the copy: they cannot, on the same texels.
+    let env = half_plate("mirror-flip", "pbr", false);
+    let light =
+        |x: f32| json!({"ellipse": {"center": [x, 0], "size": [0.1, 0.1]}, "fill": "#FFFFFF"});
+    let mut shapes = json!([light(-0.25), light(-0.2)]);
+    shapes[0]["ellipse"]["size"] = json!([0.3, 0.3]);
+    shapes[0]["fill"] = json!("#000000");
+    shapes[0]["id"] = json!("eye");
+    shapes[1]["clip"] = json!("eye");
+    shapes[1]["flip"] = json!(false);
+    draw(&env, shapes, json!({"mirror": "x"}));
+    let before = maps(&env);
+    let r = mirror(&env, json!({}));
+    assert!(r["warnings"][0].as_str().unwrap().contains("flip"), "{r}");
+    assert_same(&env, &before);
+
+    // Past the end of the plate, and on its other side.
+    let env = half_plate("mirror-out", "pbr", false);
+    let at = json!({"point": [-0.25, 0, 0], "normal": [0, 1, 0]});
+    let mut dot = shape(json!({"ellipse": {"center": [-0.6, 0], "size": [0.2, 0.2]}}));
+    draw(&env, json!([dot.clone()]), json!({"at": at}));
+    dot["ellipse"]["center"] = json!([0, 0]);
+    draw(
+        &env,
+        json!([dot]),
+        json!({"at": at, "name": "low", "depth": 0.01}),
+    );
+    env.call(
+        "move",
+        json!({"object": "o", "selector": {"all": true}, "offset": [0, 0.1, 0]}),
+    );
+    let r = mirror(&env, json!({}));
+    assert!(r.get("drawings_mirrored").is_none(), "{r}");
+    assert!(decals(&env).iter().all(|d| d.mirrored.is_none()));
+}
+
+#[test]
+fn a_second_plane_makes_four_images() {
+    let env = half_plate("mirror-four", "pbr", true);
+    let mark = json!([polygon(json!([[-0.3, 0.1], [-0.1, 0.1], [-0.1, 0.3]]))]);
+    draw(&env, mark.clone(), json!({}));
+    let before = maps(&env);
+    // The first copy comes from paint_decal: the mesh has only one quarter.
+    draw(&env, mark, json!({"mirror": "z"}));
+    let r = mirror(&env, json!({}));
+    assert_eq!(
+        r["drawings_mirrored"],
+        json!([{"name": "d", "added": "d_mirror"}]),
+        "{r}"
+    );
+    let r = env.call("mirror", json!({"object": "o", "axis": "z"})).json;
+    assert!(r.get("drawings_mirrored").is_none(), "{r}");
+    assert_eq!(decals(&env).len(), 2);
+    assert_same(&env, &before);
+    for (x, z) in [(-0.15, -0.15), (0.15, -0.15), (-0.15, 0.15), (0.15, 0.15)] {
+        assert_eq!(read(&env, |o| at(o, x, z).0), -0.02, "{x} {z}");
+    }
+
+    // A name that is taken, and one as long as names are.
+    let env = half_plate("mirror-names", "pbr", false);
+    let mark = json!([polygon(json!([[-0.3, 0.1], [-0.1, 0.1], [-0.1, 0.3]]))]);
+    let long = "n".repeat(64);
+    for (name, across) in [("d", "z"), ("d_mirror", "x"), (&long, "z")] {
+        draw(&env, mark.clone(), json!({"name": name, "mirror": across}));
+    }
+    let r = mirror(&env, json!({}));
+    let added = |k: usize| {
+        r["drawings_mirrored"][k]["added"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(added(0), "d_mirror_2", "{r}");
+    assert_eq!(added(1), format!("{}_mirror", "n".repeat(57)), "{r}");
+    // An object that is full refuses, and nothing has changed.
+    env.call("undo", json!({"object": "o"}));
+    let n = decals(&env).len();
+    for i in n..255 {
+        draw(&env, mark.clone(), json!({"name": format!("x{i}")}));
+    }
+    let faces = read(&env, Object::face_count);
+    let e = env.err("mirror", json!({"object": "o", "axis": "x"}));
+    assert!(e.message.contains("256"), "{e:?}");
+    assert_eq!(
+        (decals(&env).len(), read(&env, Object::face_count)),
+        (255, faces)
+    );
+}
+
+#[test]
+fn joining_a_mirrored_instance_is_the_same() {
+    // Drawn on one half, ending on the plane, then across it; not opaque, to see it doubled.
+    let mut half = polygon(json!([[0, -0.2], [-0.3, -0.2], [-0.3, 0.1], [0, 0.2]]));
+    half["opacity"] = json!(0.5);
+    for (shapes, extra, ends) in [
+        (rich(-0.05), json!({}), false),
+        (json!([half.clone()]), json!({}), true),
+        (json!([half]), json!({"symmetric": "x"}), false),
+    ] {
+        let env = half_plate("join", "pbr", false);
+        draw(&env, shapes, extra);
+        let before = maps(&env);
+        env.call(
+            "instance_node",
+            json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"scale": [-1, 1, 1]}}),
+        );
+        let r = env
+            .call("join_nodes", json!({"object": "o", "target": "o"}))
+            .json;
+        let all = decals(&env);
+        assert_eq!(all.len(), 1, "{r}");
+        assert_symmetric(&env);
+        let d = differences(&before, &maps(&env));
+        assert!(d.0 <= 1 && d.1 <= if ends { 6 } else { 1 }, "{d:?}");
+        // As `mirror` does it.
+        env.call("undo", json!({"object": "o"}));
+        env.call("remove_node", json!({"object": "o", "node": "other"}));
+        mirror(&env, json!({}));
+        let mut same = decals(&env);
+        same[0].mesh = all[0].mesh;
+        assert_eq!(same, all);
+        env.call("delete_object", json!({"object": "o"}));
+    }
+    // A copy that is only moved, or a drawing of another shape, stays as it is.
+    let env = half_plate("join-moved", "pbr", false);
+    draw(&env, rich(-0.05), json!({}));
+    env.call(
+        "instance_node",
+        json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"position": [2, 0, 0]}}),
+    );
+    env.call("join_nodes", json!({"object": "o", "target": "o"}));
+    let all = decals(&env);
+    assert_eq!((all.len(), all[1].name.as_str()), (2, "d_2"));
 }

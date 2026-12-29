@@ -767,7 +767,8 @@ mod tests {
             let white = Rgba([255; 4]);
             let mut marked = Vec::new();
             for (x, y) in spread() {
-                let c = decals.apply(white, Vec3::new(x, 1.0, -y), Vec3::Y, 0.0);
+                let p = Vec3::new(x, 1.0, -y);
+                let c = decals.apply(white, face_near(o, Vec3::Y, Vec3::Y), p, Vec3::Y, 0.0);
                 assert_eq!(top(o, x, y).local > 0.0, c != white, "{x} {y}");
                 if c != white {
                     marked.push(x);

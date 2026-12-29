@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 const MAX_SHAPES: usize = 64;
 const MAX_POINTS: usize = 128;
-const MAX_DECALS: usize = 256;
+pub(super) const MAX_DECALS: usize = 256;
 /// Segments per span of a smoothed line.
 const SMOOTH_STEPS: usize = 8;
 

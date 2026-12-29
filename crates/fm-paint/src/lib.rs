@@ -710,7 +710,7 @@ impl<'a> Baker<'a> {
         let ao = self.ao();
         self.colors(padding, |mc, fc, s| {
             let c = mc.ev.color(fc.slot, s.local, fc.normal);
-            let c = mc.decals.apply(c, s.local, fc.normal, fc.texel);
+            let c = mc.decals.apply(c, s.face, s.local, fc.normal, fc.texel);
             let Some(f) = &fc.finish else { return c.0 };
             let (hi, cr) = mc.masks(fc, s);
             let p = fc.world.transform_point3(s.local);

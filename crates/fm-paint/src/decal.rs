@@ -3,10 +3,13 @@
 use crate::color;
 use crate::image::ImageField;
 use crate::material::Surface;
+use crate::symmetry;
+use fm_core::FaceId;
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
 use fm_scene::paint::Rgba;
 use fm_scene::{MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Distance from `p` to the segment `a`-`b`, and where along it (0-1).
@@ -207,59 +210,108 @@ impl Placed<'_> {
     }
 }
 
+/// A decal: its one or two placements.
+struct Drawn<'a> {
+    placements: Vec<Placed<'a>>,
+    /// Faces that share their texels with their mirror image, in the plane of the copy.
+    shared: HashSet<FaceId>,
+}
+
 /// The decals of one mesh, ready to evaluate.
-pub struct Decals<'a>(Vec<Placed<'a>>);
+pub struct Decals<'a>(Vec<Drawn<'a>>);
 
 impl<'a> Decals<'a> {
     pub fn new(o: &'a Object, mesh: MeshId) -> Decals<'a> {
         let decals = o.state.paint.decals.iter().filter(|d| d.mesh == mesh);
-        Decals(decals.flat_map(|d| placements(o, d)).collect())
+        let drawn = decals.map(|d| Drawn {
+            placements: placements(o, d).collect(),
+            shared: match (d.mirrored, o.state.meshes.get(&mesh)) {
+                (Some(m), Some(mesh)) => symmetry::shared_faces(mesh, d.to_decal.inverse() * m),
+                _ => HashSet::new(),
+            },
+        });
+        Decals(drawn.collect())
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// `base` with the drawings over it, at local point `p` of a face of local normal `n`.
+    /// `base` with the drawings over it, at local point `p` of `face`, of local normal `n`.
     /// `texel` is the size of a texel in meters.
-    pub fn apply(&self, base: Rgba, p: Vec3, n: Vec3, texel: f32) -> Rgba {
+    pub fn apply(&self, base: Rgba, face: FaceId, p: Vec3, n: Vec3, texel: f32) -> Rgba {
         let mut c = base;
-        self.each_shape(p, n, texel, |d, i, xy| {
+        let filled = |s: &DecalShape| s.fill.is_some();
+        self.each_shape(filled, face, (p, n), texel, |d, i, xy, a| {
             let s = &d.decal.shapes[i];
             if let Some(f) = &s.fill {
-                let a = d.coverage(i, xy, texel) * s.opacity;
-                if a > 0.0 {
-                    c = over(c, fill(f, d.at(i, xy)), a);
-                }
+                c = over(c, fill(f, d.at(i, xy)), a * s.opacity);
             }
         });
         c
     }
 
     /// Same for the material: `base` with the material of the drawings over it.
-    pub fn apply_surface(&self, base: Surface, p: Vec3, n: Vec3, texel: f32) -> Surface {
+    pub fn apply_surface(
+        &self,
+        base: Surface,
+        face: FaceId,
+        p: Vec3,
+        n: Vec3,
+        texel: f32,
+    ) -> Surface {
         let mut c = base;
-        self.each_shape(p, n, texel, |d, i, xy| {
+        let sets = |s: &DecalShape| !s.surface.is_empty();
+        self.each_shape(sets, face, (p, n), texel, |d, i, _, a| {
             let s = &d.decal.shapes[i];
-            if !s.surface.is_empty() {
-                let a = d.coverage(i, xy, texel) * s.opacity;
-                if a > 0.0 {
-                    c = c.cover(&s.surface, a);
-                }
-            }
+            c = c.cover(&s.surface, a * s.opacity);
         });
         c
     }
 
-    /// Call `f` for each shape, in order, of the drawings that reach this point: the
-    /// placement, the shape's index and the point in the drawing.
-    fn each_shape(&self, p: Vec3, n: Vec3, texel: f32, mut f: impl FnMut(&Placed, usize, Vec2)) {
-        for d in &self.0 {
-            let Some((xy, _)) = d.reach(p, n, texel) else {
+    /// Call `f` for each shape that is `wanted` and shows at this point (and normal), in order:
+    /// the placement, the shape's index, the point in the drawing and the coverage there.
+    fn each_shape(
+        &self,
+        wanted: impl Fn(&DecalShape) -> bool,
+        face: FaceId,
+        (p, n): (Vec3, Vec3),
+        texel: f32,
+        mut f: impl FnMut(&Placed, usize, Vec2, f32),
+    ) {
+        let mut show = |d: &Placed, i: usize, xy, a| {
+            if a * d.decal.shapes[i].opacity > 0.0 {
+                f(d, i, xy, a);
+            }
+        };
+        for drawn in &self.0 {
+            let shapes = &drawn.placements[0].decal.shapes;
+            let shapes = || (0..shapes.len()).filter(|i| wanted(&shapes[*i]));
+            // At most two placements.
+            let mut reached = [None; 2];
+            for (r, d) in reached.iter_mut().zip(&drawn.placements) {
+                *r = d.reach(p, n, texel).map(|(xy, _)| (d, xy));
+            }
+            let reached = reached.iter().flatten();
+            if !drawn.shared.contains(&face) {
+                for (d, xy) in reached {
+                    for i in shapes() {
+                        show(d, i, *xy, d.coverage(i, *xy, texel));
+                    }
+                }
                 continue;
-            };
-            for i in 0..d.decal.shapes.len() {
-                f(d, i, xy);
+            }
+            // Both halves show the same texel. Each shape is there once, or its border would
+            // be painted twice next to the plane, where it meets its mirror image.
+            for i in shapes() {
+                let covers = reached
+                    .clone()
+                    .map(|(d, xy)| (*d, *xy, d.coverage(i, *xy, texel)));
+                // The first of equals.
+                let most = covers.reduce(|a, b| if b.2 > a.2 { b } else { a });
+                if let Some((d, xy, a)) = most {
+                    show(d, i, xy, a);
+                }
             }
         }
     }

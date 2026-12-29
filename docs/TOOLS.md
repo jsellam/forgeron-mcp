@@ -539,7 +539,7 @@ No parameters.
 
 ### mirror
 
-*mutates*. Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. Example: mirror {"object":"car","node":"body","axis":"x"}
+*mutates*. Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. The new faces share the texels of the old ones: paint and pack the UVs of the half first, and its drawings get their mirror image too (`drawings_mirrored`). Example: mirror {"object":"car","node":"body","axis":"x"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
