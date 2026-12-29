@@ -20,57 +20,15 @@ use fm_tools::{ErrorCode, ToolContext};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Face count of the fixtures, and of their checkpoint "before".
 const FACES: usize = 12;
 const FACES_BEFORE: usize = 6;
 
-/// A recorded file under `tests`. A missing one fails: it is never written by a test.
-fn recorded(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-/// The object of the version `v` fixture.
-fn fixture(v: u32) -> Object {
-    let name = format!("fixtures/v{v}.mfo");
-    let bytes = recorded(&name);
-    assert_eq!(bytes[8..12], v.to_le_bytes(), "{name}: format version");
-    fm_tools::store::decode(&bytes, &name).unwrap()
-}
-
-/// Compare the baked texture with `golden/<reference>.png`. Texel by texel, within 1 per
-/// channel (libm differs per OS): `check_golden` is far too tolerant for this.
+/// Compare the baked color texture with `golden/<reference>.png`.
 fn assert_bake_is_recorded(o: &Object, reference: &str) {
-    let name = format!("golden/{reference}.png");
-    let want = fm_render::image::decode(&recorded(&name)).unwrap();
-    let got = fm_paint::baked(o);
-    assert_eq!((got.width, got.height), (want.w, want.h), "{name}: size");
-    let bad: Vec<_> = got
-        .rgba
-        .iter()
-        .zip(&want.px)
-        .enumerate()
-        .filter(|(_, (a, b))| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 1))
-        .collect();
-    assert!(
-        bad.is_empty(),
-        "{name}: {} texels differ, first (index, (baked, recorded)): {:?}",
-        bad.len(),
-        bad[0]
-    );
-}
-
-/// The JSON and binary chunks of a GLB file.
-fn glb_chunks(glb: &[u8]) -> (Value, &[u8]) {
-    let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-    // 12 bytes of header, then each chunk behind 8 bytes of length and type.
-    let (json, rest) = glb[20..].split_at(len);
-    (serde_json::from_slice(json).unwrap(), &rest[8..])
+    assert_is_recorded(&fm_paint::baked(o), reference);
 }
 
 #[test]
