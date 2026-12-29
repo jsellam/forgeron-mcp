@@ -21,6 +21,7 @@ pub mod reference;
 pub mod render;
 mod scale_advice;
 pub mod scene;
+mod symmetric;
 pub mod uv;
 
 /// All tool definitions, in catalog order.

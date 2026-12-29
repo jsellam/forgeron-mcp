@@ -21,6 +21,7 @@ pub mod material;
 pub mod normal;
 pub mod overlap;
 pub mod relief;
+pub mod symmetry;
 #[cfg(test)]
 mod testing;
 

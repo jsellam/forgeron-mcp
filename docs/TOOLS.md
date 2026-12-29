@@ -1121,7 +1121,7 @@ No parameters.
 
 ### paint_decal
 
-*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. With maps="pbr" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
+*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too; `symmetric` completes one half of a drawing that lies across the plane of symmetry. With maps="pbr" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1130,13 +1130,14 @@ No parameters.
 | `name` | string | yes |  | Name of the drawing; an existing one on this node is replaced in place. |
 | `at` | object | yes |  |  |
 | `shapes` | [object] | yes |  | Shapes painted in order (1-64), later ones on top. |
-| `mirror` | "x" \| "y" \| "z" \| null |  |  | Also draw the mirror image across the node's local plane x, y or z = 0. |
+| `mirror` | "x" \| "y" \| "z" \| null |  |  | Also draw the mirror image across the node's local plane x, y or z = 0: a pair, such as two eyes. For a drawing that touches or crosses that plane, use `symmetric`. |
+| `symmetric` | "x" \| "y" \| "z" \| null |  |  | One drawing, symmetric across the node's local plane x, y or z = 0: give the shapes of one half, the plane goes through the drawing's origin (the anchor is moved onto it). An outline or a line that ends on the plane is joined with its mirror image into one shape, without a seam or a ridge; what does not touch the plane is drawn on both sides. Points within 0.5 % of the drawing's size, or 0.1 mm, are on the plane. Not with `mirror`. |
 | `depth` | number |  |  | How far the projection reaches in front of and behind the anchor (default: the drawing's larger side). Raise it on strongly curved surfaces, lower it when the drawing also shows on another layer. |
 | `max_angle_deg` | number |  |  | Skip faces turned further than this from the drawing's direction, in degrees (default 80). |
 
 ### list_decals
 
-*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), and which ones are images. Example: list_decals {"object":"clock"}
+*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), the local axes across whose planes they are `symmetric`, and which ones are images. Example: list_decals {"object":"clock"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

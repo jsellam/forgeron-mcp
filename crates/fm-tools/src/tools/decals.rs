@@ -4,18 +4,20 @@ use super::common::*;
 use super::finish::{SurfaceParam, check_range, fine_warnings, names_warning, unused_fields};
 use super::paint::{check_positive, check_unit, parse_color, require_texture};
 use super::reference::read_input;
+use super::symmetric::Half;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
-use fm_core::{ErrorCode, ToolError, ToolResult};
+use fm_core::{ErrorCode, Mesh, ToolError, ToolResult};
 use fm_paint::DrawnPart;
 use fm_paint::image::{ImageField, MAX_SMOOTH, SourcePixels, stored_png};
-use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, ImageMode};
+use fm_paint::symmetry::{Line, is_symmetric};
+use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, ImageMode, bounds};
 use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
 use glam::{Mat4, Vec2, Vec3};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 const MAX_SHAPES: usize = 64;
@@ -172,12 +174,27 @@ pub struct DecalAnchor {
     pub space: ParamSpace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorAxis {
     X,
     Y,
     Z,
+}
+
+impl MirrorAxis {
+    fn unit(self) -> Vec3 {
+        match self {
+            MirrorAxis::X => Vec3::X,
+            MirrorAxis::Y => Vec3::Y,
+            MirrorAxis::Z => Vec3::Z,
+        }
+    }
+
+    /// The reflection of a node's space across its plane square to this axis.
+    fn across(self) -> Mat4 {
+        Mat4::from_scale(Vec3::ONE - self.unit() * 2.0)
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -192,9 +209,12 @@ pub struct PaintDecalParams {
     pub at: DecalAnchor,
     /// Shapes painted in order (1-64), later ones on top.
     pub shapes: Vec<ShapeParam>,
-    /// Also draw the mirror image across the node's local plane x, y or z = 0.
+    /// Also draw the mirror image across the node's local plane x, y or z = 0: a pair, such as two eyes. For a drawing that touches or crosses that plane, use `symmetric`.
     #[serde(default)]
     pub mirror: Option<MirrorAxis>,
+    /// One drawing, symmetric across the node's local plane x, y or z = 0: give the shapes of one half, the plane goes through the drawing's origin (the anchor is moved onto it). An outline or a line that ends on the plane is joined with its mirror image into one shape, without a seam or a ridge; what does not touch the plane is drawn on both sides. Points within 0.5 % of the drawing's size, or 0.1 mm, are on the plane. Not with `mirror`.
+    #[serde(default)]
+    pub symmetric: Option<MirrorAxis>,
     /// How far the projection reaches in front of and behind the anchor (default: the drawing's larger side). Raise it on strongly curved surfaces, lower it when the drawing also shows on another layer.
     #[serde(default)]
     pub depth: Option<f32>,
@@ -243,7 +263,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, \
 brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
-Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. \
+Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too; `symmetric` completes one half of a drawing that lies across the plane of symmetry. \
 With maps=\"pbr\" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. \
 An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: \
 the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. \
@@ -257,7 +277,7 @@ Example: paint_decal {\"object\":\"clock\",\"node\":\"dial\",\"name\":\"face\",\
             "paint",
             Read,
             Object,
-            "List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), and which ones are images. \
+            "List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), the local axes across whose planes they are `symmetric`, and which ones are images. \
 Example: list_decals {\"object\":\"clock\"}",
             list_decals,
         ),
@@ -322,7 +342,9 @@ fn points(v: &[[f32; 2]], min: usize, what: &str) -> ToolResult<Vec<Vec2>> {
     Ok(v.iter().map(|&p| Vec2::from(p)).collect())
 }
 
-fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
+/// The geometry of a shape. Given for one `half` of a drawing, it is made whole, unless it has
+/// to be drawn twice, which is then said.
+fn geometry(s: &ShapeParam, half: Option<&Half>, what: &str) -> ToolResult<(DecalGeom, bool)> {
     match (&s.ellipse, &s.polygon, &s.stroke, &s.image) {
         (Some(e), None, None, None) => {
             for v in e.size {
@@ -334,19 +356,33 @@ fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
                     "{what}: center and rotation must be finite"
                 )));
             }
-            Ok(DecalGeom::Ellipse {
-                center,
-                radii: Vec2::from(e.size) * 0.5,
-                rotation: e.rotation_deg.to_radians(),
+            let (radii, rotation) = (Vec2::from(e.size) * 0.5, e.rotation_deg.to_radians());
+            Ok(match half {
+                Some(h) => h.ellipse(center, radii, rotation),
+                None => (
+                    DecalGeom::Ellipse {
+                        center,
+                        radii,
+                        rotation,
+                    },
+                    false,
+                ),
             })
         }
         (None, Some(g), None, None) => {
-            let mut pts = points(&g.points, 3, what)?;
-            if g.smooth {
-                let p: Vec<Vec3> = pts.iter().map(|p| p.extend(0.0)).collect();
-                pts = smooth(&p, true).iter().map(|p| p.truncate()).collect();
+            let pts = points(&g.points, 3, what)?;
+            let mut p: Vec<Vec3> = pts.iter().map(|p| p.extend(0.0)).collect();
+            let mut twice = false;
+            if let Some(h) = half {
+                // Before it is rounded, which would round the corners on the plane too.
+                let whole = h.outline(&p, what)?;
+                (p, twice) = (whole.points, whole.twice);
             }
-            Ok(DecalGeom::Polygon { points: pts })
+            if g.smooth {
+                p = smooth(&p, true);
+            }
+            let points = p.iter().map(|p| p.truncate()).collect();
+            Ok((DecalGeom::Polygon { points }, twice))
         }
         (None, None, Some(k), None) => {
             let pts = points(&k.points, 2, what)?;
@@ -362,18 +398,28 @@ fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
             for w in &widths {
                 check_positive(*w, &format!("{what}: width"))?;
             }
-            let p: Vec<Vec3> = pts
+            let mut p: Vec<Vec3> = pts
                 .iter()
                 .zip(&widths)
                 .map(|(p, w)| p.extend(w * 0.5))
                 .collect();
             let thin = widths.iter().copied().fold(f32::INFINITY, f32::min) * 0.5;
-            let mut p = if k.smooth { smooth(&p, false) } else { p };
+            let (mut closed, mut twice) = (false, false);
+            if let Some(h) = half {
+                let whole = h.stroke(&p, what)?;
+                (p, closed, twice) = (whole.points, whole.closed, whole.twice);
+            }
+            if k.smooth {
+                p = smooth(&p, closed);
+            }
+            if closed {
+                p.push(p[0]);
+            }
             // The curve may overshoot between two very different widths.
             for q in &mut p {
                 q.z = q.z.max(thin);
             }
-            Ok(DecalGeom::Stroke { points: p })
+            Ok((DecalGeom::Stroke { points: p }, twice))
         }
         (None, None, None, Some(i)) => {
             for v in i.size {
@@ -386,13 +432,15 @@ fn geometry(s: &ShapeParam, what: &str) -> ToolResult<DecalGeom> {
                 )));
             }
             // What depends on the file comes with it, in `read_images`.
-            Ok(DecalGeom::Image {
+            let geom = DecalGeom::Image {
                 image: 0,
                 size: Vec2::from(i.size),
                 mode: i.mode,
                 invert: i.invert,
                 smooth: smooth.unwrap_or(0.0),
-            })
+            };
+            // Centered on the anchor, so on the plane of a half.
+            Ok((geom, false))
         }
         _ => Err(ToolError::invalid(format!(
             "{what}: give exactly one of ellipse, polygon, stroke or image"
@@ -479,7 +527,15 @@ fn relief(s: &ShapeParam, what: &str) -> ToolResult<(f32, f32, BevelCurve)> {
     }
 }
 
-fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
+/// The shapes of a drawing, ready to be stored.
+struct Shapes {
+    shapes: Vec<DecalShape>,
+    /// The one of the call that each comes from: a half may give two shapes for one.
+    from: Vec<usize>,
+}
+
+/// Build the shapes of a call, made whole when they are given for one `half` of the drawing.
+fn build_shapes(params: &[ShapeParam], half: Option<&Half>) -> ToolResult<Shapes> {
     if !(1..=MAX_SHAPES).contains(&params.len()) {
         return Err(ToolError::invalid(format!(
             "a drawing has 1 to {MAX_SHAPES} shapes, got {}",
@@ -487,11 +543,14 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
         )));
     }
     let mut out: Vec<DecalShape> = Vec::new();
+    let mut from = Vec::new();
+    // Where each shape of the call went, with its mirror image when it has one.
+    let mut places: Vec<(u16, Option<u16>)> = Vec::new();
     for (i, s) in params.iter().enumerate() {
         let what = format!("shape {i}");
-        let geom = geometry(s, &what)?;
+        let (geom, twice) = geometry(s, half, &what)?;
         if let Some(id) = &s.id
-            && out.iter().any(|x| x.id.as_ref() == Some(id))
+            && params[..i].iter().any(|x| x.id.as_ref() == Some(id))
         {
             return Err(ToolError::invalid(format!(
                 "{what}: id '{id}' is used twice"
@@ -499,14 +558,15 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
         }
         let clip = match &s.clip {
             None => None,
-            Some(c) => Some(
-                out.iter()
-                    .position(|x| x.id.as_ref() == Some(c))
-                    .ok_or_else(|| {
+            Some(c) => {
+                let k = params[..i].iter().position(|x| x.id.as_ref() == Some(c));
+                Some(
+                    places[k.ok_or_else(|| {
                         ToolError::invalid(format!("{what}: no earlier shape has the id '{c}'"))
                             .hint("a clip shape comes before the shapes it clips")
-                    })? as u16,
-            ),
+                    })?],
+                )
+            }
         };
         let softness = s.softness.unwrap_or(0.0);
         if !(softness >= 0.0 && softness.is_finite()) {
@@ -529,21 +589,60 @@ fn build_shapes(params: &[ShapeParam]) -> ToolResult<Vec<DecalShape>> {
             )));
         }
         let fill = s.fill.as_ref().map(|f| fill(f, &geom, &what)).transpose()?;
-        out.push(DecalShape {
+        let shape = DecalShape {
             id: s.id.clone(),
             fill,
             geom,
             opacity: check_unit(s.opacity.unwrap_or(1.0), &format!("{what}: opacity"))?,
             softness,
-            clip,
+            clip: clip.map(|c| c.0),
             flip: s.flip,
             height,
             bevel,
             bevel_curve,
             surface,
-        });
+        };
+        let at = out.len() as u16;
+        let mut image = None;
+        if let Some(half) = half {
+            // Inside a pair of clip shapes, a whole shape is a pair too: one in each.
+            if twice || clip.is_some_and(|c| c.1.is_some()) {
+                let clip = clip.map(|c| c.1.unwrap_or(c.0));
+                image = Some(half.image(&shape, clip, &out, &what)?);
+            } else {
+                half.check_fill(&shape, &what)?;
+            }
+        }
+        places.push((at, image.is_some().then_some(at + 1)));
+        for s in std::iter::once(shape).chain(image) {
+            out.push(s);
+            from.push(i);
+        }
     }
-    Ok(out)
+    Ok(Shapes { shapes: out, from })
+}
+
+/// The shapes of a call that gives one half of a drawing, whose plane of symmetry crosses it at
+/// `line`. `given` are the same shapes as they are in the call.
+fn complete(params: &[ShapeParam], given: &[DecalShape], line: Line) -> ToolResult<Shapes> {
+    let half = Half {
+        line,
+        near: near_plane(given),
+    };
+    let mut whole = build_shapes(params, Some(&half))?;
+    for (s, from) in whole.shapes.iter_mut().zip(&whole.from) {
+        // With what was read from their files.
+        if matches!(s.geom, DecalGeom::Image { .. }) {
+            s.geom = given[*from].geom.clone();
+        }
+    }
+    Ok(whole)
+}
+
+/// How close to the plane of symmetry a point of these shapes is on it, in meters.
+fn near_plane(shapes: &[DecalShape]) -> f32 {
+    let (lo, hi) = bounds(shapes);
+    ((hi - lo).max_element() * 0.005).max(1e-4)
 }
 
 /// Read the image files of `shapes`, made from `params`. Returns the index of each shape that
@@ -640,102 +739,187 @@ struct Frame {
     /// Drawing space → world.
     to_world: Mat4,
     face: u32,
+    /// How far the anchor was moved onto a plane of symmetry, in meters.
+    moved: f32,
+}
+
+/// The surface of a node, where anchors are put.
+struct Surface<'a> {
+    o: &'a Object,
+    node: NodeId,
+    mesh: &'a Mesh,
+    /// Local → world, for points and for normals.
+    w: Mat4,
+    nw: Mat4,
+}
+
+impl<'a> Surface<'a> {
+    fn new(o: &'a Object, node: NodeId) -> ToolResult<Surface<'a>> {
+        let w = o.world_matrix(node);
+        Ok(Surface {
+            o,
+            node,
+            mesh: o.require_mesh(node)?,
+            w,
+            nw: w.inverse().transpose(),
+        })
+    }
+
+    /// The world direction of an anchor's vector.
+    fn dir(&self, v: [f32; 3], space: ParamSpace, name: &str) -> ToolResult<Vec3> {
+        let v = vec3(v, name)?;
+        let v = match space {
+            ParamSpace::World => v,
+            ParamSpace::Local => self.w.transform_vector3(v),
+        };
+        v.try_normalize()
+            .ok_or_else(|| ToolError::invalid(format!("{name} must not be zero")))
+    }
+
+    fn normal(&self, f: u32) -> Vec3 {
+        self.nw
+            .transform_vector3(self.mesh.face_normal(self.mesh.face(f).unwrap()))
+            .normalize_or_zero()
+    }
+
+    /// The normal of `f`, which must have one.
+    fn facing(&self, f: u32) -> ToolResult<Vec3> {
+        self.normal(f)
+            .try_normalize()
+            .ok_or_else(|| ToolError::invalid(format!("face {f} is degenerate: pass normal")))
+    }
+
+    /// The point of the anchor in the world, and its face when it is the center of one.
+    fn anchor(&self, a: &DecalAnchor) -> ToolResult<(Vec3, Option<u32>)> {
+        match (a.point, a.face) {
+            (None, Some(f)) => {
+                let face = self
+                    .mesh
+                    .get_face(f)
+                    .map_err(|e| with_node_context(e, self.o, self.node))?;
+                let p = self.w.transform_point3(self.mesh.face_centroid(face));
+                Ok((p, Some(f)))
+            }
+            (Some(p), None) => {
+                let p = vec3(p, "point")?;
+                let local = a.space == ParamSpace::Local;
+                Ok((if local { self.w.transform_point3(p) } else { p }, None))
+            }
+            _ => Err(ToolError::invalid("at: give exactly one of point or face")),
+        }
+    }
+
+    /// The point of the surface nearest to `p`, along `normal` when it is given, and its face.
+    fn under(&self, p: Vec3, normal: Option<Vec3>) -> ToolResult<(Vec3, u32)> {
+        let mut best: Option<(f32, Vec3, u32)> = None;
+        for (f, face) in self.mesh.faces() {
+            if normal.is_some_and(|n| self.normal(f).dot(n) <= 0.0) {
+                continue;
+            }
+            let pts: Vec<Vec3> = self
+                .mesh
+                .face_points(face)
+                .iter()
+                .map(|q| self.w.transform_point3(*q))
+                .collect();
+            for t in fm_core::triangulate::triangulate(&pts) {
+                let t = t.map(|i| pts[i]);
+                let q = match normal {
+                    Some(n) => match line_hit(p, n, t) {
+                        Some(d) => p + n * d,
+                        None => continue,
+                    },
+                    None => closest_on_triangle(p, t),
+                };
+                let d = q.distance(p);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, q, f));
+                }
+            }
+        }
+        let (_, q, f) = best.ok_or_else(|| {
+            ToolError::new(
+                ErrorCode::GeometryError,
+                format!(
+                    "the line through the anchor along its normal misses node '{}'",
+                    self.o.node_name(self.node)
+                ),
+            )
+            .hint("check point and normal, or omit normal to use the nearest point of the surface")
+        })?;
+        Ok((q, f))
+    }
+
+    /// The frame of a drawing at `origin`, facing `n`.
+    fn frame(&self, a: &DecalAnchor, origin: Vec3, n: Vec3, face: u32) -> ToolResult<Frame> {
+        let up = match a.up {
+            Some(u) => self.dir(u, a.space, "up")?,
+            None if n.y.abs() > 0.999 => Vec3::new(0.0, 0.0, -n.y.signum()),
+            None => Vec3::Y,
+        };
+        let v = (up - n * up.dot(n)).normalize_or_zero();
+        if v == Vec3::ZERO {
+            return Err(ToolError::invalid("up must not be parallel to the normal"));
+        }
+        let u = v.cross(n);
+        Ok(Frame {
+            to_world: Mat4::from_cols(
+                u.extend(0.0),
+                v.extend(0.0),
+                n.extend(0.0),
+                origin.extend(1.0),
+            ),
+            face,
+            moved: 0.0,
+        })
+    }
 }
 
 /// Put the anchor on the surface of the node.
 fn frame(o: &Object, node: NodeId, a: &DecalAnchor) -> ToolResult<Frame> {
-    let mesh = o.require_mesh(node)?;
-    let w = o.world_matrix(node);
-    let nw = w.inverse().transpose();
-    let dir = |v: [f32; 3], name: &str| -> ToolResult<Vec3> {
-        let v = vec3(v, name)?;
-        let v = match a.space {
-            ParamSpace::World => v,
-            ParamSpace::Local => w.transform_vector3(v),
-        };
-        v.try_normalize()
-            .ok_or_else(|| ToolError::invalid(format!("{name} must not be zero")))
-    };
-    let normal = a.normal.map(|n| dir(n, "normal")).transpose()?;
-    let world_normal = |f: u32| {
-        nw.transform_vector3(mesh.face_normal(mesh.face(f).unwrap()))
-            .normalize_or_zero()
-    };
-    let (origin, face) = match (a.point, a.face) {
-        (None, Some(f)) => {
-            let face = mesh
-                .get_face(f)
-                .map_err(|e| with_node_context(e, o, node))?;
-            (w.transform_point3(mesh.face_centroid(face)), f)
-        }
-        (Some(p), None) => {
-            let mut p = vec3(p, "point")?;
-            if a.space == ParamSpace::Local {
-                p = w.transform_point3(p);
-            }
-            let mut best: Option<(f32, Vec3, u32)> = None;
-            for (f, face) in mesh.faces() {
-                if normal.is_some_and(|n| world_normal(f).dot(n) <= 0.0) {
-                    continue;
-                }
-                let pts: Vec<Vec3> = mesh
-                    .face_points(face)
-                    .iter()
-                    .map(|q| w.transform_point3(*q))
-                    .collect();
-                for t in fm_core::triangulate::triangulate(&pts) {
-                    let t = t.map(|i| pts[i]);
-                    let q = match normal {
-                        Some(n) => match line_hit(p, n, t) {
-                            Some(d) => p + n * d,
-                            None => continue,
-                        },
-                        None => closest_on_triangle(p, t),
-                    };
-                    let d = q.distance(p);
-                    if best.is_none_or(|b| d < b.0) {
-                        best = Some((d, q, f));
-                    }
-                }
-            }
-            let (_, q, f) = best.ok_or_else(|| {
-                ToolError::new(
-                    ErrorCode::GeometryError,
-                    format!(
-                        "the line through the anchor along its normal misses node '{}'",
-                        o.node_name(node)
-                    ),
-                )
-                .hint("check point and normal, or omit normal to use the nearest point of the surface")
-            })?;
-            (q, f)
-        }
-        _ => return Err(ToolError::invalid("at: give exactly one of point or face")),
+    let s = Surface::new(o, node)?;
+    let normal = a.normal.map(|n| s.dir(n, a.space, "normal")).transpose()?;
+    let (origin, face) = match s.anchor(a)? {
+        (p, Some(f)) => (p, f),
+        (p, None) => s.under(p, normal)?,
     };
     let n = match normal {
         Some(n) => n,
-        None => world_normal(face)
-            .try_normalize()
-            .ok_or_else(|| ToolError::invalid(format!("face {face} is degenerate: pass normal")))?,
+        None => s.facing(face)?,
     };
-    let up = match a.up {
-        Some(u) => dir(u, "up")?,
-        None if n.y.abs() > 0.999 => Vec3::new(0.0, 0.0, -n.y.signum()),
-        None => Vec3::Y,
+    s.frame(a, origin, n, face)
+}
+
+/// The same for a drawing that is symmetric across the local plane of the node square to
+/// `axis`: its origin is on the plane, and it faces along the plane.
+fn frame_on_plane(
+    o: &Object,
+    node: NodeId,
+    a: &DecalAnchor,
+    axis: MirrorAxis,
+) -> ToolResult<Frame> {
+    let s = Surface::new(o, node)?;
+    let normal = a.normal.map(|n| s.dir(n, a.space, "normal")).transpose()?;
+    let across = s.nw.transform_vector3(axis.unit()).normalize_or_zero();
+    let (p, face) = s.anchor(a)?;
+    let moved = across.dot(p - s.w.transform_point3(Vec3::ZERO));
+    let p = p - across * moved;
+    let n = match (normal, face) {
+        (Some(n), _) => n,
+        (None, Some(f)) => s.facing(f)?,
+        (None, None) => s.facing(s.under(p, None)?.1)?,
     };
-    let v = (up - n * up.dot(n)).normalize_or_zero();
-    if v == Vec3::ZERO {
-        return Err(ToolError::invalid("up must not be parallel to the normal"));
+    if n.dot(across).abs() > 10f32.to_radians().cos() {
+        return Err(ToolError::invalid(
+            "symmetric: the drawing faces along the axis of its plane of symmetry, which does not cross it",
+        )
+        .hint("pass a `normal` along the plane, choose another axis, or use `mirror` to draw on both sides"));
     }
-    let u = v.cross(n);
+    let n = (n - across * n.dot(across)).normalize();
+    let (origin, face) = s.under(p, Some(n))?;
     Ok(Frame {
-        to_world: Mat4::from_cols(
-            u.extend(0.0),
-            v.extend(0.0),
-            n.extend(0.0),
-            origin.extend(1.0),
-        ),
-        face,
+        moved: moved.abs(),
+        ..s.frame(a, origin, n, face)?
     })
 }
 
@@ -845,11 +1029,20 @@ fn covered_pct(image: &ImageField) -> f64 {
 }
 
 /// Tell how much of each image of `d` is drawn. Returns warnings for the masks that are empty
-/// or full.
-fn describe_images(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Vec<String> {
+/// or full. `from` gives the shape of the call that each one comes from.
+fn describe_images(
+    o: &Object,
+    d: &Decal,
+    from: &[usize],
+    m: &mut Map<String, Value>,
+) -> Vec<String> {
     let mut list = Vec::new();
     let mut warnings = Vec::new();
-    for (i, s) in d.shapes.iter().enumerate() {
+    for (k, s) in d.shapes.iter().enumerate() {
+        let i = from[k];
+        if from[..k].last() == Some(&i) {
+            continue;
+        }
         let (Some(mut entry), Some(image)) = (describe_image(i, s), ImageField::of(o, &s.geom))
         else {
             continue;
@@ -874,12 +1067,12 @@ fn describe_images(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Vec<Str
 }
 
 /// The warning for two shapes whose heights add up where they cross, which is rarely meant.
-fn sum_warning(o: &Object, d: &Decal) -> Option<String> {
+fn sum_warning(o: &Object, d: &Decal, from: &[usize]) -> Option<String> {
     let (a, b) = fm_paint::accidental_sum(o, d)?;
     let shape = |i: usize| &d.shapes[i];
     let name = |i: usize| match &shape(i).id {
-        Some(id) => format!("'{id}' (shape {i})"),
-        None => format!("shape {i}"),
+        Some(id) => format!("'{id}' (shape {})", from[i]),
+        None => format!("shape {}", from[i]),
     };
     Some(format!(
         "{} and {} overlap in part and have different heights ({} and {} m), which add up where they overlap: with the same `height` (and `clip`) they merge",
@@ -905,7 +1098,22 @@ fn contents(d: &Decal) -> Vec<&'static str> {
 
 fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput> {
     validate_name("decal", &p.name)?;
-    let mut shapes = build_shapes(&p.shapes)?;
+    if p.symmetric.is_some() {
+        if p.mirror.is_some() {
+            return Err(ToolError::invalid(
+                "give `mirror` or `symmetric`, not both: a symmetric drawing is on both sides already",
+            ));
+        }
+        if let Some(i) = p.shapes.iter().position(|s| !s.flip) {
+            return Err(ToolError::invalid(format!(
+                "shape {i}: flip has no effect with `symmetric`, which has no mirrored copy: use `mirror`"
+            )));
+        }
+    }
+    let Shapes {
+        mut shapes,
+        mut from,
+    } = build_shapes(&p.shapes, None)?;
     let depth = p.depth.map(|d| check_positive(d, "depth")).transpose()?;
     let max_angle = p.max_angle_deg.unwrap_or(80.0);
     if !(1.0..=90.0).contains(&max_angle) {
@@ -915,7 +1123,10 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
     let ((name, out), version) = ctx.engine.mutate(ctx, &p.object, |o| {
         require_texture(o, "paint_decal")?;
         let id = o.resolve_node(p.node.as_deref())?;
-        let fr = frame(o, id, &p.at)?;
+        let fr = match p.symmetric {
+            Some(axis) => frame_on_plane(o, id, &p.at, axis)?,
+            None => frame(o, id, &p.at)?,
+        };
         let mid = o.node(id).mesh.unwrap();
         let to_decal = fr.to_world.inverse() * o.world_matrix(id);
         if !to_decal.is_finite() || !to_decal.inverse().is_finite() {
@@ -924,14 +1135,36 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
                 format!("node '{}' has a degenerate transform", o.node_name(id)),
             ));
         }
-        let mirrored = p.mirror.map(|a| {
-            to_decal
-                * Mat4::from_scale(match a {
-                    MirrorAxis::X => Vec3::new(-1.0, 1.0, 1.0),
-                    MirrorAxis::Y => Vec3::new(1.0, -1.0, 1.0),
-                    MirrorAxis::Z => Vec3::new(1.0, 1.0, -1.0),
-                })
-        });
+        let mirrored = p.mirror.map(|a| to_decal * a.across());
+        let mut warnings = Vec::new();
+        if let Some(a) = p.symmetric {
+            let near = near_plane(&shapes);
+            let image = shapes.iter().position(|s| matches!(s.geom, DecalGeom::Image { .. }));
+            if let Some(i) = image.filter(|_| fr.moved > near) {
+                return Err(ToolError::invalid(format!(
+                    "shape {i}: an image is centered on the anchor, which is {} m from the plane of symmetry",
+                    round(fr.moved, 1e4)
+                ))
+                .hint("put the anchor on the plane, or use `mirror` to draw the image on both sides"));
+            }
+            let line = Line::of(to_decal, a.across(), near).ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::GeometryError,
+                    format!(
+                        "symmetric: node '{}' is skewed by the uneven scale of a node above it, so its two halves are not mirror images",
+                        o.node_name(id)
+                    ),
+                )
+                .hint("use `mirror`, or give the nodes above an even scale")
+            })?;
+            Shapes { shapes, from } = complete(&p.shapes, &shapes, line)?;
+            if fr.moved > near {
+                warnings.push(format!(
+                    "the anchor was {} m from the plane of symmetry and was moved onto it, with the drawing",
+                    round(fr.moved, 1e4)
+                ));
+            }
+        }
         let mut d = Decal {
             name: p.name.clone(),
             mesh: mid,
@@ -946,8 +1179,10 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         let mut out = Map::new();
         out.insert("decal".into(), json!(d.name));
         out.insert("face".into(), json!(fr.face));
+        if let Some(a) = p.symmetric {
+            out.insert("symmetric".into(), json!(a));
+        }
         let texel = describe(o, &d, &mut out);
-        let mut warnings = Vec::new();
         warnings.extend(unused_warning(o.state.paint.maps, &d.shapes));
         if out["faces_touched"] == json!(0) {
             warnings.push(
@@ -972,13 +1207,15 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         // Nothing fails from here on, so no image is added in vain.
         for (i, png) in pictures {
             let key = o.add_image(png);
-            if let DecalGeom::Image { image, .. } = &mut d.shapes[i].geom {
-                *image = key;
+            for (s, _) in d.shapes.iter_mut().zip(&from).filter(|(_, f)| **f == i) {
+                if let DecalGeom::Image { image, .. } = &mut s.geom {
+                    *image = key;
+                }
             }
         }
-        warnings.extend(describe_images(o, &d, &mut out));
+        warnings.extend(describe_images(o, &d, &from, &mut out));
         if o.state.paint.maps == Maps::Pbr {
-            warnings.extend(sum_warning(o, &d));
+            warnings.extend(sum_warning(o, &d, &from));
         }
         let decals = &mut o.state.paint.decals;
         match old {
@@ -1053,6 +1290,13 @@ fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput>
                     .collect();
                 m.insert("nodes".into(), json!(nodes));
                 describe(o, d, &mut m);
+                let symmetric: Vec<MirrorAxis> = [MirrorAxis::X, MirrorAxis::Y, MirrorAxis::Z]
+                    .into_iter()
+                    .filter(|a| is_symmetric(o, d, a.across()))
+                    .collect();
+                if !symmetric.is_empty() {
+                    m.insert("symmetric".into(), json!(symmetric));
+                }
                 m.insert("has".into(), json!(contents(d)));
                 let shapes = d.shapes.iter().enumerate();
                 let images: Vec<Value> = shapes.filter_map(|(i, s)| describe_image(i, s)).collect();
@@ -1105,13 +1349,13 @@ mod tests {
                 ..serde_json::from_value(s).unwrap()
             }
         };
-        assert!(build_shapes(&[shape(0.01, 0.01)]).is_ok());
+        assert!(build_shapes(&[shape(0.01, 0.01)], None).is_ok());
         for (h, b, field) in [
             (f32::NAN, 0.01, "height"),
             (0.01, f32::NAN, "bevel"),
             (0.01, f32::INFINITY, "bevel"),
         ] {
-            let e = build_shapes(&[shape(h, b)]).unwrap_err();
+            let e = build_shapes(&[shape(h, b)], None).err().unwrap();
             assert_eq!(e.code, ErrorCode::InvalidArgument);
             assert!(e.message.contains(field), "{}", e.message);
         }

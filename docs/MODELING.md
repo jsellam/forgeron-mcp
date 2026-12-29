@@ -321,7 +321,11 @@ outline matches from the reference's camera, and the remaining differences are d
 - **Drawings:** `paint_decal` projects ellipses, polygons and tapered strokes on a surface, whatever its
   edges: eyes, mouths, logos, numbers, dials, stripes. Order the shapes from back to front, keep a
   shape inside another with `clip`, draw a symmetric pair with `mirror` (`flip: false` on light
-  reflections). A shape can also be a black and white picture, such as a logo drawn elsewhere:
+  reflections). A drawing that touches or crosses the plane of symmetry is one shape: give one half and pass
+  `symmetric`, with points on the plane where the halves join. Two halves put side by side with `mirror` leave a seam in
+  the color and a ridge in the relief:
+  `paint_decal {"object":"helmet","name":"slit","symmetric":"x","at":{"point":[0,0.2,0.15],"normal":[0,0,1]},"shapes":[{"polygon":{"points":[[0,-0.01],[0.06,0],[0.05,0.01],[0,0.01]]},"fill":"#101010","height":-0.002}]}`.
+  A shape can also be a black and white picture, such as a logo drawn elsewhere:
   `{"image":{"path":"refs/logo.png","size":[0.2,0.1]},"fill":"#202028"}`. White is the shape, or the opaque part of a
   picture with transparency; the result says how much of it is inside, so set `invert` if it is the wrong part. Give the node more pixels first: `pack_uvs {"weights":{"head":3}}`, after the last
   `unwrap`. Calling it again with the same `name` replaces the drawing (another expression, another number).

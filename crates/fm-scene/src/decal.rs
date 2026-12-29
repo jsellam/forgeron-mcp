@@ -179,17 +179,22 @@ pub struct Decal {
     pub shapes: Vec<DecalShape>,
 }
 
+/// Bounds of shapes in the plane of their drawing.
+pub fn bounds(shapes: &[DecalShape]) -> (Vec2, Vec2) {
+    shapes.iter().fold(
+        (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+        |(lo, hi), s| {
+            let (a, b) = s.geom.bounds();
+            let m = Vec2::splat(s.softness * 0.5);
+            (lo.min(a - m), hi.max(b + m))
+        },
+    )
+}
+
 impl Decal {
     /// Bounds of the drawing in its plane.
     pub fn bounds(&self) -> (Vec2, Vec2) {
-        self.shapes.iter().fold(
-            (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
-            |(lo, hi), s| {
-                let (a, b) = s.geom.bounds();
-                let m = Vec2::splat(s.softness * 0.5);
-                (lo.min(a - m), hi.max(b + m))
-            },
-        )
+        bounds(&self.shapes)
     }
 
     /// Follow a change of the mesh's local space (`inv`: new local → old local).

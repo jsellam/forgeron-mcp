@@ -440,6 +440,21 @@ impl ImageField {
         self.mode
     }
 
+    /// Whether the pixels are the same on both sides of the line through the center that is
+    /// square to `across`. Not known for an oblique line: no.
+    pub(crate) fn is_symmetric(&self, across: Vec2) -> bool {
+        let (w, h) = (self.samples.w as usize, self.samples.h as usize);
+        let v = &self.samples.v;
+        let same = |other: &dyn Fn(usize, usize) -> usize| {
+            (0..v.len()).all(|i| (v[i] - v[other(i % w, i / w)]).abs() < 0.02)
+        };
+        match across.abs() {
+            Vec2::X => same(&|x, y| y * w + w - 1 - x),
+            Vec2::Y => same(&|x, y| (h - 1 - y) * w + x),
+            _ => false,
+        }
+    }
+
     /// Size of a pixel in meters.
     fn pixel(&self) -> Vec2 {
         self.size / Vec2::new(self.samples.w as f32, self.samples.h as f32)

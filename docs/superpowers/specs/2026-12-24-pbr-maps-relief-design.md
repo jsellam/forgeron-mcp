@@ -275,3 +275,4 @@ Each stage is usable alone and ends with its tests and documentation.
 Found while modeling a helmet, and approved by the owner. Where they differ from the text above, they win. No stored type changes.
 
 - **Relief merges like color.** Within one drawing, shapes with the same `height` and the same `clip` form one relief, whatever their bevel, their curve and what is drawn between them; the largest rise wins. This replaces the rule on consecutive shapes under "Several shapes". Different heights, separate drawings and height maps still add up, and `paint_decal` warns when two heights of the same sign overlap only in part.
+- **One symmetric drawing.** `paint_decal` takes `symmetric: "x" | "y" | "z"`, instead of `mirror`: the shapes describe one half, and those that end on the node's local plane are joined with their mirror image into one shape, so no ridge and no seam is left in the middle.
