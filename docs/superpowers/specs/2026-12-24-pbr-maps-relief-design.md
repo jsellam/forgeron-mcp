@@ -269,3 +269,9 @@ Each stage is usable alone and ends with its tests and documentation.
 - Preset values, tuned by eye on the reference assets.
 - Exact voronoi distances for `cells` joints (today's border distance is approximate), provided joints and `gap_color` still coincide.
 - Module layout, parallelization, PNG compression level, wording of tool descriptions, and entries in `docs/DECISIONS.md` from D129.
+
+## Follow-ups (29 December)
+
+Found while modeling a helmet, and approved by the owner. Where they differ from the text above, they win. No stored type changes.
+
+- **Relief merges like color.** Within one drawing, shapes with the same `height` and the same `clip` form one relief, whatever their bevel, their curve and what is drawn between them; the largest rise wins. This replaces the rule on consecutive shapes under "Several shapes". Different heights, separate drawings and height maps still add up, and `paint_decal` warns when two heights of the same sign overlap only in part.

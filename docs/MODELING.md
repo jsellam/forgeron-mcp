@@ -353,7 +353,9 @@ outline matches from the reference's camera, and the remaining differences are d
     With `"mode":"height"` it is a height map (coins, carvings, worn stone): mid-grey stays flat, white goes up by
     `height` and black down. Prefer a 16-bit PNG; with 8 bits, raise `smooth` if gentle slopes show terraces.
   - Heights add up: a plate drawn over planks still shows their joints. Give the plate its own faces or geometry, or
-    paint those faces with a plain color first. Likewise, two engraved strokes are twice as deep where they cross.
+    paint those faces with a plain color first. Within one drawing, shapes with the same `height` (and the same `clip`)
+    merge like their colors, whatever their bevels: give one height to all the strokes and blocks of a groove, and never
+    split it over two drawings. Different heights add up, which is what a logo on a raised plate needs.
   - Put UV seams on hard edges (`mark_seams`), never across a smooth surface with relief.
   - Follow the `warnings`: a line or joint needs 3 texels, a bevel 2.
   - Before painting relief, give parts their size with the dimensions of `create_box` and the like or with `scale` on
@@ -362,7 +364,8 @@ outline matches from the reference's camera, and the remaining differences are d
     calls that apply the scale to the mesh, one node at a time, and names the nodes that they merge.
   - Check with `render`, then with `render_texture` channel `normal` or the Normal view of the preview.
 - **Match the reference's value pattern** (where it is light, mid and dark) before matching
-  exact hues. Lights and screens: saturated, bright colors on their own group.
+  exact hues. Paint the color of the material, never the reflections, shadows or chips seen in a photo: with
+  `"maps":"pbr"` the light, `edges.wear` and `ao` make them. Lights and screens: saturated, bright colors on their own group.
 
 ## Export: final checks
 

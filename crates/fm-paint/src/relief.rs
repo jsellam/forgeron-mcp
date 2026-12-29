@@ -10,7 +10,6 @@ use fm_scene::decal::{Decal, DecalGeom, DecalShape, ImageMode};
 use fm_scene::paint::{BevelCurve, PaintKind, PaintSpace, ReliefFinish};
 use fm_scene::{MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
-use std::ops::Range;
 
 /// Seed of the grain of fills and gradients, which have no noise of their own.
 const GRAIN_SEED: u32 = 59;
@@ -96,7 +95,7 @@ pub fn ellipse_distance(p: Vec2, radii: Vec2) -> f32 {
 /// Signed distance to the outline of a shape, like [`decal::distance`] but exact for
 /// ellipses too. Tapered strokes keep the first order: where the width changes fast, their
 /// bevel is slightly uneven.
-fn distance(g: &DecalGeom, p: Vec2) -> f32 {
+pub(crate) fn distance(g: &DecalGeom, p: Vec2) -> f32 {
     match g {
         DecalGeom::Ellipse {
             center,
@@ -145,17 +144,23 @@ struct FaceRelief {
     stretch: f32,
 }
 
-/// Consecutive shapes that form one outline.
+/// The shapes of a drawing that form one relief: those of one height and one clip shape, as
+/// they form one patch of color, whatever is drawn between them.
 struct Group {
-    shapes: Range<usize>,
     height: f32,
-    bevel: f32,
-    curve: BevelCurve,
     clip: Option<u16>,
-    /// One height map, never joined with its neighbors: its relief is its own.
+    outlines: Vec<Outline>,
+    /// One height map, never joined with other shapes: its relief is its own.
     map: bool,
     /// The heights of that map, when its image can be read.
     heights: Option<Heights>,
+}
+
+/// The shapes of a group whose bevels are the same: together they have one outline.
+struct Outline {
+    shapes: Vec<usize>,
+    bevel: f32,
+    curve: BevelCurve,
 }
 
 /// A decal with relief: its groups of shapes, and its one or two placements.
@@ -170,28 +175,34 @@ impl<'a> DecalRelief<'a> {
     /// `None` when the drawing is flat.
     fn new(o: &Object, d: &'a Decal) -> Option<DecalRelief<'a>> {
         let mut groups: Vec<Group> = Vec::new();
-        for (i, s) in d.shapes.iter().enumerate() {
-            let bevel = bevel_width(s.bevel, s.height);
+        let raised = d.shapes.iter().enumerate();
+        for (i, s) in raised.filter(|(_, s)| s.height != 0.0) {
             let map = matches!(s.geom, DecalGeom::Image { mode, .. } if mode == ImageMode::Height);
-            if let Some(g) = groups.last_mut()
-                && !(g.map || map)
-                && (g.height, g.bevel, g.curve, g.clip) == (s.height, bevel, s.bevel_curve, s.clip)
-            {
-                g.shapes.end = i + 1;
-            } else {
+            let same = |g: &Group| !(g.map || map) && (g.height, g.clip) == (s.height, s.clip);
+            let at = groups.iter().position(same).unwrap_or_else(|| {
                 groups.push(Group {
-                    shapes: i..i + 1,
                     height: s.height,
-                    bevel,
-                    curve: s.bevel_curve,
                     clip: s.clip,
+                    outlines: Vec::new(),
                     map,
                     heights: None,
                 });
+                groups.len() - 1
+            });
+            let (bevel, curve) = (bevel_width(s.bevel, s.height), s.bevel_curve);
+            let outlines = &mut groups[at].outlines;
+            match outlines
+                .iter_mut()
+                .find(|o| (o.bevel, o.curve) == (bevel, curve))
+            {
+                Some(o) => o.shapes.push(i),
+                None => outlines.push(Outline {
+                    shapes: vec![i],
+                    bevel,
+                    curve,
+                }),
             }
         }
-        // After grouping: a flat shape between two others keeps them apart.
-        groups.retain(|g| g.height != 0.0);
         if groups.is_empty() {
             return None;
         }
@@ -199,7 +210,7 @@ impl<'a> DecalRelief<'a> {
         for g in groups.iter_mut().filter(|g| g.map) {
             // Both placements show the same image.
             g.heights = placements[0]
-                .image(g.shapes.start)
+                .image(g.outlines[0].shapes[0])
                 .and_then(|i| i.heights());
         }
         Some(DecalRelief {
@@ -216,39 +227,42 @@ impl<'a> DecalRelief<'a> {
             *r = d.reach(p, n, 0.0).map(|(xy, n)| (d, xy, n.length()));
         }
         for g in &self.groups {
-            // One outline with the mirrored copy too: a drawing that crosses the plane of
-            // symmetry is not twice as high there.
-            let (mut inside, mut stretch, mut shown) = (f32::NEG_INFINITY, 0.0, None);
+            // The highest of its outlines, the mirrored copy too: a drawing that crosses the
+            // plane of symmetry is not twice as high there.
+            let (mut high, mut stretch, mut shown) = (0.0, 0.0, None);
             for (d, xy, s) in reached.iter().flatten() {
-                let i = self.inside(g, d, *xy);
-                if i > inside {
-                    (inside, stretch, shown) = (i, *s, Some((d, *xy)));
+                for o in &g.outlines {
+                    let inside = self.inside(o, g.clip, d, *xy);
+                    if inside > 0.0 {
+                        let rise = rise(inside, o.bevel, o.curve);
+                        if shown.is_none() || rise * s > high * stretch {
+                            (high, stretch, shown) = (rise, *s, Some((d, *xy)));
+                        }
+                    }
                 }
             }
-            if inside > 0.0 {
-                let rise = rise(inside, g.bevel, g.curve);
-                let map = g.heights.as_ref().zip(shown);
-                let (part, sunk) = match map {
+            if let Some((d, xy)) = shown {
+                let (part, sunk) = match &g.heights {
                     // The bevel only fades the border of the image.
-                    Some((heights, (d, xy))) => {
-                        let v = heights.at(d.at(g.shapes.start, xy));
-                        (rise * v, rise * heights.sunk(v, g.height > 0.0))
+                    Some(heights) => {
+                        let v = heights.at(d.at(g.outlines[0].shapes[0], xy));
+                        (high * v, high * heights.sunk(v, g.height > 0.0))
                     }
-                    None => (rise, if g.height < 0.0 { rise } else { 0.0 }),
+                    None => (high, if g.height < 0.0 { high } else { 0.0 }),
                 };
                 h.add(g.height * part * stretch, sunk);
             }
         }
     }
 
-    /// Distance from `p` to the outline of a group in one placement, positive inside.
-    fn inside(&self, g: &Group, d: &Placed, p: Vec2) -> f32 {
+    /// Distance from `p` to an outline in one placement, positive inside it and its clip.
+    fn inside(&self, o: &Outline, clip: Option<u16>, d: &Placed, p: Vec2) -> f32 {
         let mut inside = f32::NEG_INFINITY;
-        for i in g.shapes.clone() {
-            inside = inside.max(self.shape(i, d, p));
+        for i in &o.shapes {
+            inside = inside.max(self.shape(*i, d, p));
         }
-        let mut clip = g.clip.map(usize::from);
-        let mut limit = g.shapes.start;
+        let mut clip = clip.map(usize::from);
+        let mut limit = o.shapes[0];
         while let Some(k) = clip.filter(|k| inside > 0.0 && *k < limit) {
             inside = inside.min(self.shape(k, d, p));
             // Clip shapes come first, so this ends.
@@ -617,11 +631,48 @@ mod tests {
         near(top(&o, 0.0, 0.2).local, 0.002);
         near(top(&o, 0.0, -0.1).local, 0.002);
         assert_eq!(top(&o, 0.3, -0.1), Height::default());
-        // Any difference makes two outlines, whose heights add up.
-        let mut other = stem;
+        // Nor with another bevel, or with a flat shape drawn between them.
+        let mut other = stem.clone();
         other.bevel = 0.003;
-        let o = drawn(vec![bar, other]);
-        near(top(&o, 0.0, 0.2).local, 0.004);
+        let flat = shape(disc(0.1), 0.0, 0.0);
+        for shapes in [vec![bar.clone(), other], vec![bar, flat, stem]] {
+            let o = drawn(shapes);
+            near(top(&o, 0.0, 0.2).local, 0.002);
+            near(top(&o, 0.0, -0.1).local, 0.002);
+        }
+    }
+
+    #[test]
+    fn the_largest_rise_wins_between_bevels() {
+        // Two squares that share the band 0 < x < 0.1, with bevels of 1 and 4 cm.
+        let mut a = shape(rect([-0.3, -0.2], [0.1, 0.2]), -0.01, 0.01);
+        let mut b = shape(rect([0.0, -0.2], [0.4, 0.2]), -0.01, 0.04);
+        b.bevel_curve = BevelCurve::Smoothstep;
+        let alone = |s: &DecalShape, x| top(&drawn(vec![s.clone()]), x, 0.03);
+        let o = drawn(vec![a.clone(), b.clone()]);
+        let mut last = top(&o, -0.35, 0.03).local;
+        for i in 0..800 {
+            let x = -0.35 + i as f32 * 0.001;
+            let h = top(&o, x, 0.03);
+            let (p, q) = (alone(&a, x), alone(&b, x));
+            near(h.local, p.local.min(q.local));
+            near(h.sunk, p.sunk.max(q.sunk));
+            assert!(h.local >= -0.01 - 1e-7);
+            // 1 mm along a 1 cm bevel: no step.
+            assert!((h.local - last).abs() < 0.0011, "{x}: {last} {h:?}");
+            last = h.local;
+        }
+        // Another clip shape is another relief, and so is another height.
+        let clips = |s: &DecalShape, k| DecalShape {
+            clip: k,
+            ..s.clone()
+        };
+        let frame = shape(rect([-0.5, -0.5], [0.5, 0.5]), 0.0, 0.0);
+        let both = |a, b| top(&drawn(vec![frame.clone(), a, b]), 0.05, 0.0).local;
+        near(both(clips(&a, Some(0)), clips(&b, Some(0))), -0.01);
+        near(both(clips(&a, Some(0)), b.clone()), -0.02);
+        a.height = 0.004;
+        near(both(a, b), -0.006);
     }
 
     #[test]

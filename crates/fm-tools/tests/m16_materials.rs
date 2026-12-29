@@ -1721,6 +1721,40 @@ fn a_shape_can_engrave_without_repainting() {
 }
 
 #[test]
+fn heights_that_add_up_by_accident_are_reported() {
+    let env = Env::new("m16-sum");
+    let top = decal_box(&env, "pbr");
+    let sums = |shapes: Value| -> Vec<String> {
+        let mut w = warnings(&mark(&env, top, shapes));
+        w.retain(|w| w.contains("add up"));
+        w
+    };
+    let bar = |points: Value, height: f32| json!({"stroke": {"points": points, "width": 0.1, "smooth": false}, "height": height, "bevel": 0.02});
+    let across = json!([[-0.3, 0], [0.3, 0]]);
+    let up = json!([[0, -0.3], [0, 0.3]]);
+    let mut named = bar(up.clone(), -0.03);
+    named["id"] = json!("stem");
+    // Three crossings, one warning.
+    let w = sums(json!([
+        bar(across.clone(), -0.02),
+        named,
+        bar(up.clone(), -0.04)
+    ]));
+    assert_eq!(w.len(), 1, "{w:?}");
+    for part in ["shape 0", "'stem'", "same `height`"] {
+        assert!(w[0].contains(part), "{w:?}");
+    }
+    assert!(sums(json!([bar(across.clone(), -0.02), bar(up.clone(), -0.02)])).is_empty());
+    assert!(sums(json!([bar(across.clone(), 0.02), bar(up.clone(), -0.03)])).is_empty());
+    // Color maps show no height at all.
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "maps": "color"}),
+    );
+    assert!(sums(json!([bar(across, -0.02), bar(up, -0.03)])).is_empty());
+}
+
+#[test]
 fn render_texture_shows_the_heights() {
     let env = Env::new("m16-height-channel");
     let top = decal_box(&env, "pbr");
@@ -2023,7 +2057,7 @@ fn golden_engraved_plate() {
         [-0.45, 0.27],
         [-0.45, -0.27]
     ]);
-    // One shape per letter: where two shapes cross, their heights add up.
+    // One shape per letter.
     let f = json!([
         [-0.34, -0.17],
         [-0.28, -0.17],

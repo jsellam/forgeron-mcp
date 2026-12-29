@@ -114,7 +114,7 @@ pub struct ShapeParam {
     /// A color, {"gradient":[colors],"angle_deg":-90} or {"radial":[colors]}. Leave it out to change only the relief or the material.
     #[serde(default)]
     pub fill: Option<FillParam>,
-    /// How far the shape stands out in meters, -1 to 1: 0.002 is raised by 2 mm, -0.002 is engraved (default 0: flat). It is shading, not geometry: the silhouette does not change. Heights of overlapping shapes add up, so letters engraved in a raised plate work; consecutive shapes with the same height, bevel, bevel_curve and clip join into one outline, so crossing strokes make no bump. Needs maps="pbr" (set_paint_mode).
+    /// How far the shape stands out in meters, -1 to 1: 0.002 is raised by 2 mm, -0.002 is engraved (default 0: flat). It is shading, not geometry: the silhouette does not change. Within a drawing, shapes with the same height and clip merge like their colors, whatever their bevels and what is drawn between them: give the same height to strokes and blocks that meet. Different heights add up where shapes overlap, so letters engraved in a raised plate work, and so do the heights of separate drawings. Needs maps="pbr" (set_paint_mode).
     #[serde(default)]
     pub height: Option<f32>,
     /// Width in meters, above 0, of the slope from the outline inward to the full height (default: the absolute height). A line narrower than two bevels never reaches the full height: it becomes a V-shaped groove or ridge. Needs `height`.
@@ -873,6 +873,23 @@ fn describe_images(o: &Object, d: &Decal, m: &mut Map<String, Value>) -> Vec<Str
     warnings
 }
 
+/// The warning for two shapes whose heights add up where they cross, which is rarely meant.
+fn sum_warning(o: &Object, d: &Decal) -> Option<String> {
+    let (a, b) = fm_paint::accidental_sum(o, d)?;
+    let shape = |i: usize| &d.shapes[i];
+    let name = |i: usize| match &shape(i).id {
+        Some(id) => format!("'{id}' (shape {i})"),
+        None => format!("shape {i}"),
+    };
+    Some(format!(
+        "{} and {} overlap in part and have different heights ({} and {} m), which add up where they overlap: with the same `height` (and `clip`) they merge",
+        name(a),
+        name(b),
+        shape(a).height,
+        shape(b).height
+    ))
+}
+
 /// What the shapes of a drawing set.
 fn contents(d: &Decal) -> Vec<&'static str> {
     let any = |f: fn(&DecalShape) -> bool| d.shapes.iter().any(f);
@@ -960,6 +977,9 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
             }
         }
         warnings.extend(describe_images(o, &d, &mut out));
+        if o.state.paint.maps == Maps::Pbr {
+            warnings.extend(sum_warning(o, &d));
+        }
         let decals = &mut o.state.paint.decals;
         match old {
             Some(i) => decals[i] = d.clone(),
