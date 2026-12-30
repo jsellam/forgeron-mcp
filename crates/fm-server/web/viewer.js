@@ -4,7 +4,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -44,7 +43,7 @@ const MAP_MODES = {
   'Occlusion': 'map-occlusion',
   'Emissive': 'map-emissive',
 };
-const ENVIRONMENTS = { 'Studio': 'studio', 'Photo studio (HDR)': 'photo', 'Outdoor': 'outdoor' };
+const ENVIRONMENTS = { 'Studio': 'studio', 'Photo studio': 'photo', 'Outdoor': 'outdoor' };
 const TONE_MAPPINGS = {
   'Neutral': THREE.NeutralToneMapping,
   'AgX': THREE.AgXToneMapping,
@@ -174,6 +173,61 @@ function outdoorEnvironment() {
   return outdoorMap;
 }
 
+// A photo studio: a gray room, a backdrop and two tall softboxes, which give metal and glass long,
+// clean reflections. The places and strengths follow a photographed studio.
+let softboxMap = null; // made at its first use
+function softboxEnvironment() {
+  if (softboxMap) return softboxMap;
+  const studio = new THREE.Scene();
+  const gray = (v, side = THREE.FrontSide) => new THREE.MeshBasicMaterial({ color: new THREE.Color(v, v, v), side });
+  const placed = (mesh, longitude, latitude, distance) => {
+    const lon = THREE.MathUtils.degToRad(longitude);
+    const lat = THREE.MathUtils.degToRad(latitude);
+    mesh.position
+      .set(Math.cos(lat) * Math.cos(lon), Math.sin(lat), Math.cos(lat) * Math.sin(lon))
+      .multiplyScalar(distance);
+    mesh.lookAt(0, 0, 0);
+    studio.add(mesh);
+  };
+  // Two walls, ceiling, floor, two walls.
+  studio.add(new THREE.Mesh(
+    new THREE.BoxGeometry(14, 9, 14),
+    [0.33, 0.33, 0.22, 0.62, 0.3, 0.3].map((v) => gray(v, THREE.BackSide)),
+  ));
+  placed(new THREE.Mesh(new THREE.PlaneGeometry(6.4, 4.6), gray(0.5)), 68, -4, 6);
+  // The light of a softbox: brighter in the middle, soft along its border.
+  const softbox = (width, height) => new THREE.Mesh(
+    new THREE.PlaneGeometry(width, height),
+    new THREE.ShaderMaterial({
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      uniforms: { size: { value: new THREE.Vector2(width, height) } },
+      vertexShader: `
+        varying vec2 at;
+        void main() {
+          at = uv * 2.0 - 1.0;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform vec2 size;
+        varying vec2 at;
+        void main() {
+          vec2 inside = clamp((1.0 - abs(at)) * size / 0.24, 0.0, 1.0);
+          float light = min(inside.x, inside.y) * (0.65 + 0.35 * exp(-2.0 * dot(at, at)));
+          gl_FragColor = vec4(9.0 * light * vec3(1.0, 1.0, 0.97), 1.0);
+        }`,
+    }),
+  );
+  placed(softbox(2.4, 3.6), 4, 22, 4);
+  placed(softbox(1.9, 3.2), 141, 24, 4);
+  softboxMap = pmrem.fromScene(studio).texture;
+  studio.traverse((o) => {
+    o.geometry?.dispose();
+    for (const m of [o.material ?? []].flat()) m.dispose();
+  });
+  return softboxMap;
+}
+
 const hemi = new THREE.HemisphereLight();
 scene.add(hemi);
 const sun = new THREE.DirectionalLight();
@@ -209,27 +263,9 @@ composer.addPass(new OutputPass());
 
 // ------------------------------------------------------------------ apply settings
 
-// A photographed studio with two softboxes, served by the daemon and loaded at its first use.
-// The drawn studio stands in until it is there. If it cannot be read, the drawn one stays until
-// the settings or the model change, which tries again.
-let photoMap = null;
-let photoLoad = null;
-function photoEnvironment() {
-  if (photoMap) return photoMap;
-  photoLoad ??= new HDRLoader().loadAsync('photo-studio.hdr').then((texture) => {
-    photoMap = pmrem.fromEquirectangular(texture).texture;
-    texture.dispose();
-    applyPbr();
-  }).catch((e) => {
-    photoLoad = null;
-    console.warn('photo-studio.hdr:', e);
-  });
-  return envMap;
-}
-
 function pbrEnvironment() {
   switch (settings.pbrEnvironment) {
-    case 'photo': return photoEnvironment();
+    case 'photo': return softboxEnvironment();
     case 'outdoor': return outdoorEnvironment();
     default: return envMap;
   }

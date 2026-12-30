@@ -37,6 +37,35 @@ strip = true
 # No panic = "abort": a panic in one tool call must not take down the daemon and the
 # unsaved work of every agent (Engine::mutate catches it and restores the object).
 
+# The parts that talk (protocol, network, command line) are built for size: the binary must stay
+# under 15 MiB (CI). The parts that compute keep opt-level 3 (D154).
+[profile.release.package.fm-server]
+opt-level = "s"
+[profile.release.package.rmcp]
+opt-level = "s"
+[profile.release.package.schemars]
+opt-level = "s"
+[profile.release.package.tokio]
+opt-level = "s"
+[profile.release.package.tokio-util]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.hyper]
+opt-level = "s"
+[profile.release.package.hyper-util]
+opt-level = "s"
+[profile.release.package.http]
+opt-level = "s"
+[profile.release.package.reqwest]
+opt-level = "s"
+[profile.release.package.url]
+opt-level = "s"
+[profile.release.package.tower-http]
+opt-level = "s"
+[profile.release.package.serde_path_to_error]
+opt-level = "s"
+
 # Release artifacts built by `dist` use the release settings above.
 [profile.dist]
 inherits = "release"
