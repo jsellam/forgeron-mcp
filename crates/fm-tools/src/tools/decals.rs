@@ -11,7 +11,7 @@ use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, Mesh, ToolError, ToolResult};
 use fm_paint::DrawnPart;
 use fm_paint::image::{ImageField, MAX_SMOOTH, SourcePixels, stored_png};
-use fm_paint::symmetry::{Line, is_symmetric};
+use fm_paint::symmetry::{Line, is_symmetric, stale_images};
 use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, ImageMode, bounds};
 use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
@@ -1217,6 +1217,9 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         if o.state.paint.maps == Maps::Pbr {
             warnings.extend(sum_warning(o, &d, &from));
         }
+        if old.is_some() {
+            warnings.extend(stale_warning(o, id, &p.name, Some(&d)));
+        }
         let decals = &mut o.state.paint.decals;
         match old {
             Some(i) => decals[i] = d.clone(),
@@ -1262,6 +1265,18 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
     let mut m = resp(&p.object, Some(&name), version);
     m.extend(out);
     Ok(ToolOutput::json(Value::Object(m)))
+}
+
+/// Images that `mirror` or `join_nodes` made of the drawing `name` of `node`, which stay as they
+/// are when `new` replaces it (`None`: when it is removed). To call before that.
+fn stale_warning(o: &Object, node: NodeId, name: &str, new: Option<&Decal>) -> Option<String> {
+    let images = stale_images(o, o.node(node).mesh?, name, new);
+    let first = images.first()?;
+    let call = json!({"object": o.name, "node": o.node_name(node), "name": first});
+    Some(format!(
+        "the mirror image of the former '{name}' is still there, and shows on both halves: '{}'. Remove it if it is not wanted: remove_decal {call}",
+        images.join("', '")
+    ))
 }
 
 fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput> {
@@ -1313,9 +1328,10 @@ fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput>
 }
 
 fn remove_decal(ctx: &ToolContext, p: RemoveDecalParams) -> ToolResult<ToolOutput> {
-    let (name, version) = ctx.engine.mutate(ctx, &p.object, |o| {
+    let ((name, stale), version) = ctx.engine.mutate(ctx, &p.object, |o| {
         let id = o.resolve_node(p.node.as_deref())?;
         let mid = o.node(id).mesh;
+        let stale = stale_warning(o, id, &p.name, None);
         let decals = &mut o.state.paint.decals;
         let before = decals.len();
         decals.retain(|d| !(Some(d.mesh) == mid && d.name == p.name));
@@ -1327,10 +1343,13 @@ fn remove_decal(ctx: &ToolContext, p: RemoveDecalParams) -> ToolResult<ToolOutpu
             ))
             .hint("call list_decals"));
         }
-        Ok(o.node_name(id).to_string())
+        Ok((o.node_name(id).to_string(), stale))
     })?;
     let mut m = resp(&p.object, Some(&name), version);
     m.insert("removed".into(), json!(p.name));
+    if let Some(w) = stale {
+        m.insert("warnings".into(), json!([w]));
+    }
     Ok(ToolOutput::json(Value::Object(m)))
 }
 

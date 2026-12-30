@@ -1281,3 +1281,160 @@ fn a_pair_stays_one_when_joined() {
     assert_height(&env, 0.25, 0.0, -0.01);
     assert_height(&env, 2.25, 0.0, -0.01);
 }
+
+/// Join `node` into the root after its scale went into its mesh, as the advice on scales says.
+fn join_applied(env: &Env, node: &str) -> Value {
+    env.call("add_node", json!({"object": "o", "node": "fresh"}));
+    let into = |target: &str, node: &str| {
+        let args = json!({"object": "o", "target": target, "nodes": [node]});
+        env.call("join_nodes", args).json
+    };
+    into("fresh", node);
+    into("o", "fresh")
+}
+
+fn instance(env: &Env, scale: [f32; 3]) {
+    env.call(
+        "instance_node",
+        json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"scale": scale}}),
+    );
+}
+
+#[test]
+fn a_half_whose_scale_was_applied_is_paired() {
+    let mut mark = disc(0.0, 0.0, 0.2, "#000000");
+    for (key, v) in [("height", -0.01), ("bevel", 0.005), ("opacity", 0.5)] {
+        mark[key] = json!(v);
+    }
+    for extra in [json!({}), json!({"mirror": "x"})] {
+        for pivot in [false, true] {
+            let env = back_plate(
+                &format!("applied-{}-{pivot}", extra["mirror"].is_null()),
+                "pbr",
+            );
+            let place = json!({"point": [0.25, 0, -0.05], "normal": [0, 1, 0]});
+            let mut with = extra.clone();
+            with["at"] = place;
+            draw(&env, json!([mark.clone()]), with);
+            instance(&env, [1.0, 1.0, -1.0]);
+            let r = if pivot {
+                env.call("make_unique", json!({"object": "o", "node": "other"}));
+                env.call(
+                    "set_pivot",
+                    json!({"object": "o", "node": "other", "position": {"point": [0.1, 0, 0.2]}}),
+                );
+                env.call(
+                    "join_nodes",
+                    json!({"object": "o", "target": "o", "nodes": ["other"]}),
+                )
+                .json
+            } else {
+                join_applied(&env, "other")
+            };
+            let joined = (names(&env), maps(&env));
+            assert_height(&env, 0.25, 0.0, -0.01);
+            let expected = if extra["mirror"].is_null() {
+                json!([{"name": "d"}])
+            } else {
+                json!([{"name": "d", "added": "d_mirror"}])
+            };
+            assert_eq!(r["drawings_mirrored"], expected, "{r}");
+            // As `mirror` does it.
+            while env
+                .engine
+                .read("o", |o| Ok(o.find_node("other").is_some()))
+                .unwrap()
+                || names(&env).len() > 1
+                || read(&env, Object::face_count) > 1
+            {
+                env.call("undo", json!({"object": "o"}));
+            }
+            env.call("mirror", json!({"object": "o", "axis": "z"}));
+            assert_eq!(names(&env), joined.0);
+            let d = differences(&maps(&env), &joined.1);
+            assert!(d.0 <= 1 && d.1 <= 2, "{d:?}");
+        }
+    }
+}
+
+#[test]
+fn equal_drawings_keep_their_order_when_the_scale_was_applied() {
+    let env = back_plate("equal-applied", "pbr");
+    let ring = json!([
+        disc(0.0, 0.0, 0.2, "#000000"),
+        disc(0.0, 0.0, 0.16, "#FFFFFF")
+    ]);
+    for (name, z) in [("b", -0.3), ("a", -0.2)] {
+        let place = json!({"point": [0.25, 0, z], "normal": [0, 1, 0]});
+        draw(
+            &env,
+            ring.clone(),
+            json!({"name": name, "at": place, "mirror": "x"}),
+        );
+    }
+    let before = maps(&env);
+    instance(&env, [1.0, 1.0, -1.0]);
+    join_applied(&env, "other");
+    assert_eq!(names(&env), ["b", "b_mirror", "a", "a_mirror"]);
+    assert_same(&env, &before);
+}
+
+#[test]
+fn equal_drawings_of_two_parts_add_up_when_joined() {
+    // Another part, with its own texels, whose drawing is the mirror image of the first.
+    let env = back_plate("parts", "pbr");
+    dent(&env, "d", (0.25, -0.05), json!({}));
+    env.call("add_node", json!({"object": "o", "node": "part"}));
+    env.call(
+        "create_plane",
+        json!({"object": "o", "node": "part", "size": [1, 0.5], "center": [0, 0, -0.25]}),
+    );
+    env.call(
+        "unwrap",
+        json!({"object": "o", "node": "part", "method": "planar"}),
+    );
+    env.call("pack_uvs", json!({"object": "o"}));
+    dent(&env, "e", (0.25, -0.05), json!({"node": "part"}));
+    env.call(
+        "set_transform",
+        json!({"object": "o", "node": "part", "scale": [1, 1, -1]}),
+    );
+    let r = join_applied(&env, "part");
+    assert!(r.get("drawings_mirrored").is_none(), "{r}");
+    assert_eq!(names(&env), ["d", "e"]);
+    assert_height(&env, 0.25, 0.0, -0.02);
+}
+
+#[test]
+fn an_image_that_is_left_behind_is_said() {
+    let env = back_plate("stale", "pbr");
+    let said = |r: &Value| r["warnings"].to_string();
+    dent(&env, "d", (0.25, -0.05), json!({"mirror": "x"}));
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    // The same again: the image is right.
+    let r = dent(&env, "d", (0.25, -0.05), json!({"mirror": "x"}));
+    assert!(!said(&r).contains("d_mirror"), "{r}");
+    // Elsewhere, even straight away from the plane.
+    for at in [(0.1, -0.05), (0.25, -0.3)] {
+        let r = dent(&env, "d", at, json!({"mirror": "x"}));
+        assert!(said(&r).contains("'d_mirror'"), "{r}");
+        assert!(said(&r).contains("remove_decal"), "{r}");
+        assert_eq!(names(&env), ["d", "d_mirror"]);
+        env.call("undo", json!({"object": "o"}));
+    }
+    // The image itself is drawn again: nothing is left behind.
+    let r = dent(&env, "d_mirror", (0.25, 0.2), json!({"mirror": "x"}));
+    assert!(!said(&r).contains("remove_decal"), "{r}");
+    env.call("undo", json!({"object": "o"}));
+
+    let r = env
+        .call("remove_decal", json!({"object": "o", "name": "d"}))
+        .json;
+    assert!(said(&r).contains("'d_mirror'"), "{r}");
+    assert_eq!(names(&env), ["d_mirror"]);
+    // No pair, no warning.
+    let r = env
+        .call("remove_decal", json!({"object": "o", "name": "d_mirror"}))
+        .json;
+    assert!(r.get("warnings").is_none(), "{r}");
+}

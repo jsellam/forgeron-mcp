@@ -9,5 +9,7 @@ pub mod v4;
 
 pub use decal::{Decal, DecalFill, DecalGeom, DecalImage, DecalShape};
 pub use history::History;
-pub use object::{JoinReport, MeshId, Node, NodeId, Object, ObjectState, validate_name};
+pub use object::{
+    JoinReport, JoinedMesh, MeshId, Node, NodeId, Object, ObjectState, validate_name,
+};
 pub use paint::{PaintData, PaintMode, Rgba};

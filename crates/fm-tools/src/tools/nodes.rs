@@ -429,7 +429,7 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
         let rep = o.join_nodes(target, &sources, p.name_groups)?;
         let faces = o.node_mesh(target).map(|m| m.face_count()).unwrap_or(0);
         let mesh = o.node(target).mesh;
-        let paired = mesh.map(|m| fm_paint::symmetry::pair_drawings(o, m, &rep.decals));
+        let paired = mesh.map(|m| fm_paint::symmetry::pair_drawings(o, m, &rep.meshes));
         Ok((rep, faces, paired.unwrap_or_default()))
     })?;
     let mut m = resp(&p.object, Some(&p.target), v);

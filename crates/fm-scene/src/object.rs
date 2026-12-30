@@ -85,14 +85,23 @@ fn set_checked(n: &mut Node, m: Mat4) -> ToolResult<()> {
     Ok(())
 }
 
+/// What the mesh of a joined node became on the target.
+#[derive(Debug, Clone)]
+pub struct JoinedMesh {
+    /// From the space of the target to that of the node.
+    pub to_node: Mat4,
+    pub faces: Vec<fm_core::FaceId>,
+    /// The names of its decals there.
+    pub decals: Vec<String>,
+}
+
 /// What [`Object::join_nodes`] did.
 #[derive(Debug, Clone, Default)]
 pub struct JoinReport {
     /// Each joined node (in order) and the target faces its geometry became.
     pub faces: Vec<(String, Vec<fm_core::FaceId>)>,
-    /// For each joined node with a mesh, the transform from the target to it, and the names
-    /// that its decals have on the target.
-    pub decals: Vec<(Mat4, Vec<String>)>,
+    /// The joined nodes that have a mesh.
+    pub meshes: Vec<JoinedMesh>,
     /// Children of joined nodes that were not joined, now children of the target.
     pub reparented: Vec<String>,
     /// Nodes removed by the join.
@@ -834,11 +843,15 @@ impl Object {
             if name_groups && !new_faces.is_empty() {
                 dst.add_to_group(&name, new_faces.iter().copied());
             }
-            report.faces.push((name, new_faces));
+            report.faces.push((name, new_faces.clone()));
             let target_mesh = self.node(target).mesh.expect("mesh_mut created it");
-            let inv = m.inverse();
-            let names = self.copy_decals(mid, target_mesh, inv);
-            report.decals.push((inv, names));
+            let to_node = m.inverse();
+            let decals = self.copy_decals(mid, target_mesh, to_node);
+            report.meshes.push(JoinedMesh {
+                to_node,
+                faces: new_faces,
+                decals,
+            });
         }
         for &s in &order {
             for c in self.node(s).children.clone() {

@@ -6,9 +6,10 @@ use crate::decal::{self, Placed};
 use crate::image::ImageField;
 use crate::issues::overlap;
 use fm_core::{FaceId, Mesh, ToolError, ToolResult};
-use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, free_image_name};
-use fm_scene::{MeshId, Object};
+use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, free_image_name, is_image_name};
+use fm_scene::{JoinedMesh, MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Points closer than this share of a drawing's size are the same.
@@ -359,6 +360,21 @@ impl SameUvs {
         }
         out
     }
+
+    /// The faces of `a` whose image by `m` is one of `b` with the same texels.
+    fn between(&self, m: Mat4, a: &HashSet<FaceId>, b: &HashSet<FaceId>) -> BTreeSet<FaceId> {
+        let mut out = BTreeSet::new();
+        for faces in &self.sets {
+            for (f, center) in faces.iter().filter(|(f, _)| a.contains(f)) {
+                let image = m.transform_point3(*center);
+                let mut others = faces.iter().filter(|(g, _)| b.contains(g));
+                if others.any(|(_, c)| c.distance(image) <= self.by) {
+                    out.insert(*f);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Whether a drawing placed there reaches one of these faces, by more than `by` meters.
@@ -537,24 +553,85 @@ struct Joined {
     partners: Vec<usize>,
 }
 
-/// After nodes were joined into `mesh`, with their drawings (`joined`: for each node, the
-/// transform from `mesh` to its space, and the names of its drawings): when one node is the
-/// mirror image of another, its drawings are the images of the drawings of the other. Such a
+/// What puts a joined node on another one that it is the mirror image of.
+struct Reflection {
+    m: Mat4,
+    /// The faces of the other one that share their texels with their image. `None` when the
+    /// transforms of the nodes give `m`: then it holds for all the drawings.
+    faces: Option<BTreeSet<FaceId>>,
+}
+
+impl Reflection {
+    /// Whether it puts the drawing `a` on `b`.
+    fn pairs(&self, o: &Object, mesh: &Mesh, a: &Decal, b: &Decal) -> bool {
+        let reach = |faces| decal::placements(o, a).any(|p| reaches(&p, mesh, faces, 0.0));
+        is_image(a, b)
+            && same_place(a, a.to_decal * self.m, b.to_decal)
+            && self.faces.as_ref().is_none_or(reach)
+    }
+
+    /// The reflection between the parts `a` and `b` of a mesh, with their drawings. `m` is what
+    /// their transforms say. It is something else once a scale or a pivot went into a mesh:
+    /// then it is what puts the most faces of `a` on faces of `b` with the same texels, among
+    /// the reflections between two equal drawings. Drawings alone do not tell: those of two
+    /// different parts can be mirror images of one another.
+    fn between<'a>(
+        uvs: impl Fn() -> &'a SameUvs,
+        m: Mat4,
+        [a, b]: [&HashSet<FaceId>; 2],
+        drawings: &[(&Decal, &Decal)],
+    ) -> Option<Reflection> {
+        let images = drawings.iter().filter(|(d, e)| is_image(d, e));
+        let images: Vec<_> = images.collect();
+        let first = images.first()?;
+        if images
+            .iter()
+            .any(|(d, e)| same_place(d, d.to_decal * m, e.to_decal))
+        {
+            return Some(Reflection { m, faces: None });
+        }
+        let uvs = uvs();
+        let mut best = (
+            first.0.to_decal.inverse() * first.1.to_decal,
+            BTreeSet::new(),
+        );
+        for (d, e) in images {
+            let m = d.to_decal.inverse() * e.to_decal;
+            let faces = uvs.between(m, a, b);
+            if faces.len() > best.1.len() {
+                best = (m, faces);
+            }
+            if best.1.len() == a.len() {
+                break;
+            }
+        }
+        let (m, faces) = best;
+        (!faces.is_empty()).then_some(Reflection {
+            m,
+            faces: Some(faces),
+        })
+    }
+}
+
+/// After nodes were joined into `mesh`, with their drawings: when one node is the mirror image
+/// of another, its drawings are the images of the drawings of the other. Such a
 /// one becomes the mirrored copy of its original, or goes when it is there already. Apart,
 /// their heights and their opacity would add up where they meet. When the original has a copy
 /// across another plane, the new one goes right after it, under what is over it, with the name
 /// that says so.
-pub fn pair_drawings(
-    o: &mut Object,
-    mesh: MeshId,
-    joined: &[(Mat4, Vec<String>)],
-) -> PairedDrawings {
+pub fn pair_drawings(o: &mut Object, mesh: MeshId, joined: &[JoinedMesh]) -> PairedDrawings {
     let mut out = PairedDrawings::default();
+    let Some(faces) = o.state.meshes.get(&mesh) else {
+        return out;
+    };
     let source = |d: &Decal| {
-        let k = joined.iter().position(|(_, names)| names.contains(&d.name));
+        let k = joined.iter().position(|n| n.decals.contains(&d.name));
         (d.mesh == mesh).then_some(k.map_or(0, |k| k + 1))
     };
-    let to_source = |k: usize| k.checked_sub(1).map_or(Mat4::IDENTITY, |k| joined[k].0);
+    let to_source = |k: usize| {
+        k.checked_sub(1)
+            .map_or(Mat4::IDENTITY, |k| joined[k].to_node)
+    };
     let decals = o.state.paint.decals.iter();
     let mut all: Vec<Joined> = decals
         .map(|d| Joined {
@@ -563,6 +640,29 @@ pub fn pair_drawings(
             partners: Vec::new(),
         })
         .collect();
+    // The faces of the mesh before, then those of each node.
+    let nodes = joined.iter().map(|n| n.faces.iter().copied().collect());
+    let mut parts: Vec<HashSet<FaceId>> = nodes.collect();
+    let mut before = faces.face_ids();
+    before.retain(|f| !parts.iter().any(|p| p.contains(f)));
+    parts.insert(0, before.into_iter().collect());
+    let uvs = OnceCell::new();
+    let mut reflections = HashMap::new();
+    for n in 1..parts.len() {
+        for from in 0..n {
+            let of = |k: usize| all.iter().filter(move |x| x.from == Some(k)).map(|x| &x.d);
+            let drawings: Vec<_> = of(from).flat_map(|d| of(n).map(move |e| (d, e))).collect();
+            let m = to_source(from).inverse() * to_source(n);
+            if let Some(r) = Reflection::between(
+                || uvs.get_or_init(|| SameUvs::of(faces)),
+                m,
+                [&parts[from], &parts[n]],
+                &drawings,
+            ) {
+                reflections.insert((from, n), r);
+            }
+        }
+    }
     let mut k = 0;
     while k < all.len() {
         let new = &all[k];
@@ -571,10 +671,8 @@ pub fn pair_drawings(
         let of = new.from.filter(|n| *n > 0).and_then(|n| {
             all[..k].iter().enumerate().find_map(|(i, x)| {
                 let from = x.from.filter(|f| *f != n && !x.partners.contains(&n))?;
-                let m = to_source(from).inverse() * to_source(n);
-                let is_original =
-                    is_image(&x.d, &new.d) && same_place(&x.d, x.d.to_decal * m, new.d.to_decal);
-                is_original.then_some((i, n, m))
+                let r: &Reflection = reflections.get(&(from, n))?;
+                r.pairs(o, faces, &x.d, &new.d).then_some((i, n, r.m))
             })
         });
         let Some((i, n, m)) = of else {
@@ -616,6 +714,39 @@ pub fn pair_drawings(
     }
     o.state.paint.decals = all.into_iter().map(|x| x.d).collect();
     out
+}
+
+/// The decals that hold images of the drawing `name` of `mesh`, and will no longer be right once
+/// `new` takes its place (`None`: once it is removed).
+pub fn stale_images(o: &Object, mesh: MeshId, name: &str, new: Option<&Decal>) -> Vec<String> {
+    let groups = decal::drawings(o, mesh);
+    let Some((group, at)) = groups.iter().find_map(|g| {
+        let at = g.iter().position(|d| d.name == name)?;
+        Some((g, at))
+    }) else {
+        return Vec::new();
+    };
+    let old = group[at];
+    let same = |new: &Decal| {
+        (new.depth, new.max_angle, &new.shapes) == (old.depth, old.max_angle, &old.shapes)
+            && same_place(old, old.to_decal, new.to_decal)
+            && match (old.mirrored, new.mirrored) {
+                (Some(a), Some(b)) => same_place(old, a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    };
+    if new.is_some_and(same) {
+        return Vec::new();
+    }
+    // Images of images too.
+    let mut of = vec![old];
+    for d in &group[at + 1..] {
+        let mut firsts = of.iter();
+        if firsts.any(|a| is_image_name(&a.name, &d.name) && is_image(a, d)) {
+            of.push(d);
+        }
+    }
+    of[1..].iter().map(|d| d.name.clone()).collect()
 }
 
 /// A name for the decal that holds more images of the drawing `name`, free on the mesh.
