@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// The exports that are running. The objects are free while textures are optimized, so another
 /// export to the same file can start later and end sooner.
@@ -93,6 +94,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> ToolResult<()> {
     TempFile::write(path, bytes)?.rename(path)
 }
 
+/// Rename a file, over the one that has that name. Windows refuses while another program has one
+/// of them open, as an antivirus does for an instant with new files: it is tried for a second.
+pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if is_in_use(&e) && !to.is_dir() && start.elapsed() < Duration::from_secs(1) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn is_in_use(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
+}
+
 /// Removed when it is dropped before it has its final name.
 struct TempFile(PathBuf);
 
@@ -115,7 +135,7 @@ impl TempFile {
     }
 
     fn rename(self, path: &Path) -> ToolResult<()> {
-        std::fs::rename(&self.0, path)
+        replace_file(&self.0, path)
             .map_err(|e| ToolError::io(format!("cannot write {}: {e}", path.display())))
     }
 }
@@ -154,5 +174,26 @@ mod tests {
         assert!(write(young, "a").unwrap());
         assert!(exports.state().running.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As an antivirus does.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_open_for_an_instant_is_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("fm-in-use-{}", std::process::id()));
+        std::fs::write(&path, b"old").unwrap();
+        let mut only_reads = std::fs::OpenOptions::new();
+        let open = only_reads.read(true).share_mode(1).open(&path).unwrap();
+        assert!(std::fs::rename(&path, path.with_extension("other")).is_err());
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(open);
+            });
+            write_atomic(&path, b"new").unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_file(&path).unwrap();
     }
 }
