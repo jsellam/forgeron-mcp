@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_forgeron-mcp");
@@ -412,8 +414,8 @@ fn a_killed_daemon_is_replaced_and_the_agent_is_told() {
     assert_eq!(r.ok("describe", json!({"object": "o"}))["faces"], 14);
 }
 
-/// Forward connections to `port`, cutting them right after the daemon has received a
-/// request containing `cut` (before its answer comes back).
+/// Forward connections to `port`. The answer to a request containing `cut` is lost: the
+/// connection is cut once the daemon has given it, so the request has been carried out.
 fn lossy_proxy(port: u16, cut: &'static str) -> u16 {
     let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let proxy = l.local_addr().unwrap().port();
@@ -424,8 +426,25 @@ fn lossy_proxy(port: u16, cut: &'static str) -> u16 {
                 continue; // the daemon stopped
             };
             let (mut c2, mut s2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let losing = Arc::new(AtomicBool::new(false));
+            let lost = losing.clone();
             std::thread::spawn(move || {
-                let _ = std::io::copy(&mut s2, &mut c2);
+                let mut buf = vec![0u8; 65536];
+                let mut answer = String::new();
+                while let Ok(n) = s2.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if lost.load(Ordering::SeqCst) {
+                        // The headers come first, before the tool has run.
+                        answer.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if answer.contains("\"result\"") {
+                            break;
+                        }
+                    } else if c2.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
                 let _ = c2.shutdown(std::net::Shutdown::Both);
             });
             std::thread::spawn(move || {
@@ -435,10 +454,7 @@ fn lossy_proxy(port: u16, cut: &'static str) -> u16 {
                         break;
                     }
                     if String::from_utf8_lossy(&buf[..n]).contains(cut) {
-                        let _ = client.shutdown(std::net::Shutdown::Both);
-                        let _ = server.write_all(&buf[..n]);
-                        std::thread::sleep(Duration::from_millis(500));
-                        break;
+                        losing.store(true, Ordering::SeqCst);
                     }
                     if server.write_all(&buf[..n]).is_err() {
                         break;
