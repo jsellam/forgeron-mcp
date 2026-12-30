@@ -2,6 +2,7 @@
 
 use super::scale_advice::scale_warning;
 use crate::context::ToolContext;
+use crate::exports::RunningExport;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ToolError, ToolResult};
@@ -16,7 +17,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -76,7 +76,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
 (tangents for meshes with a normal map, or as `tangents` says). With maps=\"pbr\" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and \
-emissive maps that are used. The PNG textures are optimized without loss: about 1 s at 1024 px, 10 s at 4096 px. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+emissive maps that are used. The PNG textures are optimized without loss: about 1 s at 1024 px, 10 s at 4096 px. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief, and say when an export to the same path that started later was kept instead. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
         ToolSpec::new(
@@ -84,7 +84,7 @@ emissive maps that are used. The PNG textures are optimized without loss: about 
             "export",
             Read,
             Server,
-            "Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, optimized without loss as export_glb writes them. Hidden nodes are left out. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
+            "Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, optimized without loss as export_glb writes them. Hidden nodes are left out, and the textures of an object that is hidden as a whole. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
             export_scene_glb,
         ),
     ]
@@ -166,26 +166,6 @@ fn canonical_parent(p: &Path) -> PathBuf {
     base
 }
 
-/// Atomic file write: temp file in the same directory, then rename.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> ToolResult<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| ToolError::io(format!("cannot create {}: {e}", dir.display())))?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    // Synced before the rename, or a power cut could leave an empty file under the final name.
-    std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            ToolError::io(format!("cannot write {}: {e}", tmp.display()))
-        })?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        ToolError::io(format!("cannot write {}: {e}", path.display()))
-    })
-}
-
 /// Collect export nodes of one object (appended to `nodes`). Returns the root index, `None`
 /// when the root is hidden: nothing of the object is written.
 fn collect<'a>(
@@ -262,10 +242,16 @@ fn do_export(
     } else {
         TextureFilter::Linear
     };
-    // One material per object, with its palette or baked textures (§12).
+    // One material per object that shows something, with its palette or baked textures (§12).
+    let mut users: Vec<&Object> = Vec::new();
+    for (_, o) in &meshes {
+        if !users.iter().any(|u| std::ptr::eq(*u, *o)) {
+            users.push(o);
+        }
+    }
     let mut materials = Vec::new();
     let mut sizes = Vec::new();
-    for o in objs {
+    for o in &users {
         let maps = fm_paint::baked_maps(o);
         let tex = &maps.color;
         sizes.push((tex.width, tex.height));
@@ -288,7 +274,7 @@ fn do_export(
             pbr,
         });
     }
-    let obj_index = |o: &Object| objs.iter().position(|x| std::ptr::eq(*x, o)).unwrap_or(0);
+    let obj_index = |o: &Object| users.iter().position(|u| std::ptr::eq(*u, o)).unwrap_or(0);
     let uvs: Vec<_> = meshes
         .iter()
         .map(|(m, o)| {
@@ -383,6 +369,21 @@ fn with_warnings(mut answer: Value, warnings: Vec<String>) -> ToolOutput {
     ToolOutput::json(answer)
 }
 
+/// Write the file of an export and return its warnings: when a newer file is kept, that comes first.
+fn write_export(
+    export: RunningExport,
+    path: &Path,
+    bytes: &[u8],
+    mut warnings: Vec<String>,
+) -> ToolResult<Vec<String>> {
+    if !export.write(path, bytes)? {
+        let kept = "this export was not written: one that started later has already written this \
+                    path, and the file on disk is the newer one";
+        warnings.insert(0, kept.into());
+    }
+    Ok(warnings)
+}
+
 /// Refuse an export that has no visible faces: glTF forbids the empty lists of nodes and accessors
 /// it would write. `other_way` starts the hint.
 fn refuse_hidden(objs: &[&Object], include_hidden: bool, other_way: &str) -> ToolResult<()> {
@@ -415,7 +416,8 @@ fn export_object(
     optimize: &OptimizePng,
 ) -> ToolResult<ToolOutput> {
     let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
-    let (mut glb, warnings, version) = ctx.engine.read(&p.object, |o| {
+    let (export, mut glb, warnings, version) = ctx.engine.read(&p.object, |o| {
+        let export = ctx.engine.exports().start();
         if o.face_count() == 0 {
             return Err(ToolError::invalid(format!(
                 "object '{}' has no geometry to export",
@@ -425,12 +427,12 @@ fn export_object(
         refuse_hidden(&[o], p.include_hidden, "pass include_hidden=true, or ")?;
         let glb = do_export(&[o], p.include_hidden, p.texture_filter, false, p.tangents)?;
         let warnings = Vec::from_iter(relief_warning(o, p.include_hidden));
-        Ok((glb, warnings, o.version))
+        Ok((export, glb, warnings, o.version))
     })?;
     // The objects are free again: this takes seconds for large textures.
     glb.optimize_textures(optimize);
     let (bytes, stats) = glb.write();
-    write_atomic(&path, &bytes)?;
+    let warnings = write_export(export, &path, &bytes, warnings)?;
     let answer = json!({
         "object": p.object, "version": version, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "vertices": stats.vertices, "triangles": stats.triangles,
@@ -457,18 +459,19 @@ fn export_objects(
     if names.is_empty() {
         return Err(ToolError::invalid("there are no objects to export"));
     }
-    let (mut glb, warnings) = ctx.engine.read_many(&names, |objs| {
+    let (export, mut glb, warnings) = ctx.engine.read_many(&names, |objs| {
+        let export = ctx.engine.exports().start();
         refuse_hidden(objs, false, "")?;
         let glb = do_export(objs, false, p.texture_filter, true, p.tangents)?;
         let warnings = objs
             .iter()
             .filter_map(|o| Some(format!("{}: {}", o.name, relief_warning(o, false)?)));
-        Ok((glb, warnings.collect()))
+        Ok((export, glb, warnings.collect()))
     })?;
     // The objects are free again: this takes seconds for large textures.
     glb.optimize_textures(optimize);
     let (bytes, stats) = glb.write();
-    write_atomic(&path, &bytes)?;
+    let warnings = write_export(export, &path, &bytes, warnings)?;
     let answer = json!({
         "objects": names, "path": path.display().to_string(),
         "bytes": stats.bytes, "nodes": stats.nodes, "meshes": stats.meshes, "triangles": stats.triangles,
@@ -537,9 +540,10 @@ fn build_preview(all: &[&Object]) -> ToolResult<PreviewGlb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exports::write_atomic;
     use crate::{Engine, EngineConfig, registry};
     use std::sync::Mutex;
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
 
     /// Runs `export` and an edit of "box" that starts with the work on the first texture. Returns
@@ -556,13 +560,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(move || {
                 started.recv().expect("no texture was optimized");
-                let rename = |o: &mut Object| {
-                    let root = o.root();
-                    o.node_mut(root).name = "edited".into();
-                    Ok(())
-                };
-                let ctx = ToolContext::new(engine);
-                engine.mutate(&ctx, "box", rename).unwrap();
+                rename_root(engine, "edited");
                 let _ = end.send(());
             });
             let optimize = |_: &[u8]| {
@@ -580,24 +578,43 @@ mod tests {
         })
     }
 
-    #[test]
-    fn an_object_can_be_edited_while_its_textures_are_optimized() {
-        let dir = std::env::temp_dir().join(format!("fm-export-lock-{}", std::process::id()));
+    /// A new project folder with an engine that holds a cube, "box".
+    fn with_box(test: &str) -> (PathBuf, Engine) {
+        let dir = std::env::temp_dir().join(format!("fm-export-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let engine = Engine::new(EngineConfig::new(&dir));
-        let call = |tool: &str, args: Value| {
+        for (tool, args) in [
+            ("create_object", json!({"object": "box"})),
+            ("create_box", json!({"object": "box", "size": [1, 1, 1]})),
+        ] {
             let ctx = ToolContext::new(&engine);
-            registry().call(&ctx, tool, args).unwrap().json
+            registry().call(&ctx, tool, args).unwrap();
+        }
+        (dir, engine)
+    }
+
+    /// The name of the first node of a GLB.
+    fn root_in(file: impl AsRef<Path>) -> String {
+        let file = std::fs::read(file).unwrap();
+        let length = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&file[20..20 + length]).unwrap();
+        doc["nodes"][0]["name"].as_str().unwrap().to_string()
+    }
+
+    fn rename_root(engine: &Engine, name: &str) {
+        let rename = |o: &mut Object| {
+            let root = o.root();
+            o.node_mut(root).name = name.into();
+            Ok(())
         };
-        call("create_object", json!({"object": "box"}));
-        call("create_box", json!({"object": "box", "size": [1, 1, 1]}));
+        let ctx = ToolContext::new(engine);
+        engine.mutate(&ctx, "box", rename).unwrap();
+    }
+
+    #[test]
+    fn an_object_can_be_edited_while_its_textures_are_optimized() {
+        let (dir, engine) = with_box("lock");
         let version = || engine.read("box", |o| Ok(o.version)).unwrap();
-        let root_in = |answer: &Value| {
-            let file = std::fs::read(answer["path"].as_str().unwrap()).unwrap();
-            let length = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
-            let doc: Value = serde_json::from_slice(&file[20..20 + length]).unwrap();
-            doc["nodes"][0]["name"].as_str().unwrap().to_string()
-        };
 
         let read = version();
         let (answer, in_time) = edit_meanwhile(&engine, |ctx, optimize| {
@@ -607,7 +624,7 @@ mod tests {
         assert!(in_time, "the edit waited for export_glb");
         // The response and the file are those of the version that was read.
         assert_eq!(answer["version"], read);
-        assert_eq!(root_in(&answer), "box");
+        assert_eq!(root_in(answer["path"].as_str().unwrap()), "box");
         assert_eq!(version(), read + 1);
 
         let (_, in_time) = edit_meanwhile(&engine, |ctx, optimize| {
@@ -615,6 +632,153 @@ mod tests {
             export_objects(ctx, serde_json::from_value(p).unwrap(), optimize)
         });
         assert!(in_time, "the edit waited for export_scene_glb");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Exports "box" to `path` with one of the tools, `optimize` being called for each texture.
+    fn export(engine: &Engine, scene: bool, path: &str, optimize: &OptimizePng) -> Value {
+        let ctx = ToolContext::new(engine);
+        let answer = if scene {
+            let p = json!({"objects": ["box"], "path": path});
+            export_objects(&ctx, serde_json::from_value(p).unwrap(), optimize)
+        } else {
+            let p = json!({"object": "box", "path": path});
+            export_object(&ctx, serde_json::from_value(p).unwrap(), optimize)
+        };
+        answer.unwrap().json
+    }
+
+    /// Exports "box" twice at once, each time with a tool (whether the one for scenes) to a path.
+    /// The first reads the root as "old", the second as "new". Returns their answers.
+    fn overlap(engine: &Engine, calls: [(bool, &str); 2], first_ends_first: bool) -> [Value; 2] {
+        const LONG: Duration = Duration::from_secs(20);
+        let run = |(scene, path): (bool, &str), started: Sender<()>, end: Receiver<()>| {
+            let once = Mutex::new(Some((started, end)));
+            export(engine, scene, path, &|_| {
+                if let Some((started, end)) = once.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    end.recv_timeout(LONG).unwrap();
+                }
+                None
+            })
+        };
+        std::thread::scope(|s| {
+            let mut exports = Vec::new();
+            for (call, root) in calls.into_iter().zip(["old", "new"]) {
+                rename_root(engine, root);
+                let (started, wait) = channel();
+                let (end, ended) = channel();
+                exports.push((s.spawn(move || run(call, started, ended)), end));
+                wait.recv_timeout(LONG).unwrap();
+            }
+            let mut finish = |i: usize| {
+                let (export, end) = exports.remove(i);
+                end.send(()).unwrap();
+                export.join().unwrap()
+            };
+            if first_ends_first {
+                [finish(0), finish(0)]
+            } else {
+                let second = finish(1);
+                [finish(0), second]
+            }
+        })
+    }
+
+    #[test]
+    fn an_older_export_does_not_replace_a_newer_file() {
+        let (dir, engine) = with_box("overlap");
+        for (first, second) in [(false, false), (true, true), (false, true), (true, false)] {
+            for first_ends_first in [true, false] {
+                let calls = [(first, "same.glb"), (second, "same.glb")];
+                let [old, new] = overlap(&engine, calls, first_ends_first);
+                let case = format!("{first} {second} {first_ends_first}");
+                assert_eq!(root_in(dir.join("same.glb")), "new", "{case}");
+                assert_eq!(new.get("warnings"), None, "{case}");
+                let warned = old["warnings"][0].as_str();
+                let says = warned.is_some_and(|w| w.contains("started later"));
+                assert_eq!(says, !first_ends_first, "{case}: {old}");
+            }
+        }
+        // The next one is newer than both.
+        rename_root(&engine, "last");
+        assert_eq!(
+            export(&engine, false, "same.glb", &|_| None).get("warnings"),
+            None
+        );
+        assert_eq!(root_in(dir.join("same.glb")), "last");
+        // Another file is another matter.
+        let [old, _] = overlap(&engine, [(false, "a.glb"), (false, "b.glb")], false);
+        assert_eq!(old.get("warnings"), None);
+        let roots = ["a.glb", "b.glb"].map(|file| root_in(dir.join(file)));
+        assert_eq!(roots, ["old", "new"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_paths_of_one_file_are_one() {
+        let (dir, engine) = with_box("names");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        let mut names = vec!["real/../real/x.glb".to_string()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+            names.push("link/x.glb".into());
+        }
+        // Where upper and lower case are the same.
+        if dir.join("REAL").exists() {
+            names.push("real/X.glb".into());
+        }
+        for name in &names {
+            for calls in [["real/x.glb", name], [name, "real/x.glb"]] {
+                // Neither exists when the first starts, then both do.
+                let _ = std::fs::remove_file(dir.join("real/x.glb"));
+                for _ in 0..2 {
+                    let [old, _] = overlap(&engine, calls.map(|path| (false, path)), false);
+                    assert!(old["warnings"][0].is_string(), "{calls:?}: {old}");
+                    assert_eq!(root_in(dir.join("real/x.glb")), "new", "{calls:?}");
+                }
+            }
+        }
+        // A link that is itself the output is replaced, not followed: two files.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real/x.glb"), dir.join("alias.glb")).unwrap();
+            let calls = [(false, "alias.glb"), (false, "real/x.glb")];
+            let [old, _] = overlap(&engine, calls, false);
+            assert_eq!(old.get("warnings"), None);
+            let roots = ["alias.glb", "real/x.glb"].map(|file| root_in(dir.join(file)));
+            assert_eq!(roots, ["old", "new"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The names in a folder.
+    fn files(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| !n.starts_with('.')).collect()
+    }
+
+    #[test]
+    fn many_exports_at_once_to_one_file() {
+        let (dir, engine) = with_box("many");
+        std::thread::scope(|s| {
+            for i in 0..12 {
+                let engine = &engine;
+                s.spawn(move || {
+                    for _ in 0..10 {
+                        export(engine, i % 2 == 0, "same.glb", &|_| None);
+                    }
+                });
+            }
+        });
+        assert_eq!(root_in(dir.join("same.glb")), "box");
+        assert_eq!(files(&dir), ["same.glb"]);
+        // Nothing is left of a write that fails.
+        std::fs::create_dir(dir.join("folder.glb")).unwrap();
+        assert!(write_atomic(&dir.join("folder.glb"), b"glb").is_err());
+        assert_eq!(files(&dir).len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

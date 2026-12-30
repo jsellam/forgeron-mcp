@@ -3456,6 +3456,55 @@ fn the_showcase_glb_is_well_formed() {
     );
 }
 
+/// A hidden object leaves nothing in the file, and one given twice is written once.
+#[test]
+fn only_what_is_shown_brings_its_textures() {
+    let env = Env::new("m16-export-unused");
+    glowing_metal_crate(&env, 4.0);
+    for name in ["plain", "last"] {
+        env.call("create_object", json!({"object": name}));
+        env.call("create_box", json!({"object": name, "size": [1, 1, 1]}));
+    }
+    let maps = "box box_orm box_emissive";
+    let show = |object: &str, visible: bool| {
+        let args = json!({"object": object, "node": object, "visible": visible});
+        env.call("set_visibility", args);
+    };
+    for (hidden, objects, images) in [
+        ("box", ["box", "plain", "last"], "plain last".to_string()),
+        ("plain", ["plain", "box", "last"], format!("{maps} last")),
+        ("last", ["box", "plain", "last"], format!("{maps} plain")),
+        ("plain", ["last", "box", "last"], format!("last {maps}")),
+    ] {
+        show(hidden, false);
+        let args = json!({"path": "all.glb", "objects": objects});
+        let glb = export(&env, "export_scene_glb", args);
+        assert_eq!(glb.listed().join(" "), images);
+        let shown = fm_tools::tools::export::preview_glb(&env.engine, &objects.map(String::from));
+        let (shown, _) = glb_chunks(&shown.unwrap().bytes);
+        for doc in [&glb.json, &shown] {
+            let names: Vec<&Value> = list(doc, "images").iter().map(|i| &i["name"]).collect();
+            assert_eq!(names, images.split(' ').collect::<Vec<_>>());
+            // Each root still has the material of its object.
+            let roots = doc["scenes"][0]["nodes"].as_array().unwrap();
+            assert_eq!(
+                roots.len(),
+                objects.iter().filter(|o| **o != hidden).count()
+            );
+            let mut used = BTreeSet::new();
+            for root in roots {
+                let node = &doc["nodes"][index(root)];
+                let mesh = &doc["meshes"][index(&node["mesh"])];
+                let material = index(&mesh["primitives"][0]["material"]);
+                assert_eq!(doc["materials"][material]["name"], node["name"]);
+                used.insert(material);
+            }
+            assert_eq!(list(doc, "materials").len(), used.len());
+        }
+        show(hidden, true);
+    }
+}
+
 /// The entries of an array of the glTF JSON; none when it is left out.
 fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map_or(&[], Vec::as_slice)

@@ -161,7 +161,7 @@ pub fn load_all(engine: &Engine) -> Vec<ToolError> {
 /// Save one object now.
 pub fn save_object(engine: &Engine, name: &str) -> ToolResult<()> {
     let bytes = engine.read(name, encode)?;
-    crate::tools::export::write_atomic(&object_path(engine.project_dir(), name), &bytes)
+    crate::exports::write_atomic(&object_path(engine.project_dir(), name), &bytes)
 }
 
 /// An object waiting to be saved.

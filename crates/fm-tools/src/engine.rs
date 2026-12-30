@@ -2,6 +2,7 @@
 
 use crate::activity::{Activity, ActivityLog, changed_nodes};
 use crate::context::ToolContext;
+use crate::exports::Exports;
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_scene::Object;
 use std::collections::BTreeMap;
@@ -77,6 +78,7 @@ pub struct Engine {
     /// By object name (file stem).
     unreadable: RwLock<BTreeMap<String, UnreadableFile>>,
     counter: AtomicU64,
+    exports: Exports,
     /// Locked last: never take another lock while holding it.
     activity: Mutex<ActivityLog>,
 }
@@ -106,6 +108,7 @@ impl Engine {
             preview: RwLock::new(None),
             unreadable: RwLock::new(BTreeMap::new()),
             counter: AtomicU64::new(0),
+            exports: Exports::default(),
             activity: Mutex::new(ActivityLog::default()),
         }
     }
@@ -116,6 +119,11 @@ impl Engine {
 
     pub fn project_dir(&self) -> &Path {
         &self.config.project_dir
+    }
+
+    /// The exports that are running, of all the tools that write a scene.
+    pub fn exports(&self) -> &Exports {
+        &self.exports
     }
 
     pub fn set_listener(&self, l: Arc<dyn ChangeListener>) {

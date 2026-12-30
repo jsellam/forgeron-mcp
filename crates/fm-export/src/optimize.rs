@@ -1,10 +1,10 @@
 //! Lossless compression of the textures of a file.
 
+use crate::png_size;
 use oxipng::{Options, optimize_from_memory};
-use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::LazyLock;
+use std::sync::{Condvar, LazyLock, Mutex};
 
 /// Makes a smaller file of a PNG. `None` when it cannot.
 pub type OptimizePng<'a> = dyn Fn(&[u8]) -> Option<Vec<u8>> + Sync + 'a;
@@ -34,21 +34,69 @@ pub fn optimize_png(png: &[u8]) -> Option<Vec<u8>> {
     optimize_from_memory(png, &options).ok()
 }
 
-/// See [`crate::Glb::optimize_textures`]; `images` are names and files.
-pub(crate) fn optimize_all(images: &mut [(String, Vec<u8>)], optimize: &OptimizePng) {
-    if let Some(pool) = &*POOL {
-        pool.install(|| shrink(images, optimize));
+/// Limits the pixels that are optimized at once: each takes about 20 bytes meanwhile.
+struct Budget {
+    pixels: u64,
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+impl Budget {
+    const fn new(pixels: u64) -> Budget {
+        Budget {
+            pixels,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait until there is room for `pixels`, or nothing else at all: more than the budget can
+    /// still go, alone.
+    fn take(&self, pixels: u64) {
+        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let full = |used: &mut u64| *used > 0 && *used + pixels > self.pixels;
+        let used = self.freed.wait_while(used, full);
+        *used.unwrap_or_else(|e| e.into_inner()) += pixels;
+    }
+
+    fn give_back(&self, pixels: u64) {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) -= pixels;
+        self.freed.notify_all();
     }
 }
 
-fn shrink(images: &mut [(String, Vec<u8>)], optimize: &OptimizePng) {
-    let each = images.par_iter_mut().with_max_len(1);
-    each.for_each(|(_, png)| {
-        let smaller = catch_unwind(AssertUnwindSafe(|| optimize(png)));
-        if let Ok(Some(smaller)) = smaller
-            && smaller.len() < png.len()
-        {
-            *png = smaller;
+/// The four maps of one object at the largest size, for all the exports together.
+static BUDGET: Budget = Budget::new(4 * 4096 * 4096);
+
+/// See [`crate::Glb::optimize_textures`]; `images` are names and files.
+pub(crate) fn optimize_all(images: &mut [(String, Vec<u8>)], optimize: &OptimizePng) {
+    if let Some(pool) = &*POOL {
+        shrink(images, optimize, pool, &BUDGET);
+    }
+}
+
+/// Not to be called from a thread of `pool`: waiting for the budget there would keep the pool from
+/// the work that gives it back.
+fn shrink(
+    images: &mut [(String, Vec<u8>)],
+    optimize: &OptimizePng,
+    pool: &ThreadPool,
+    budget: &Budget,
+) {
+    pool.in_place_scope(|scope| {
+        for (_, png) in images {
+            let (width, height) = png_size(png);
+            let pixels = u64::from(width) * u64::from(height);
+            budget.take(pixels);
+            scope.spawn(move |_| {
+                let smaller = catch_unwind(AssertUnwindSafe(|| optimize(png)));
+                if let Ok(Some(smaller)) = smaller
+                    && smaller.len() < png.len()
+                {
+                    *png = smaller;
+                }
+                budget.give_back(pixels);
+            });
         }
     });
 }
@@ -198,13 +246,50 @@ mod tests {
                 .unwrap();
             let named = |(name, _, file): (&str, _, _)| (name.to_string(), file);
             let mut files: Vec<_> = images().into_iter().map(named).collect();
-            pool.install(|| shrink(&mut files, &optimize_png));
+            shrink(&mut files, &optimize_png, &pool, &Budget::new(u64::MAX));
             files
         };
         let first = run(1);
         for threads in [1, 2, 7, 7, 7] {
             assert!(run(threads) == first, "{threads} threads");
         }
+    }
+
+    /// The most pixels that were in work at once, for images of these sides in 8 threads. Each
+    /// waits a moment for others to join it.
+    fn most_at_once(sides: &[u32], budget: u64) -> u64 {
+        let pool = ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let header = |side: &u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend(side.to_be_bytes().repeat(2));
+            (String::new(), png)
+        };
+        let mut files: Vec<_> = sides.iter().map(header).collect();
+        let at_once = Mutex::new((0, 0));
+        let optimize = |png: &[u8]| {
+            let (width, height) = png_size(png);
+            let pixels = u64::from(width * height);
+            let mut now = at_once.lock().unwrap();
+            now.0 += pixels;
+            now.1 = now.0.max(now.1);
+            drop(now);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            at_once.lock().unwrap().0 -= pixels;
+            None
+        };
+        shrink(&mut files, &optimize, &pool, &Budget::new(budget));
+        assert_eq!(files.len(), sides.len());
+        at_once.into_inner().unwrap().1
+    }
+
+    #[test]
+    fn few_large_textures_at_once() {
+        // The maps of one object do not wait for each other, those of the next ones do.
+        assert_eq!(BUDGET.pixels, 4 * 4096 * 4096);
+        assert_eq!(most_at_once(&[10; 4], 400), 400);
+        assert_eq!(most_at_once(&[10; 9], 400), 400);
+        // Too large for the budget: alone, not never.
+        assert_eq!(most_at_once(&[10, 30, 10, 30], 400), 900);
     }
 
     #[test]

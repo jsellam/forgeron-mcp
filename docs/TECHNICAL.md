@@ -181,7 +181,7 @@ paint_noise    {"object":"house","selector":{"group":"roof"},"base":"#8B3A3A","v
 render_texture {"object":"house"}
 ```
 
-Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the textures automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG, and the other maps below when the object asks for them. `export_glb` and `export_scene_glb` optimize these PNG files without loss: the same pixels in about a quarter fewer bytes, 8-bit RGB when a texture is opaque. Other agents can edit the object meanwhile, and the file holds the version of the response. The live preview does not optimize.
+Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the textures automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG, and the other maps below when the object asks for them. `export_glb` and `export_scene_glb` optimize these PNG files without loss: the same pixels in about a quarter fewer bytes, 8-bit RGB when a texture is opaque. Other agents can edit the object meanwhile, and the file holds the version of the response. When two exports write the same path, the one that started later stays on disk, whichever ends first; the other says so in its `warnings`. An object that shows nothing brings no material or texture into the file. The live preview does not optimize.
 
 **Materials.** By default an object has one color texture, with edges and shadows painted into it, on a matte material. `maps: "pbr"` makes it out of metal, varnish, stone or light instead, in either paint mode:
 

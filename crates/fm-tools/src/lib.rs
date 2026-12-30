@@ -35,6 +35,7 @@ pub mod activity;
 pub mod context;
 pub mod docs;
 pub mod engine;
+pub mod exports;
 pub mod guide;
 pub mod output;
 pub mod registry;
