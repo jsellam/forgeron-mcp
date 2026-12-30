@@ -346,6 +346,13 @@ impl SameUvs {
         }
     }
 
+    /// The faces that have the same UVs, set by set.
+    pub fn sets(&self) -> impl Iterator<Item = Vec<FaceId>> {
+        self.sets
+            .iter()
+            .map(|s| s.iter().map(|(f, _)| *f).collect())
+    }
+
     /// The faces whose image by `m` is another face with the same texels.
     pub fn shared(&self, m: Mat4) -> HashSet<FaceId> {
         let mut out = HashSet::new();

@@ -146,6 +146,16 @@ impl Placed<'_> {
         self.facing(n).map(|n| (xy, n))
     }
 
+    /// Whether its bounds touch these ones, in the drawing.
+    pub fn is_near(&self, lo: Vec2, hi: Vec2) -> bool {
+        lo.cmple(self.hi).all() && hi.cmpge(self.lo).all()
+    }
+
+    /// The longer side of its bounds, in the drawing.
+    pub fn size(&self) -> f32 {
+        (self.hi - self.lo).max_element()
+    }
+
     /// The local normal `n` in the drawing (not of unit length), `None` when its face is
     /// turned away.
     pub fn facing(&self, n: Vec3) -> Option<Vec3> {
@@ -171,7 +181,7 @@ impl Placed<'_> {
     }
 
     /// Coverage (0-1) of shape `i` at `p`, its clip shapes included.
-    fn coverage(&self, i: usize, p: Vec2, texel: f32) -> f32 {
+    pub fn coverage(&self, i: usize, p: Vec2, texel: f32) -> f32 {
         let s: &DecalShape = &self.decal.shapes[i];
         let w = s.softness.max(texel).max(1e-7);
         let q = self.at(i, p);

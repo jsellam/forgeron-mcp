@@ -10,9 +10,12 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ErrorCode, Mesh, ToolError, ToolResult};
 use fm_paint::DrawnPart;
+use fm_paint::hidden::Covered;
 use fm_paint::image::{ImageField, MAX_SMOOTH, SourcePixels, stored_png};
 use fm_paint::symmetry::{Line, is_symmetric, stale_images};
-use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, ImageMode, bounds};
+use fm_scene::decal::{
+    Decal, DecalFill, DecalGeom, DecalShape, ImageMode, bounds, free_image_name, is_image_name,
+};
 use fm_scene::paint::{BevelCurve, FinishOverride, Maps, Rgba, SurfaceOverride};
 use fm_scene::{NodeId, Object, validate_name};
 use glam::{Mat4, Vec2, Vec3};
@@ -263,7 +266,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, \
 brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. \
-Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too; `symmetric` completes one half of a drawing that lies across the plane of symmetry. \
+Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too, which a drawing made after the mirror tool needs: the two halves share their texels; `symmetric` completes one half of a drawing that lies across the plane of symmetry. \
 With maps=\"pbr\" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. \
 An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: \
 the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. \
@@ -1217,14 +1220,16 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         if o.state.paint.maps == Maps::Pbr {
             warnings.extend(sum_warning(o, &d, &from));
         }
-        if old.is_some() {
-            warnings.extend(stale_warning(o, id, &p.name, Some(&d)));
-        }
+        let stale = match old {
+            Some(_) => stale_images(o, mid, &p.name, Some(&d)),
+            None => Vec::new(),
+        };
         let decals = &mut o.state.paint.decals;
         match old {
             Some(i) => decals[i] = d.clone(),
             None => decals.push(d.clone()),
         }
+        warnings.extend(hidden_warnings(o, id, &p, &d, stale));
         // Of this drawing only: an object can have many.
         let mut fine = fm_paint::relief_issues(o).fine;
         let users = o.mesh_users(mid);
@@ -1267,16 +1272,139 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
     Ok(ToolOutput::json(Value::Object(m)))
 }
 
-/// Images that `mirror` or `join_nodes` made of the drawing `name` of `node`, which stay as they
-/// are when `new` replaces it (`None`: when it is removed). To call before that.
-fn stale_warning(o: &Object, node: NodeId, name: &str, new: Option<&Decal>) -> Option<String> {
-    let images = stale_images(o, o.node(node).mesh?, name, new);
-    let first = images.first()?;
-    let call = json!({"object": o.name, "node": o.node_name(node), "name": first});
+/// The `images` that `mirror` or `join_nodes` made of the former drawing `name` of `node` stay as
+/// they are when it is replaced or removed.
+/// `when` they can be removed: "" for now.
+fn stale_warning(
+    o: &Object,
+    node: NodeId,
+    name: &str,
+    images: &[String],
+    when: &str,
+) -> Option<String> {
+    let call = json!({"object": o.name, "node": o.node_name(node), "name": images.first()?});
     Some(format!(
-        "the mirror image of the former '{name}' is still there, and shows on both halves: '{}'. Remove it if it is not wanted: remove_decal {call}",
+        "the mirror image of the former '{name}' is still there: '{}'. Remove it{when} if it is not wanted: remove_decal {call}",
         images.join("', '")
     ))
+}
+
+/// What to say when the drawing `d` was just put on faces that are baked under others, as those
+/// of the first half are once a mesh is mirrored: it does not show, or only in part. With the
+/// argument that makes it show, when there is one. `stale` are the images of the drawing that it
+/// replaces: without them both halves would be blank, so they are to be drawn again.
+fn hidden_warnings(
+    o: &Object,
+    node: NodeId,
+    p: &PaintDecalParams,
+    d: &Decal,
+    stale: Vec<String>,
+) -> Vec<String> {
+    let covered = Covered::of(o, d.mesh).filter(|c| c.hides(&[d], &stale));
+    let Some(covered) = covered else {
+        return Vec::from_iter(stale_warning(o, node, &p.name, &stale, ""));
+    };
+    let shown = if covered.hides(&[d], &[]) {
+        "does not show, or only in part"
+    } else {
+        "only shows by its former image"
+    };
+    let mut why = format!(
+        "'{}' {shown}: it is on faces of node '{}' that share their texels with other faces, baked over them, where it is not drawn",
+        p.name,
+        o.node_name(node)
+    );
+    const AXES: [MirrorAxis; 3] = [MirrorAxis::X, MirrorAxis::Y, MirrorAxis::Z];
+    let with_copy = |a: MirrorAxis| Decal {
+        mirrored: Some(d.to_decal * a.across()),
+        ..d.clone()
+    };
+    let image = |d: &Decal, a: MirrorAxis| Decal {
+        to_decal: d.to_decal * a.across(),
+        mirrored: d.mirrored.map(|m| m * a.across()),
+        ..d.clone()
+    };
+    let shows = |d: &Decal, a: MirrorAxis| !covered.hides(&[d, &image(d, a)], &stale);
+    let mirror = |a: MirrorAxis| {
+        format!(
+            ". A drawing made after `mirror` needs the argument too: draw it again with {}",
+            json!({"mirror": a})
+        )
+    };
+    let free = p.mirror.is_none() && p.symmetric.is_none();
+    if let Some(a) = AXES
+        .into_iter()
+        .find(|a| free && !covered.hides(&[&with_copy(*a)], &stale))
+    {
+        let when = format!(", once '{}' is drawn again,", p.name);
+        let stale = stale_warning(o, node, &p.name, &stale, &when);
+        return std::iter::once(why + &mirror(a)).chain(stale).collect();
+    }
+    let mut second = AXES.into_iter().find(|a| shows(d, *a)).map(|a| (None, a));
+    if free && second.is_none() {
+        let pairs = AXES.into_iter().flat_map(|a| AXES.map(|b| (a, b)));
+        let mut pairs = pairs.filter(|(a, b)| a != b);
+        let found = pairs.find(|(a, b)| shows(&with_copy(*a), *b));
+        second = found.map(|(a, b)| (Some(a), b));
+    }
+    let mut others = stale.clone();
+    match second {
+        Some((first, across)) => {
+            let decals = &o.state.paint.decals;
+            let there = |n: &str| decals.iter().any(|x| x.mesh == d.mesh && x.name == n);
+            // One that is there holds the former drawing.
+            let mut known = decals
+                .iter()
+                .filter(|x| x.mesh == d.mesh && is_image_name(&p.name, &x.name));
+            let known = stale.first().or_else(|| known.next().map(|x| &x.name));
+            let name = known
+                .cloned()
+                .unwrap_or_else(|| free_image_name(&p.name, there));
+            others.retain(|n| *n != name);
+            if let Some(a) = first {
+                why += &mirror(a);
+                why += ", and then";
+            } else {
+                why += ". Draw it";
+            }
+            why += &format!(
+                " a second time, as '{name}', with the same arguments except {}",
+                json!({"name": name, "at": mirrored_place(o, node, d, across)})
+            );
+            if known.is_some() {
+                why += ": this replaces the former image";
+            }
+            let turned = d.to_decal.inverse() * MirrorAxis::X.across() * d.to_decal;
+            if !is_symmetric(o, d, turned) {
+                why +=
+                    ". For a mirror image, all the x of its shapes are negated, and their angles";
+            }
+        }
+        None => {
+            why += ". Mirror the drawing onto these faces (`mirror`, or a second drawing), or give the faces their own texels with unwrap";
+        }
+    }
+    if !others.is_empty() {
+        why += &format!(
+            ". The images of the former drawing are still there: draw them again too, at the mirrored places: '{}'",
+            others.join("', '")
+        );
+    }
+    vec![why]
+}
+
+/// The anchor, in the world, of the image of `d` across the local plane of its node square to
+/// `axis`.
+fn mirrored_place(o: &Object, node: NodeId, d: &Decal, axis: MirrorAxis) -> Value {
+    // From the drawing to the world, through its image in the node.
+    let m = o.world_matrix(node) * axis.across() * d.to_decal.inverse();
+    let v = |v: Vec3| v.to_array().map(|x| round(x, 1e5) + 0.0);
+    let (x, up) = (m.transform_vector3(Vec3::X), m.transform_vector3(Vec3::Y));
+    // The mirrored axes are left-handed.
+    let normal = up.cross(x).normalize_or_zero();
+    json!({
+        "point": v(m.transform_point3(Vec3::ZERO)), "normal": v(normal), "up": v(up.normalize_or_zero()),
+    })
 }
 
 fn list_decals(ctx: &ToolContext, p: ListDecalsParams) -> ToolResult<ToolOutput> {
@@ -1331,7 +1459,8 @@ fn remove_decal(ctx: &ToolContext, p: RemoveDecalParams) -> ToolResult<ToolOutpu
     let ((name, stale), version) = ctx.engine.mutate(ctx, &p.object, |o| {
         let id = o.resolve_node(p.node.as_deref())?;
         let mid = o.node(id).mesh;
-        let stale = stale_warning(o, id, &p.name, None);
+        let stale =
+            mid.and_then(|m| stale_warning(o, id, &p.name, &stale_images(o, m, &p.name, None), ""));
         let decals = &mut o.state.paint.decals;
         let before = decals.len();
         decals.retain(|d| !(Some(d.mesh) == mid && d.name == p.name));

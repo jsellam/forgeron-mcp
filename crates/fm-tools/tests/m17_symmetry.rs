@@ -1418,8 +1418,20 @@ fn an_image_that_is_left_behind_is_said() {
     for at in [(0.1, -0.05), (0.25, -0.3)] {
         let r = dent(&env, "d", at, json!({"mirror": "x"}));
         assert!(said(&r).contains("'d_mirror'"), "{r}");
-        assert!(said(&r).contains("remove_decal"), "{r}");
+        // Without it both halves would be blank.
+        assert!(!said(&r).contains("remove_decal"), "{r}");
         assert_eq!(names(&env), ["d", "d_mirror"]);
+        env.call("undo", json!({"object": "o"}));
+    }
+    // The other half is gone: only the image is left behind.
+    env.call("delete", json!({"object": "o", "faces": {"faces": "1"}}));
+    let r = dent(&env, "d", (0.1, -0.05), json!({"mirror": "x"}));
+    assert!(
+        said(&r).contains("remove_decal") && said(&r).contains("'d_mirror'"),
+        "{r}"
+    );
+    assert!(!said(&r).contains("texels"), "{r}");
+    for _ in 0..2 {
         env.call("undo", json!({"object": "o"}));
     }
     // The image itself is drawn again: nothing is left behind.
@@ -1437,4 +1449,230 @@ fn an_image_that_is_left_behind_is_said() {
         .call("remove_decal", json!({"object": "o", "name": "d_mirror"}))
         .json;
     assert!(r.get("warnings").is_none(), "{r}");
+}
+
+/// The warning about a drawing that is painted over, if there is one.
+fn hidden(r: &Value) -> Option<String> {
+    let list = r["warnings"].as_array().cloned().unwrap_or_default();
+    let mut list = list.iter().filter_map(Value::as_str);
+    list.find(|w| w.contains("share their texels"))
+        .map(String::from)
+}
+
+/// The arguments that a warning says to change.
+fn advised(w: &str) -> Vec<Value> {
+    let from = w.match_indices('{').map(|(i, _)| i);
+    let mut out = Vec::new();
+    let mut end = 0;
+    for i in from {
+        if i >= end {
+            let mut json = serde_json::Deserializer::from_str(&w[i..]).into_iter::<Value>();
+            if let Some(Ok(v)) = json.next() {
+                end = i + json.byte_offset();
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn is_drawn(env: &Env, x: f32, z: f32) -> bool {
+    read(env, |o| at(o, x, z).1[0]) < 60
+}
+
+const SPOT: &str = "#000000";
+
+/// Draw a black disc with these arguments, as advised, until nothing is hidden.
+fn follow(env: &Env, args: Value) -> usize {
+    let call = |a: &Value| draw(env, json!([disc(0.0, 0.0, 0.2, SPOT)]), a.clone());
+    let mut args = args;
+    let w = hidden(&call(&args)).expect("a warning");
+    let advice = advised(&w);
+    for change in &advice {
+        let changes = change.as_object().unwrap().clone();
+        args.as_object_mut().unwrap().extend(changes);
+        let r = call(&args);
+        if advice.last() == Some(change) {
+            assert_eq!(hidden(&r), None, "{r}");
+        }
+    }
+    advice.len()
+}
+
+fn spot(x: f32, z: f32) -> Value {
+    json!({"at": {"point": [x, 0, z], "normal": [0, 1, 0]}})
+}
+
+#[test]
+fn a_drawing_that_is_painted_over_says_so() {
+    // One plane: drawn again after `mirror`, then a new one.
+    let env = back_plate("over-one", "pbr");
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), spot(0.25, -0.2));
+    assert_eq!(hidden(&r), None);
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), spot(-0.2, -0.3));
+    assert!(!is_drawn(&env, -0.2, -0.3) && !is_drawn(&env, -0.2, 0.3));
+    let w = hidden(&r).unwrap();
+    assert!(w.contains(r#"{"mirror":"z"}"#), "{w}");
+    assert!(!r["warnings"].to_string().contains("remove_decal"), "{r}");
+    assert_eq!(follow(&env, spot(-0.2, -0.3)), 1);
+    assert!(is_drawn(&env, -0.2, -0.3) && is_drawn(&env, -0.2, 0.3));
+    let mut new = spot(0.3, -0.3);
+    new["name"] = json!("new");
+    assert_eq!(follow(&env, new), 1);
+    assert!(is_drawn(&env, 0.3, -0.3) && is_drawn(&env, 0.3, 0.3));
+    // On the half that is baked last it shows on both.
+    let mut last = spot(0.0, 0.3);
+    last["name"] = json!("last");
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), last);
+    assert_eq!(hidden(&r), None, "{r}");
+    assert!(is_drawn(&env, 0.0, -0.3) && is_drawn(&env, 0.0, 0.3));
+    // Across the plane, only the part on the first half is hidden.
+    let mut part = spot(0.0, -0.03);
+    part["name"] = json!("part");
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), part);
+    assert!(hidden(&r).is_some(), "{r}");
+}
+
+#[test]
+fn a_drawing_with_two_planes_says_which_second_one_to_make() {
+    let env = back_plate("over-two", "pbr");
+    let two = |x: f32, z: f32| {
+        let mut a = spot(x, z);
+        a["mirror"] = json!("x");
+        a
+    };
+    draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), two(0.35, -0.35));
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), two(0.15, -0.15));
+    let all = r["warnings"].to_string();
+    assert!(
+        !all.contains("remove_decal") && all.contains("'d_mirror'"),
+        "{r}"
+    );
+    let second = &advised(&hidden(&r).unwrap())[0];
+    assert_eq!(second["name"], "d_mirror");
+    assert_eq!(second["at"]["point"], json!([0.15, 0.0, 0.15]));
+    let places = |x: f32, z: f32| [(x, z), (x, -z), (-x, z), (-x, -z)];
+    assert!(
+        places(0.35, 0.35)
+            .iter()
+            .all(|(x, z)| is_drawn(&env, *x, *z))
+    );
+    assert_eq!(follow(&env, two(0.15, -0.15)), 1);
+    assert_eq!(names(&env), ["d", "d_mirror"]);
+    assert!(
+        places(0.15, 0.15)
+            .iter()
+            .all(|(x, z)| is_drawn(&env, *x, *z))
+    );
+    assert!(
+        places(0.35, 0.35)
+            .iter()
+            .all(|(x, z)| !is_drawn(&env, *x, *z))
+    );
+
+    // A drawing that is not the same from left to right: its points are turned round.
+    let mark = |s: f32| json!([{"polygon": {"points": [[0, 0], [0.1 * s, 0], [0.1 * s, 0.1]]}, "fill": SPOT}]);
+    let r = draw(&env, mark(1.0), two(0.15, -0.15));
+    let w = hidden(&r).unwrap();
+    assert!(w.contains("negated"), "{w}");
+    let mut second = two(0.15, -0.15);
+    let changes = advised(&w)[0].as_object().unwrap().clone();
+    second.as_object_mut().unwrap().extend(changes);
+    draw(&env, mark(-1.0), second);
+    assert!(
+        places(0.23, 0.17)
+            .iter()
+            .all(|(x, z)| is_drawn(&env, *x, *z))
+    );
+    assert!(
+        places(0.18, 0.23)
+            .iter()
+            .all(|(x, z)| !is_drawn(&env, *x, *z))
+    );
+
+    // Four quarters on the same texels: a new drawing needs both.
+    let env = half_plate("over-four", "pbr", true);
+    env.call("mirror", json!({"object": "o", "axis": "x"}));
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    assert_eq!(follow(&env, spot(-0.2, -0.3)), 2);
+    assert!(places(0.2, 0.3).iter().all(|(x, z)| is_drawn(&env, *x, *z)));
+}
+
+#[test]
+fn a_plane_that_no_axis_gives_is_left_to_the_reader() {
+    // Mirrored across a plane of the world that is not one of the node.
+    let env = back_plate("over-world", "pbr");
+    env.call(
+        "set_transform",
+        json!({"object": "o", "node": "o", "position": [0, 0, -0.5]}),
+    );
+    env.call(
+        "mirror",
+        json!({"object": "o", "axis": "z", "space": "world"}),
+    );
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), spot(0.2, -0.8));
+    let w = hidden(&r).unwrap();
+    assert!(w.contains("`mirror`") && w.contains("unwrap"), "{w}");
+    assert!(advised(&w).is_empty(), "{w}");
+}
+
+#[test]
+fn nothing_is_said_when_nothing_is_hidden() {
+    // Instances of one mesh.
+    let env = back_plate("shown-instance", "pbr");
+    instance(&env, [1.0, 1.0, -1.0]);
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), spot(0.25, -0.2));
+    assert_eq!(hidden(&r), None, "{r}");
+    // A copy over the first one, that the drawing reaches too.
+    let env = back_plate("shown-stacked", "pbr");
+    env.call(
+        "array",
+        json!({"object": "o", "count": 2, "offset": [0, 0.02, 0]}),
+    );
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), spot(0.25, -0.2));
+    assert_eq!(hidden(&r), None, "{r}");
+    // With its image: as its copy, as another decal, or symmetric.
+    let env = back_plate("shown-image", "pbr");
+    let mut both = spot(0.25, -0.2);
+    both["mirror"] = json!("x");
+    draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), both.clone());
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), both);
+    assert_eq!(r.get("warnings"), None, "{r}");
+    for (name, key) in [("copy", "mirror"), ("whole", "symmetric")] {
+        let mut a = spot(-0.2, if key == "mirror" { -0.2 } else { 0.0 });
+        a["name"] = json!(name);
+        a[key] = json!("z");
+        let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), a);
+        assert_eq!(hidden(&r), None, "{r}");
+    }
+}
+
+#[test]
+fn an_image_that_still_shows_the_drawing_is_not_to_be_removed() {
+    // Drawn again at the same place without its own copy: only the old image shows it.
+    let env = back_plate("over-kept", "pbr");
+    let mut two = spot(0.25, -0.2);
+    two["mirror"] = json!("x");
+    draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), two);
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    let r = draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), spot(0.25, -0.2));
+    let w = hidden(&r).expect("a warning");
+    assert!(w.contains("former image"), "{w}");
+    assert_eq!(advised(&w)[0], json!({"mirror": "z"}));
+    assert!(r["warnings"].to_string().contains("'d_mirror'"), "{r}");
+    let list = r["warnings"].as_array().unwrap();
+    let removal = list.iter().filter_map(Value::as_str);
+    for w in removal.filter(|w| w.contains("remove_decal")) {
+        assert!(w.contains("once 'd' is drawn again"), "{w}");
+    }
+    // Followed in that order, the drawing is on both halves.
+    let mut again = spot(0.25, -0.2);
+    again["mirror"] = json!("z");
+    draw(&env, json!([disc(0.0, 0.0, 0.2, SPOT)]), again);
+    env.call("remove_decal", json!({"object": "o", "name": "d_mirror"}));
+    assert!(is_drawn(&env, 0.25, -0.2) && is_drawn(&env, 0.25, 0.2));
+    assert!(!is_drawn(&env, -0.25, -0.2) && !is_drawn(&env, -0.25, 0.2));
 }
