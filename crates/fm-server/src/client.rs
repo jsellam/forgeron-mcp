@@ -10,6 +10,13 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// How long a daemon may take to start: a busy or slow machine needs more than a few seconds.
+const START_LIMIT: Duration = Duration::from_secs(60);
+/// How long the daemon of someone else may take to answer once ours has given up its place.
+const OTHER_LIMIT: Duration = Duration::from_secs(10);
+/// How long a daemon may take to save the scene and stop.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+
 /// An MCP client session with a daemon.
 pub type Session = RunningService<RoleClient, ()>;
 
@@ -61,7 +68,10 @@ fn keep_standard_streams() {
 }
 
 /// Start `forgeron-mcp daemon` for a project as a detached background process.
-pub fn spawn_daemon(project: &Path, idle_timeout: Option<&str>) -> std::io::Result<()> {
+pub fn spawn_daemon(
+    project: &Path,
+    idle_timeout: Option<&str>,
+) -> std::io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon").arg("--project").arg(project);
@@ -87,11 +97,11 @@ pub fn spawn_daemon(project: &Path, idle_timeout: Option<&str>) -> std::io::Resu
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         keep_standard_streams();
     }
-    cmd.spawn().map(|_| ())
+    cmd.spawn()
 }
 
 /// Find the project's daemon, starting it if needed (and `autostart`), and wait until it
-/// answers (10 s). A version mismatch is reported on stderr, not fixed silently.
+/// answers. A version mismatch is reported on stderr, not fixed silently.
 pub async fn ensure_daemon(
     paths: &Paths,
     autostart: bool,
@@ -114,14 +124,28 @@ run `forgeron-mcp daemon stop --project {}` to restart it with this version",
             paths.project.display()
         ));
     }
-    spawn_daemon(&paths.project, idle_timeout)
+    let mut daemon = spawn_daemon(&paths.project, idle_timeout)
         .map_err(|e| format!("cannot start the daemon: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut deadline = Instant::now() + START_LIMIT;
+    let mut ended = false;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(40)).await;
         if let Some((info, _)) = find_running(paths).await {
             return Ok(info);
         }
+        // Ours stops at once when another process owns the project: a daemon that is about to
+        // answer, or one that never will.
+        if !ended && matches!(daemon.try_wait(), Ok(Some(_))) {
+            ended = true;
+            deadline = Instant::now() + OTHER_LIMIT;
+        }
+    }
+    if !ended {
+        return Err(format!(
+            "the daemon did not start within {} s; see {}",
+            START_LIMIT.as_secs(),
+            paths.log().display()
+        ));
     }
     if let Err(DaemonError::AlreadyRunning) = lock_project(paths) {
         return Err(format!(
@@ -131,7 +155,7 @@ stop it, or run it without --standalone to share the project",
         ));
     }
     Err(format!(
-        "the daemon did not start within 10 s; see {}",
+        "the daemon stopped while it was starting; see {}",
         paths.log().display()
     ))
 }
@@ -157,7 +181,7 @@ pub async fn call_tool(s: &Session, name: &str, args: Value) -> Result<CallToolR
         .map_err(|e| format!("daemon call failed: {e}"))
 }
 
-/// Ask the daemon to shut down and wait until it is gone (10 s).
+/// Ask the daemon to shut down and wait until it is gone.
 pub async fn stop(paths: &Paths) -> Result<Option<DaemonInfo>, String> {
     let Some((info, _)) = find_running(paths).await else {
         return Ok(None);
@@ -168,12 +192,15 @@ pub async fn stop(paths: &Paths) -> Result<Option<DaemonInfo>, String> {
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STOP_LIMIT;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if health(&info).await.is_err() && !paths.info().exists() {
             return Ok(Some(info));
         }
     }
-    Err("the daemon did not stop within 10 s".into())
+    Err(format!(
+        "the daemon did not stop within {} s",
+        STOP_LIMIT.as_secs()
+    ))
 }
