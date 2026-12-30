@@ -20,12 +20,17 @@ impl Project {
         Project(dir.canonicalize().unwrap())
     }
     fn cli(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+        let t = Instant::now();
+        let out = Command::new(BIN)
             .args(args)
             .arg("--project")
             .arg(&self.0)
             .output()
-            .expect("run forgeron-mcp")
+            .expect("run forgeron-mcp");
+        // A daemon that holds the pipes of the command that started it keeps `output` waiting.
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(60), "{args:?} took {took:?}");
+        out
     }
     fn ok(&self, args: &[&str]) -> String {
         let o = self.cli(args);
@@ -109,7 +114,7 @@ fn cli_calls_share_one_daemon() {
     let r = p.json(&["render", "house", "--cell-size", "128"]);
     let saved = r["images_saved"][0].as_str().unwrap();
     assert!(
-        saved.ends_with(".forgeron-mcp/renders/house-render.png"),
+        Path::new(saved).ends_with(".forgeron-mcp/renders/house-render.png"),
         "{saved}"
     );
     let out = p.0.join("h.png");

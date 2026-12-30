@@ -42,6 +42,24 @@ pub async fn find_running(paths: &Paths) -> Option<(DaemonInfo, Value)> {
     Some((info, h))
 }
 
+/// Keep this process's standard streams out of the programs it starts. On Windows a child gets
+/// every inheritable handle, whatever its own streams are: the daemon would hold the pipe of the
+/// program that ran this command, which would then wait for the daemon to stop.
+#[cfg(windows)]
+fn keep_standard_streams() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: only changes a flag of a handle of this process; a missing one is an error
+        // that does not matter here.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 /// Start `forgeron-mcp daemon` for a project as a detached background process.
 pub fn spawn_daemon(project: &Path, idle_timeout: Option<&str>) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
@@ -67,6 +85,7 @@ pub fn spawn_daemon(project: &Path, idle_timeout: Option<&str>) -> std::io::Resu
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        keep_standard_streams();
     }
     cmd.spawn().map(|_| ())
 }
