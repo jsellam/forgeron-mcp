@@ -32,7 +32,7 @@ pub fn curve(c: BevelCurve, t: f32) -> f32 {
 
 /// The part (0-1) of its full height that a shape reaches at the distance `inside` its outline
 /// (negative outside). Without a bevel it is a step. One that goes down follows the same curve.
-fn rise(inside: f32, bevel: f32, c: BevelCurve) -> f32 {
+pub(crate) fn rise(inside: f32, bevel: f32, c: BevelCurve) -> f32 {
     if bevel > 0.0 {
         curve(c, inside / bevel)
     } else if inside >= 0.0 {

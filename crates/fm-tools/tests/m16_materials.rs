@@ -1848,6 +1848,177 @@ fn heights_that_add_up_by_accident_are_reported() {
     assert!(sums(json!([bar(across, -0.02), bar(up, -0.03)])).is_empty());
 }
 
+/// The warnings about shapes whose relief is lost in another of the same height.
+fn swallowed(r: &Value) -> Vec<String> {
+    let mut w = warnings(r);
+    w.retain(|w| w.contains("nothing to the relief"));
+    w
+}
+
+/// A disc of this diameter, height and bevel, in millimeters.
+fn ring(d: f64, height: f64, bevel: f64, curve: &str) -> Value {
+    json!({"ellipse": {"size": [d / 1e3, d / 1e3]}, "height": height / 1e3,
+           "bevel": bevel / 1e3, "bevel_curve": curve})
+}
+
+/// The height, in millimeters, this far to the right of the middle of the face `top`.
+fn height_at(env: &Env, top: u32, x: f32) -> f32 {
+    let height = |o: &Object| {
+        let (id, mesh) = o.state.meshes.iter().next().unwrap();
+        let points = mesh.face_points(mesh.face(top).unwrap());
+        let middle = points.iter().sum::<Vec3>() / points.len() as f32;
+        let field = fm_paint::relief::HeightField::new(o, *id);
+        field.at(top, middle + Vec3::X * x / 1e3).local * 1e3
+    };
+    env.engine.read("box", |o| Ok(height(o))).unwrap()
+}
+
+#[test]
+fn a_relief_that_is_swallowed_is_reported() {
+    let env = Env::new("m16-swallowed");
+    let top = decal_box(&env, "pbr");
+    // The ear cap of a helmet: the dome in the middle has the height of the second disc.
+    let cap = |dome: f64| {
+        json!([
+            ring(46.0, -0.9, 1.2, "smoothstep"),
+            ring(35.0, 2.6, 3.2, "circ_out"),
+            ring(26.0, -3.0, 1.2, "smoothstep"),
+            ring(20.0, 1.6, 1.6, "circ_out"),
+            ring(14.5, -1.6, 0.9, "smoothstep"),
+            ring(9.5, dome, 4.7, "circ_out"),
+        ])
+    };
+    let r = mark(&env, top, cap(2.6));
+    assert!((height_at(&env, top, 0.0) - height_at(&env, top, 4.5)).abs() < 1e-3);
+    let w = swallowed(&r);
+    assert_eq!(w.len(), 1, "{r}");
+    for part in ["shape 5", "shape 1", "`height`", "0.002626"] {
+        assert!(w[0].contains(part), "{part}: {w:?}");
+    }
+    // The advice brings the dome back.
+    let r = mark(&env, top, cap(2.626));
+    assert_eq!(swallowed(&r), [""; 0]);
+    let dome = height_at(&env, top, 0.0) - height_at(&env, top, 4.74);
+    assert!(dome > 2.0, "{dome}");
+}
+
+#[test]
+fn swallowed_shapes_share_one_warning() {
+    let env = Env::new("m16-swallowed-many");
+    let top = decal_box(&env, "pbr");
+    let mut plate = small_square(json!({"height": 0.01, "fill": "#808080"}));
+    plate["id"] = json!("plate");
+    let disc = |x: f64, with: Value| {
+        let mut s = json!({"ellipse": {"center": [x, 0], "size": [0.04, 0.04]}, "height": 0.01});
+        s.as_object_mut()
+            .unwrap()
+            .extend(with.as_object().unwrap().clone());
+        s
+    };
+    // Drawn before or after the plate, for its relief or for its color. Another height, another
+    // clip and no height at all are not concerned.
+    let shapes = json!([
+        disc(-0.1, json!({})),
+        plate,
+        disc(0.0, json!({"id": "inlay", "fill": "#FF0000"})),
+        disc(0.05, json!({"height": 0.012})),
+        disc(0.1, json!({"clip": "plate"})),
+        disc(0.1, json!({"height": 0, "fill": "#00FF00"})),
+        plate_again(),
+    ]);
+    let w = swallowed(&mark(&env, top, shapes));
+    assert_eq!(w.len(), 1, "{w:?}");
+    for part in [
+        "shape 0",
+        "'plate' (shape 1)",
+        "'inlay' (shape 2)",
+        "shape 6",
+    ] {
+        assert!(w[0].contains(part), "{part}: {w:?}");
+    }
+    for part in ["shape 3", "shape 4", "shape 5"] {
+        assert!(!w[0].contains(part), "{part}: {w:?}");
+    }
+    // Many are counted, not listed.
+    let many: Vec<Value> = std::iter::once(small_square(json!({"height": 0.01})))
+        .chain((0..20).map(|k| disc(-0.15 + k as f64 * 0.015, json!({}))))
+        .collect();
+    let w = swallowed(&mark(&env, top, json!(many)));
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("shape 1,") && w[0].contains("more"), "{w:?}");
+    assert!(w[0].len() < 700, "{w:?}");
+}
+
+/// The square of the plate once more, for its material.
+fn plate_again() -> Value {
+    small_square(json!({"height": 0.01, "metallic": 1}))
+}
+
+#[test]
+fn shapes_that_change_the_relief_are_not_reported() {
+    let env = Env::new("m16-not-swallowed");
+    let top = decal_box(&env, "pbr");
+    let draw = |with: Value, shapes: Value| {
+        let mut args = json!({"object": "box", "name": "mark", "at": {"face": top}});
+        let fields = args.as_object_mut().unwrap();
+        fields.insert("shapes".into(), shapes);
+        fields.extend(with.as_object().unwrap().clone());
+        env.call("paint_decal", args).json
+    };
+    let quiet = |with: Value, shapes: Value| {
+        let r = draw(with, shapes);
+        assert_eq!(swallowed(&r), [""; 0], "{r}");
+    };
+    let bar = |points: Value| json!({"stroke": {"points": points, "width": 0.05, "smooth": false}, "height": -0.01});
+    let block = |x: f64, w: f64| json!({"polygon": {"points": [[x, -0.1], [x + w, -0.1], [x + w, 0.1], [x, 0.1]]}, "height": -0.01});
+    // Strokes that cross, or continue one another.
+    quiet(
+        json!({}),
+        json!([
+            bar(json!([[-0.2, 0], [0.2, 0]])),
+            bar(json!([[0, -0.2], [0, 0.2]]))
+        ]),
+    );
+    quiet(
+        json!({}),
+        json!([
+            bar(json!([[-0.2, 0], [0, 0]])),
+            bar(json!([[0, 0], [0.2, 0.1]]))
+        ]),
+    );
+    // A groove made of blocks, side by side and overlapping.
+    quiet(
+        json!({}),
+        json!([block(-0.2, 0.2), block(0.0, 0.1), block(0.05, 0.15)]),
+    );
+    // A thin line that comes out of a block.
+    let mut line = bar(json!([[-0.3, 0], [0.1, 0]]));
+    line["stroke"]["width"] = json!(0.002);
+    quiet(json!({}), json!([block(-0.2, 0.4), line]));
+    // The copies of one shape, that overlap or not, and halves that are completed.
+    quiet(json!({"mirror": "x"}), json!([block(-0.05, 0.1)]));
+    quiet(json!({"mirror": "x"}), json!([block(0.05, 0.1)]));
+    quiet(
+        json!({"symmetric": "x"}),
+        json!([block(0.0, 0.1), bar(json!([[0, 0], [0.2, 0.15]]))]),
+    );
+    // One warning for a shape and the half that completes it.
+    let hole =
+        |x: f64| json!({"ellipse": {"center": [x, 0], "size": [0.04, 0.04]}, "height": -0.01});
+    let w = swallowed(&draw(
+        json!({"symmetric": "x"}),
+        json!([block(0.0, 0.2), hole(0.1)]),
+    ));
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].matches("shape 1").count(), 1, "{w:?}");
+    // Color maps show no height at all.
+    env.call(
+        "set_paint_mode",
+        json!({"object": "box", "mode": "texture", "maps": "color"}),
+    );
+    quiet(json!({}), json!([block(-0.1, 0.2), hole(0.0)]));
+}
+
 #[test]
 fn render_texture_shows_the_heights() {
     let env = Env::new("m16-height-channel");

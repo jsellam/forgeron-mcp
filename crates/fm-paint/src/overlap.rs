@@ -1,10 +1,11 @@
 //! Shapes of one drawing whose heights add up by accident: they overlap only in part, like two
-//! strokes that cross. A logo inside a plate adds up on purpose.
+//! strokes that cross. A logo inside a plate adds up on purpose. And shapes whose heights do not
+//! add up, since they are the same, and that are lost in one another.
 
 use crate::decal::{self, Placed};
 use crate::relief;
 use fm_scene::Object;
-use fm_scene::decal::{Decal, DecalGeom, ImageMode};
+use fm_scene::decal::{Decal, DecalGeom, DecalShape, ImageMode};
 use glam::Vec2;
 
 /// Overlaps, or parts that stick out, thinner than this share of the smaller shape do not
@@ -13,6 +14,8 @@ const HAIR: f32 = 0.02;
 /// Outline segments measured for one pair of shapes, then for a whole drawing.
 const PAIR_BUDGET: usize = 200_000;
 const BUDGET: usize = 4_000_000;
+/// Reliefs that differ by less than this share of their height are the same to the eye.
+const SAME: f32 = 0.02;
 
 /// The first two shapes of the drawing `d` of `o` with heights that are different but both up
 /// or both down, and that overlap without one being inside the other. The search is bounded:
@@ -37,6 +40,60 @@ pub fn accidental_sum(o: &Object, d: &Decal) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// The shapes of the drawing `d` of `o` that add nothing to its relief, each with one that
+/// covers it: others of the same height and clip shape rise as high wherever it does. Of equal
+/// shapes, the first one counts. The search is bounded, and what it cannot tell is left out.
+pub fn swallowed(o: &Object, d: &Decal) -> Vec<(usize, usize)> {
+    let alike = |a: usize, b: usize| {
+        let (a, b) = (&d.shapes[a], &d.shapes[b]);
+        (a.height, a.clip) == (b.height, b.clip)
+    };
+    let raised = |i: &usize| d.shapes[*i].height != 0.0 && !is_map(&d.shapes[*i].geom);
+    let raised: Vec<usize> = (0..d.shapes.len()).filter(raised).collect();
+    if !raised
+        .iter()
+        .any(|a| raised.iter().any(|b| a < b && alike(*a, *b)))
+    {
+        return Vec::new();
+    }
+    let placed: Vec<Placed> = decal::placements(o, d).collect();
+    let places: Vec<Vec<Shape>> = placed
+        .iter()
+        .map(|p| (0..d.shapes.len()).map(|i| Shape::new(p, i)).collect())
+        .collect();
+    let mut left = raised.clone();
+    let mut out = Vec::new();
+    let mut budget = BUDGET;
+    for &i in raised.iter().rev() {
+        let others: Vec<usize> = left
+            .iter()
+            .copied()
+            .filter(|k| *k != i && alike(i, *k))
+            .collect();
+        // The mirrored copy is the same drawing, unless some shapes keep their side.
+        let same = others.iter().chain([&i]).all(|k| places[0][*k].flips());
+        let places = &places[..if same { 1 } else { places.len() }];
+        let mut over = None;
+        let lost = places.iter().all(|shapes| {
+            let others = others.iter().map(|k| &shapes[*k]).collect();
+            let found = shapes[i].lost_in(others, &mut budget);
+            over = over.or(found);
+            found.is_some()
+        });
+        if let Some(over) = over.filter(|_| lost) {
+            left.retain(|k| *k != i);
+            out.push((i, over));
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Whether it is a height map, whose relief is its own.
+fn is_map(g: &DecalGeom) -> bool {
+    matches!(g, DecalGeom::Image { mode, .. } if *mode == ImageMode::Height)
 }
 
 /// A shape inside its clip shapes, in the plane of the drawing.
@@ -87,11 +144,10 @@ impl<'a> Shape<'a> {
     fn adds_up_with(&self, other: &Shape) -> bool {
         let shape = |s: &Shape| &self.placed.decal.shapes[s.index];
         let (a, b) = (shape(self), shape(other));
-        let map = |g: &DecalGeom| matches!(g, DecalGeom::Image { mode, .. } if *mode == ImageMode::Height);
         a.height != b.height
             && a.height * b.height > 0.0
-            && !map(&a.geom)
-            && !map(&b.geom)
+            && !is_map(&a.geom)
+            && !is_map(&b.geom)
             && !self.chain.contains(&other.index)
             && !other.chain.contains(&self.index)
     }
@@ -103,6 +159,108 @@ impl<'a> Shape<'a> {
             None => relief::distance(&self.placed.decal.shapes[k].geom, p),
         });
         d.fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    fn shape(&self) -> &DecalShape {
+        &self.placed.decal.shapes[self.index]
+    }
+
+    /// Whether it is flipped in the mirrored copy of the drawing, with its clip shapes.
+    fn flips(&self) -> bool {
+        let shapes = &self.placed.decal.shapes;
+        self.chain.iter().all(|k| shapes[*k].flip)
+    }
+
+    /// The part (0-1) of its height that it reaches this far inside its outline.
+    fn rise(&self, inside: f32) -> f32 {
+        let s = self.shape();
+        relief::rise(
+            inside,
+            relief::bevel_width(s.bevel, s.height),
+            s.bevel_curve,
+        )
+    }
+
+    /// Whether it rises as fast as `other`, from the outline inward.
+    fn is_as_steep_as(&self, other: &Shape) -> bool {
+        let (a, b) = (self.shape(), other.shape());
+        let end = relief::bevel_width(b.bevel, b.height);
+        // Close to one another near the outline, where some curves are vertical.
+        let steps = (0..=64).map(|k| (k as f32 / 64.0).powi(2) * end);
+        (a.bevel, a.bevel_curve) == (b.bevel, b.bevel_curve)
+            || steps
+                .into_iter()
+                .all(|x| other.rise(x) <= self.rise(x) + SAME)
+    }
+
+    /// The one of `others`, of the same height and clip shapes, that covers the most of this
+    /// shape, if together they rise as high as it does everywhere. `None` when they do not, or
+    /// when the search ends before that is known.
+    fn lost_in(&self, mut others: Vec<&Shape>, budget: &mut usize) -> Option<usize> {
+        let (lo, hi) = (self.lo, self.hi);
+        if !lo.cmplt(hi).all() || !(hi - lo).is_finite() {
+            return None;
+        }
+        others.retain(|s| s.lo.cmplt(hi).all() && s.hi.cmpgt(lo).all());
+        // The largest are the most likely to cover it at once.
+        others.sort_by(|a, b| {
+            (b.hi - b.lo)
+                .element_product()
+                .total_cmp(&(a.hi - a.lo).element_product())
+        });
+        let mut others: Vec<(&Shape, bool, f32)> = others
+            .into_iter()
+            .map(|s| (s, s.is_as_steep_as(self), 0.0))
+            .collect();
+        let same = |s: &Shape| {
+            (&s.shape().geom, s.shape().flip) == (&self.shape().geom, self.shape().flip)
+        };
+        if let Some((s, ..)) = others.iter().find(|(s, steep, _)| *steep && same(s)) {
+            return Some(s.index);
+        }
+        let mut left = PAIR_BUDGET.min(*budget);
+        let mut spend = |cost: usize| {
+            left = left.checked_sub(cost)?;
+            *budget -= cost;
+            Some(())
+        };
+        let mut cells = std::collections::VecDeque::from([((lo + hi) * 0.5, (hi - lo) * 0.5)]);
+        while let Some((center, half)) = cells.pop_front() {
+            spend(self.cost)?;
+            // Distances: none changes by more than `far` in the cell.
+            let (inside, far) = (-self.distance(center), half.length());
+            let most = self.rise(inside + far);
+            if most <= SAME {
+                continue;
+            }
+            let (mut high, mut within, mut covered) = (0.0f32, false, false);
+            for (s, steep, area) in &mut others {
+                spend(s.cost)?;
+                let other = -s.distance(center);
+                if s.rise(other - far) >= most - SAME {
+                    *area += half.element_product();
+                    covered = true;
+                    break;
+                }
+                high = high.max(s.rise(other));
+                within |= *steep && other >= inside - self.hair * 0.01;
+            }
+            if covered {
+                continue;
+            }
+            if self.rise(inside) > high + SAME {
+                return None;
+            }
+            if far > self.hair * 0.5 {
+                cells.extend(quarters(center, half));
+            } else if !within {
+                // Next to an outline that both share, a cell never tells. There the distances
+                // do: what is inside another shape is nowhere farther from its outline.
+                return None;
+            }
+        }
+        let most = others.iter().max_by(|a, b| a.2.total_cmp(&b.2));
+        most.filter(|(.., area)| *area > 0.0).map(|(s, ..)| s.index)
     }
 
     /// Whether the two overlap, and each has a part out of the other.
@@ -147,25 +305,24 @@ fn below(
         }
         // Cells far smaller than the limit would only follow an outline without end.
         if v - half.length() < limit && half.length() > limit.abs() * 0.25 {
-            let half = half * 0.5;
-            for at in [
-                half,
-                -half,
-                Vec2::new(half.x, -half.y),
-                Vec2::new(-half.x, half.y),
-            ] {
-                cells.push_back((center + at, half));
-            }
+            cells.extend(quarters(center, half));
         }
     }
     false
+}
+
+/// A cell, given by its center and half its size, cut in four.
+fn quarters(center: Vec2, half: Vec2) -> [(Vec2, Vec2); 4] {
+    let half = half * 0.5;
+    let turned = Vec2::new(half.x, -half.y);
+    [half, -half, turned, -turned].map(|at| (center + at, half))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::cube;
-    use fm_scene::decal::DecalShape;
+    use fm_scene::paint::BevelCurve;
     use glam::{Mat4, Vec3};
 
     fn shape(geom: DecalGeom, height: f32) -> DecalShape {
@@ -200,8 +357,21 @@ mod tests {
     }
 
     fn found(shapes: Vec<DecalShape>) -> Option<(usize, usize)> {
-        let o = cube();
-        let d = Decal {
+        accidental_sum(&cube(), &drawing(shapes))
+    }
+
+    fn lost(shapes: Vec<DecalShape>) -> Vec<(usize, usize)> {
+        swallowed(&cube(), &drawing(shapes))
+    }
+
+    fn square(x: f32, y: f32, side: f32, height: f32) -> DecalShape {
+        let points = [[x, y], [x + side, y], [x + side, y + side], [x, y + side]];
+        let points = points.map(Vec2::from).to_vec();
+        shape(DecalGeom::Polygon { points }, height)
+    }
+
+    fn drawing(shapes: Vec<DecalShape>) -> Decal {
+        Decal {
             name: "d".into(),
             mesh: 0,
             to_decal: Mat4::from_translation(-Vec3::Z),
@@ -209,8 +379,7 @@ mod tests {
             depth: 0.1,
             max_angle: 80.0,
             shapes,
-        };
-        accidental_sum(&o, &d)
+        }
     }
 
     #[test]
@@ -267,6 +436,113 @@ mod tests {
             found(vec![disc(0.0, 0.05, 0.0), wide, plate(&square, 0.002)]),
             None
         );
+    }
+
+    #[test]
+    fn a_shape_without_effect_is_found() {
+        let plate = || square(0.0, 0.0, 0.2, 0.002);
+        let inside = || square(0.05, 0.05, 0.1, 0.002);
+        assert_eq!(lost(vec![plate(), inside()]), [(1, 0)]);
+        assert_eq!(lost(vec![inside(), plate()]), [(0, 1)]);
+        // Of equal shapes, one counts.
+        assert_eq!(lost(vec![plate(), plate(), plate()]), [(1, 0), (2, 0)]);
+        // On the border of the plate, and in two blocks that meet.
+        assert_eq!(lost(vec![plate(), square(0.0, 0.05, 0.1, 0.002)]), [(1, 0)]);
+        let blocks = vec![
+            plate(),
+            square(0.18, 0.0, 0.2, 0.002),
+            square(0.1, 0.05, 0.1, 0.002),
+        ];
+        assert_eq!(lost(blocks).iter().map(|l| l.0).collect::<Vec<_>>(), [2]);
+        // The same outline with nearly the same bevel, and with another one.
+        let with = |bevel: f32, bevel_curve| DecalShape {
+            bevel,
+            bevel_curve,
+            ..plate()
+        };
+        assert_eq!(
+            lost(vec![plate(), with(0.00101, BevelCurve::Smoothstep)]),
+            [(1, 0)]
+        );
+        assert_eq!(
+            lost(vec![plate(), with(0.005, BevelCurve::Smoothstep)]),
+            [(1, 0)]
+        );
+        assert_eq!(
+            lost(vec![with(0.005, BevelCurve::Smoothstep), plate()]),
+            [(0, 1)]
+        );
+        assert_eq!(lost(vec![plate(), with(0.003, BevelCurve::CircOut)]), []);
+    }
+
+    #[test]
+    fn a_shape_that_comes_out_is_not_lost() {
+        let plate = || square(0.0, 0.0, 0.2, 0.002);
+        // Another height, down, flat, or beside it.
+        for h in [0.0021, -0.002, 0.0] {
+            assert_eq!(lost(vec![plate(), square(0.05, 0.05, 0.1, h)]), []);
+        }
+        assert_eq!(lost(vec![plate(), square(0.2, 0.0, 0.2, 0.002)]), []);
+        // By a little, by a thin line, and by a thin part of a large polygon.
+        assert_eq!(lost(vec![plate(), square(0.105, 0.05, 0.1, 0.002)]), []);
+        let hair = line([0.1, 0.1], [0.23, 0.1], 0.001, 0.002);
+        assert_eq!(lost(vec![plate(), hair]), []);
+        let points = [
+            [0.05, 0.05],
+            [0.15, 0.05],
+            [0.15, 0.099],
+            [0.3, 0.1],
+            [0.15, 0.101],
+            [0.15, 0.15],
+        ];
+        let points = points.map(Vec2::from).to_vec();
+        assert_eq!(
+            lost(vec![plate(), shape(DecalGeom::Polygon { points }, 0.002)]),
+            []
+        );
+        // Where the plate still rises, it is higher.
+        let mut slow = plate();
+        slow.bevel = 0.1;
+        assert_eq!(lost(vec![slow, square(0.05, 0.05, 0.1, 0.002)]), []);
+        // Cut by another shape, and cut to nothing.
+        let mut cut = square(0.05, 0.05, 0.1, 0.002);
+        cut.clip = Some(0);
+        assert_eq!(lost(vec![disc(0.1, 0.05, 0.0), plate(), cut.clone()]), []);
+        assert_eq!(lost(vec![disc(5.0, 0.05, 0.0), plate(), cut]), []);
+    }
+
+    #[test]
+    fn a_shape_that_keeps_its_side_can_come_out_in_the_copy() {
+        // On the plate in the drawing, and beside it in the copy.
+        let mut mark = disc(0.1, 0.02, 0.002);
+        let plate = square(0.0, -0.1, 0.2, 0.002);
+        let on_both = |mark: &DecalShape| {
+            let mut d = drawing(vec![plate.clone(), mark.clone()]);
+            d.mirrored = Some(d.to_decal * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)));
+            swallowed(&cube(), &d)
+        };
+        assert_eq!(on_both(&mark), [(1, 0)]);
+        mark.flip = false;
+        assert_eq!(on_both(&mark), []);
+    }
+
+    #[test]
+    fn the_search_for_lost_shapes_is_bounded() {
+        // As below, of one height: each is in the next one, on nearly the same outline.
+        let ring = |k: usize| {
+            let r = 0.1 + k as f32 * 1e-6;
+            let turn = |i: usize| Vec2::from_angle(i as f32 / 1024.0 * std::f32::consts::TAU) * r;
+            let points = (0..1024).map(turn).collect();
+            shape(DecalGeom::Polygon { points }, 0.001)
+        };
+        let shapes: Vec<_> = (0..64).map(ring).collect();
+        let start = std::time::Instant::now();
+        lost(shapes);
+        assert!(start.elapsed().as_secs_f32() < 3.0, "{:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let discs = (0..64).map(|k| disc(0.0, 0.1 - k as f32 * 1e-3, 0.002));
+        assert_eq!(lost(discs.collect()).len(), 63);
+        assert!(start.elapsed().as_secs_f32() < 0.5, "{:?}", start.elapsed());
     }
 
     #[test]

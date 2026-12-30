@@ -1073,10 +1073,7 @@ fn describe_images(
 fn sum_warning(o: &Object, d: &Decal, from: &[usize]) -> Option<String> {
     let (a, b) = fm_paint::accidental_sum(o, d)?;
     let shape = |i: usize| &d.shapes[i];
-    let name = |i: usize| match &shape(i).id {
-        Some(id) => format!("'{id}' (shape {})", from[i]),
-        None => format!("shape {}", from[i]),
-    };
+    let name = |i: usize| shape_name(d, from, i);
     Some(format!(
         "{} and {} overlap in part and have different heights ({} and {} m), which add up where they overlap: with the same `height` (and `clip`) they merge",
         name(a),
@@ -1084,6 +1081,51 @@ fn sum_warning(o: &Object, d: &Decal, from: &[usize]) -> Option<String> {
         shape(a).height,
         shape(b).height
     ))
+}
+
+/// The warning for shapes whose relief is lost in others of the same height, as a dome on a plate.
+/// `from`: the shape of the call that each one comes from.
+fn swallowed_warning(o: &Object, d: &Decal, from: &[usize]) -> Option<String> {
+    let lost = fm_paint::swallowed(o, d);
+    let is_lost = |i: usize| lost.iter().any(|(k, _)| *k == i);
+    let mut said: Vec<(usize, usize)> = Vec::new();
+    for &(i, over) in &lost {
+        // `symmetric` makes two shapes of one: it only counts when both are lost.
+        let mut all = (0..from.len()).filter(|k| from[*k] == from[i]);
+        if all.all(is_lost) && !said.iter().any(|(k, _)| from[*k] == from[i]) {
+            said.push((i, over));
+        }
+    }
+    let height = d.shapes[said.first()?.0].height;
+    // Another one, that no shape has, and in the range.
+    let step = if height.abs() > 0.5 { 0.99 } else { 1.01 };
+    let steps = (1..=d.shapes.len() as i32 + 1).map(|k| height as f64 * f64::powi(step, k));
+    let mut steps = steps.map(|h| format!("{h:.3e}").parse::<f64>().unwrap_or(h));
+    let free = steps.find(|h| !d.shapes.iter().any(|s| s.height == *h as f32))?;
+    const LISTED: usize = 4;
+    let list = said.iter().take(LISTED);
+    let list = list.map(|(i, over)| {
+        format!(
+            "{}, covered by {}",
+            shape_name(d, from, *i),
+            shape_name(d, from, *over)
+        )
+    });
+    let mut list = list.collect::<Vec<_>>().join("; ");
+    if said.len() > LISTED {
+        list += &format!(", and {} more", said.len() - LISTED);
+    }
+    Some(format!(
+        "some shapes add nothing to the relief: {list}. Shapes with the same `height` (and `clip`) merge, and the others are as high there already. If they are there for their color or material, or if the flat look is wanted, nothing is wrong. To make one stand out on top, give it a slightly different `height`, such as {free}: different heights add up"
+    ))
+}
+
+/// How a warning names shape `i` of a drawing.
+fn shape_name(d: &Decal, from: &[usize], i: usize) -> String {
+    match &d.shapes[i].id {
+        Some(id) => format!("'{id}' (shape {})", from[i]),
+        None => format!("shape {}", from[i]),
+    }
 }
 
 /// What the shapes of a drawing set.
@@ -1219,6 +1261,7 @@ fn paint_decal(ctx: &ToolContext, p: PaintDecalParams) -> ToolResult<ToolOutput>
         warnings.extend(describe_images(o, &d, &from, &mut out));
         if o.state.paint.maps == Maps::Pbr {
             warnings.extend(sum_warning(o, &d, &from));
+            warnings.extend(swallowed_warning(o, &d, &from));
         }
         let stale = match old {
             Some(_) => stale_images(o, mid, &p.name, Some(&d)),

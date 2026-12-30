@@ -447,7 +447,8 @@ Model anything that changes the silhouette or casts a visible shadow.
 - Heights add up: a plate drawn over planks still shows their joints. Give the plate its own faces or geometry, or
   paint those faces with a plain color first. Within one drawing, shapes with the same `height` (and the same `clip`)
   merge like their colors, whatever their bevels: give one height to all the strokes and blocks of a groove, and never
-  split it over two drawings. Different heights add up, which is what a logo on a raised plate needs.
+  split it over two drawings. Different heights add up, which is what a logo on a raised plate needs: stack a dome on a
+  plate with a different `height`, if only slightly, or it is lost in the plate.
 - Put UV seams on hard edges (`mark_seams`), never across a smooth surface with relief.
 - Follow the `warnings`: a line or joint needs 3 texels, a bevel 2.
 - Before painting relief, give parts their size with the dimensions of `create_box` and the like or with `scale` on

@@ -34,7 +34,7 @@ pub use generators::fbm;
 pub use issues::{DrawnPart, FineRelief, ReliefIssues, fine_relief_on, is_uneven, relief_issues};
 pub use maps::{bake_with_stats, baked, baked_maps, channel_texture, height_texture};
 pub use material::Surface;
-pub use overlap::accidental_sum;
+pub use overlap::{accidental_sum, swallowed};
 
 /// Encode an RGBA texture as PNG.
 pub fn encode_png(t: &Texture) -> Vec<u8> {
