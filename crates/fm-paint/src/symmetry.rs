@@ -6,7 +6,7 @@ use crate::decal::{self, Placed};
 use crate::image::ImageField;
 use crate::issues::overlap;
 use fm_core::{FaceId, Mesh, ToolError, ToolResult};
-use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
+use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, free_image_name};
 use fm_scene::{MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -437,10 +437,19 @@ pub fn mirror_drawings(
             continue;
         }
         let placed: Vec<Placed> = decal::placements(o, d).collect();
+        // Those of the drawing, in this decal or in the others that hold its images.
+        let groups = decal::drawings(o, mesh);
+        let mut group = groups.iter().filter(|g| g.iter().any(|x| x.name == d.name));
+        let places: Vec<Mat4> = group
+            .next()
+            .into_iter()
+            .flatten()
+            .flat_map(|x| [Some(x.to_decal), x.mirrored])
+            .flatten()
+            .collect();
         let is_there = |a: &Placed| {
             let image = a.to_decal * m;
-            is_symmetric_at(o, d, a.to_decal, m)
-                || placed.iter().any(|b| same_place(d, b.to_decal, image))
+            is_symmetric_at(o, d, a.to_decal, m) || places.iter().any(|b| same_place(d, *b, image))
         };
         let shown = |p: &&Placed| reaches(p, &faces, originals, 0.0);
         if !placed.iter().any(|p| shown(&p)) {
@@ -509,87 +518,110 @@ pub fn mirror_drawings(
 /// What [`pair_drawings`] did, by names of drawings.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PairedDrawings {
-    /// They hold the image of another now.
-    pub mirrored: Vec<String>,
+    /// They have an image that they did not have: as their mirrored copy, or in the decal of
+    /// this name.
+    pub mirrored: Vec<(String, Option<String>)>,
     /// New ones that a symmetric drawing did not need.
     pub removed: Vec<String>,
     /// Their mirrored copy had shapes that were not flipped, and now are.
     pub flipped: Vec<String>,
 }
 
-/// After a mesh got a mirrored copy of its own half, drawings included (the `old` ones are those
-/// it had): a new drawing that is the mirror image of another one becomes its mirrored copy, or
-/// goes when it is there already. Apart, their heights and their opacity would add up where
-/// they meet. One that needs two decals for its four images gets the new one right after it,
-/// under what is over it.
-pub fn pair_drawings(o: &mut Object, mesh: MeshId, old: &BTreeSet<String>) -> PairedDrawings {
+/// A decal while [`pair_drawings`] works.
+struct Joined {
+    d: Decal,
+    /// Where it comes from: 0 for the mesh itself, then the joined nodes. `None` when it is on
+    /// another mesh.
+    from: Option<usize>,
+    /// The joined nodes that gave it a partner.
+    partners: Vec<usize>,
+}
+
+/// After nodes were joined into `mesh`, with their drawings (`joined`: for each node, the
+/// transform from `mesh` to its space, and the names of its drawings): when one node is the
+/// mirror image of another, its drawings are the images of the drawings of the other. Such a
+/// one becomes the mirrored copy of its original, or goes when it is there already. Apart,
+/// their heights and their opacity would add up where they meet. When the original has a copy
+/// across another plane, the new one goes right after it, under what is over it, with the name
+/// that says so.
+pub fn pair_drawings(
+    o: &mut Object,
+    mesh: MeshId,
+    joined: &[(Mat4, Vec<String>)],
+) -> PairedDrawings {
     let mut out = PairedDrawings::default();
+    let source = |d: &Decal| {
+        let k = joined.iter().position(|(_, names)| names.contains(&d.name));
+        (d.mesh == mesh).then_some(k.map_or(0, |k| k + 1))
+    };
+    let to_source = |k: usize| k.checked_sub(1).map_or(Mat4::IDENTITY, |k| joined[k].0);
+    let decals = o.state.paint.decals.iter();
+    let mut all: Vec<Joined> = decals
+        .map(|d| Joined {
+            d: d.clone(),
+            from: source(d),
+            partners: Vec::new(),
+        })
+        .collect();
     let mut k = 0;
-    while k < o.state.paint.decals.len() {
-        let new = &o.state.paint.decals[k];
-        let is_new = new.mesh == mesh && !old.contains(&new.name);
-        let of = o.state.paint.decals[..k].iter().position(|d| {
-            is_new
-                && d.mesh == mesh
-                && d.mirrored.is_some() == new.mirrored.is_some()
-                && is_image(d, new)
+    while k < all.len() {
+        let new = &all[k];
+        // Its original, and the reflection between their nodes. Not any drawing that looks the
+        // same, nor one that has its partner in this node.
+        let of = new.from.filter(|n| *n > 0).and_then(|n| {
+            all[..k].iter().enumerate().find_map(|(i, x)| {
+                let from = x.from.filter(|f| *f != n && !x.partners.contains(&n))?;
+                let m = to_source(from).inverse() * to_source(n);
+                let is_original =
+                    is_image(&x.d, &new.d) && same_place(&x.d, x.d.to_decal * m, new.d.to_decal);
+                is_original.then_some((i, n, m))
+            })
         });
-        let Some(i) = of else {
+        let Some((i, n, m)) = of else {
             k += 1;
             continue;
         };
-        let d = &o.state.paint.decals[i];
-        let m = d.to_decal.inverse() * new.to_decal;
-        // Two drawings are needed for four images, but not for the same two.
-        let is_there = |n: Mat4| {
-            let places = [Some(d.to_decal), d.mirrored];
-            let mut places = places.into_iter().flatten();
-            places.any(|p| same_place(d, p, n)) || is_symmetric_at(o, d, n, m)
+        let mut new = all.remove(k);
+        all[i].partners.push(n);
+        let d = &all[i].d;
+        let is_there = |p: Mat4| {
+            let mut places = [Some(d.to_decal), d.mirrored].into_iter().flatten();
+            places.any(|q| same_place(d, q, p)) || is_symmetric_at(o, d, p, m)
         };
-        if let Some(b) = new.mirrored
-            && !(is_there(new.to_decal) && is_there(b))
-        {
-            let new = o.state.paint.decals.remove(k);
-            o.state.paint.decals.insert(i + 1, new);
-            k += 1;
-            continue;
-        }
-        let new = new.clone();
+        let mut places = [Some(new.d.to_decal), new.d.mirrored].into_iter().flatten();
         let whole = is_symmetric(o, d, m);
-        let d = &mut o.state.paint.decals[i];
-        if whole {
-            out.removed.push(new.name);
+        if !places.all(is_there) && (d.mirrored.is_some() || new.d.mirrored.is_some()) {
+            // Two decals for four images.
+            let taken = |n: &str| {
+                let mut names = all.iter().filter(|x| x.d.mesh == mesh);
+                names.any(|x| x.d.name == n)
+            };
+            new.d.name = free_image_name(&d.name, taken);
+            out.mirrored
+                .push((d.name.clone(), Some(new.d.name.clone())));
+            all.insert(i + 1, new);
+            k += 1;
+        } else if whole {
+            out.removed.push(new.d.name);
         } else {
+            let d = &mut all[i].d;
             // The two halves show the same texels.
             if d.mirrored.is_some() && d.shapes.iter().any(|s| !s.flip) {
                 out.flipped.push(d.name.clone());
             }
             d.shapes.iter_mut().for_each(|s| s.flip = true);
-            d.mirrored = d.mirrored.or(Some(new.to_decal));
-            out.mirrored.push(d.name.clone());
+            d.mirrored = d.mirrored.or(Some(new.d.to_decal));
+            out.mirrored.push((d.name.clone(), None));
         }
-        o.state.paint.decals.remove(k);
     }
+    o.state.paint.decals = all.into_iter().map(|x| x.d).collect();
     out
 }
 
-/// `<name>_mirror`, or the next name that is free on the mesh. Names have at most 64 characters.
+/// A name for the decal that holds more images of the drawing `name`, free on the mesh.
 fn free_name(o: &Object, mesh: MeshId, name: &str) -> String {
-    let names = |n: usize| {
-        let end = if n < 2 {
-            "_mirror".to_string()
-        } else {
-            format!("_mirror_{n}")
-        };
-        // Names are ASCII.
-        format!("{}{end}", &name[..name.len().min(64 - end.len())])
-    };
-    let taken = |n: &String| {
-        let mut decals = o.state.paint.decals.iter();
-        decals.any(|d| d.mesh == mesh && d.name == *n)
-    };
-    (1..)
-        .map(names)
-        .find(|n| !taken(n))
-        .expect("names without end")
+    let decals = &o.state.paint.decals;
+    free_image_name(name, |n| {
+        decals.iter().any(|d| d.mesh == mesh && d.name == n)
+    })
 }

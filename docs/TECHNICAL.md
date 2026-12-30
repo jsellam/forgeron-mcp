@@ -207,7 +207,7 @@ Occlusion gathers ray-cast AO times `ao.strength`, creases, and the cavities of 
 
 **Border of the islands.** The color of each UV island is spread over `padding_px` texels around it, for the smaller copies of the texture that viewers show from afar. With `maps: "pbr"` the default is max(4, resolution / 256): 4 up to 1024, 8 at 2048, 16 at 4096.
 
-**Mirrored meshes.** `mirror` gives the new faces the UVs of the old ones, so both halves show the same texels. The drawings that reach the mirrored faces get their mirror image, unless they have it or are symmetric. Where a face shares its texels with its mirror image, each shape of a drawing is painted once, with the largest coverage of its images, so that nothing is painted twice at the plane. The images that a second plane makes are in another drawing, `<name>_mirror`, right after the first: both are baked as one.
+**Mirrored meshes.** `mirror` gives the new faces the UVs of the old ones, so both halves show the same texels. The drawings that reach the mirrored faces get their mirror image, unless they have it or are symmetric. Where a face shares its texels with its mirror image, each shape of a drawing is painted once, with the largest coverage of its images, so that nothing is painted twice at the plane. The images that a second plane makes are in another drawing, `<name>_mirror`, right after the first: both are baked as one, as long as the first is not drawn again with other shapes or removed.
 
 **Relief.** `render` lights an object with its normal map as glTF viewers do, so an engraving or a rivet can be checked without opening the file. It also shows what those viewers get wrong. The tools say so in `warnings`, with `maps: "pbr"` only:
 

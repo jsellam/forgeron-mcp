@@ -1,6 +1,6 @@
 //! Objects and nodes (§4.1).
 
-use crate::decal::{DecalGeom, DecalImage};
+use crate::decal::{DecalGeom, DecalImage, free_image_name, is_image_name};
 use crate::history::History;
 use crate::paint::PaintData;
 use fm_core::{ErrorCode, IdCounters, Mesh, ToolError, ToolResult};
@@ -90,6 +90,9 @@ fn set_checked(n: &mut Node, m: Mat4) -> ToolResult<()> {
 pub struct JoinReport {
     /// Each joined node (in order) and the target faces its geometry became.
     pub faces: Vec<(String, Vec<fm_core::FaceId>)>,
+    /// For each joined node with a mesh, the transform from the target to it, and the names
+    /// that its decals have on the target.
+    pub decals: Vec<(Mat4, Vec<String>)>,
     /// Children of joined nodes that were not joined, now children of the target.
     pub reparented: Vec<String>,
     /// Nodes removed by the join.
@@ -523,20 +526,34 @@ impl Object {
     }
 
     /// Copy the decals of a mesh to another one, whose local space maps to the first
-    /// one's through `inv`. Names already used there get a numeric suffix.
-    fn copy_decals(&mut self, from: MeshId, to: MeshId, inv: Mat4) {
+    /// one's through `inv`. Names already used there get a numeric suffix, and the images of a
+    /// drawing follow its name. Returns the names of the copies.
+    fn copy_decals(&mut self, from: MeshId, to: MeshId, inv: Mat4) -> Vec<String> {
         let decals = &mut self.state.paint.decals;
         let copies: Vec<_> = decals.iter().filter(|d| d.mesh == from).cloned().collect();
+        // By their name before.
+        let mut names: Vec<(String, String)> = Vec::new();
         for mut d in copies {
             let taken = |n: &str| decals.iter().any(|x| x.mesh == to && x.name == n);
-            if taken(&d.name) {
-                let free = (2..).map(|i| format!("{}_{i}", d.name));
-                d.name = free.into_iter().find(|n| !taken(n)).unwrap();
+            let mut before = names.iter().rev();
+            let of = before.find(|(old, _)| is_image_name(old, &d.name));
+            let old = d.name.clone();
+            match of {
+                Some((old, new)) if old != new || taken(&d.name) => {
+                    d.name = free_image_name(new, taken);
+                }
+                _ if taken(&d.name) => {
+                    let free = (2..).map(|i| format!("{}_{i}", d.name));
+                    d.name = free.into_iter().find(|n| !taken(n)).unwrap();
+                }
+                _ => {}
             }
+            names.push((old, d.name.clone()));
             d.mesh = to;
             d.rebase(inv);
             decals.push(d);
         }
+        names.into_iter().map(|(_, new)| new).collect()
     }
 
     /// Drop meshes no node references, and their decals.
@@ -819,7 +836,9 @@ impl Object {
             }
             report.faces.push((name, new_faces));
             let target_mesh = self.node(target).mesh.expect("mesh_mut created it");
-            self.copy_decals(mid, target_mesh, m.inverse());
+            let inv = m.inverse();
+            let names = self.copy_decals(mid, target_mesh, inv);
+            report.decals.push((inv, names));
         }
         for &s in &order {
             for c in self.node(s).children.clone() {

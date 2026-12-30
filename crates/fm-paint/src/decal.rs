@@ -5,7 +5,7 @@ use crate::image::ImageField;
 use crate::material::Surface;
 use crate::symmetry;
 use fm_core::FaceId;
-use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape};
+use fm_scene::decal::{Decal, DecalFill, DecalGeom, DecalShape, is_image_name};
 use fm_scene::paint::Rgba;
 use fm_scene::{MeshId, Object};
 use glam::{Mat4, Vec2, Vec3};
@@ -215,17 +215,19 @@ pub(crate) const MAX_PLACES: usize = 16;
 
 /// The decals of a mesh, those that hold the images of one drawing together. A decal has two
 /// places at most: `mirror` and `join_nodes` put the images that a second plane makes in
-/// another one, right after it. A decal is drawn as seen from outside, so only these two make
-/// one that is the mirror image of another.
+/// another one, right after it, and name it after the first (see [`is_image_name`]). The place
+/// alone does not tell: two drawings that a person made can be mirror images of one another,
+/// and separate drawings add up. The name alone does not either: a person can have given it, or
+/// drawn the first again.
 pub(crate) fn drawings(o: &Object, mesh: MeshId) -> Vec<Vec<&Decal>> {
     let mut out: Vec<Vec<&Decal>> = Vec::new();
     for d in o.state.paint.decals.iter().filter(|d| d.mesh == mesh) {
         match out.last_mut() {
             Some(of)
                 if of.len() < MAX_PLACES / 2
-                    && of.iter().any(|b| {
-                        (b.mirrored.is_some() || d.mirrored.is_some()) && symmetry::is_image(b, d)
-                    }) =>
+                    && of
+                        .iter()
+                        .any(|b| is_image_name(&b.name, &d.name) && symmetry::is_image(b, d)) =>
             {
                 of.push(d)
             }

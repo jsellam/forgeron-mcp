@@ -980,15 +980,11 @@ fn drawings_keep_their_order() {
                 json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"scale": [1, 1, -1]}}),
             );
             env.call("join_nodes", json!({"object": "o", "target": "o"}));
-            assert_eq!(
-                names(&env),
-                ["disc", "disc_2", "dot", "wide", "wide_2", "last"]
-            );
         } else {
             env.call("mirror", json!({"object": "o", "axis": "z"}));
-            let all = ["disc", "disc_mirror", "dot", "wide", "wide_mirror", "last"];
-            assert_eq!(names(&env), all);
         }
+        let all = ["disc", "disc_mirror", "dot", "wide", "wide_mirror", "last"];
+        assert_eq!(names(&env), all);
         assert_same(&env, &before);
         let shown = |x: f32, z: f32| read(&env, |o| at(o, x, z));
         for (x, z) in [
@@ -1096,4 +1092,192 @@ fn eight_images_have_one_height() {
     assert_eq!(decals(&env).len(), 4);
     let height = read(&env, |o| at(o, 0.0, -0.01).0);
     assert!((height + 0.02).abs() < 1e-5, "{height}");
+}
+
+fn join(env: &Env, scales: &[[f32; 3]]) -> Value {
+    for (i, scale) in scales.iter().enumerate() {
+        env.call(
+            "instance_node",
+            json!({"object": "o", "source": "o", "node": format!("other{i}"), "parent": "o", "transform": {"scale": scale}}),
+        );
+    }
+    env.call("join_nodes", json!({"object": "o", "target": "o"}))
+        .json
+}
+
+fn height(env: &Env, x: f32, z: f32) -> f32 {
+    read(env, |o| at(o, x, z).0)
+}
+
+#[track_caller]
+fn assert_height(env: &Env, x: f32, z: f32, expected: f32) {
+    let h = height(env, x, z);
+    assert!((h - expected).abs() < 1e-5, "{x} {z}: {h}, not {expected}");
+}
+
+/// Draw a disc 0.01 deep, centered on its anchor: the shapes are the same everywhere.
+fn dent(env: &Env, name: &str, (x, z): (f32, f32), extra: Value) -> Value {
+    let mut s = disc(0.0, 0.0, 0.2, "#000000");
+    s["height"] = json!(-0.01);
+    let mut a = json!({"name": name, "at": {"point": [x, 0, z], "normal": [0, 1, 0]}});
+    let extra = extra.as_object().unwrap().clone();
+    a.as_object_mut().unwrap().extend(extra);
+    draw(env, json!([s]), a)
+}
+
+#[test]
+fn separate_drawings_still_add_up_after_mirror() {
+    // The second is the image of the first across a plane that nobody mirrored.
+    let env = back_plate("separate", "pbr");
+    dent(&env, "a", (0.25, -0.2), json!({"mirror": "x"}));
+    dent(&env, "b", (0.25, -0.3), json!({"mirror": "x"}));
+    let before = maps(&env);
+    assert_height(&env, 0.25, -0.25, -0.02);
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    assert_eq!(names(&env), ["a", "a_mirror", "b", "b_mirror"]);
+    assert_same(&env, &before);
+    for (x, z) in [(0.25, -0.25), (0.25, 0.25), (-0.25, -0.25), (-0.25, 0.25)] {
+        assert_height(&env, x, z, -0.02);
+    }
+
+    // The same drawing turned over itself, on the plane.
+    let env = back_plate("turned", "pbr");
+    let mark = json!([{"polygon": {"points": [[-0.1, -0.1], [0.1, -0.1], [-0.05, 0.1]]},
+                       "fill": "#000000", "height": -0.01, "bevel": 0.005}]);
+    for (name, up) in [("a", -1), ("b", 1)] {
+        let place = json!({"point": [0.25, 0, 0], "normal": [0, 1, 0], "up": [0, 0, up]});
+        draw(
+            &env,
+            mark.clone(),
+            json!({"name": name, "at": place, "mirror": "x"}),
+        );
+    }
+    assert_height(&env, 0.25, -0.01, -0.02);
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    assert_eq!(names(&env), ["a", "a_mirror", "b", "b_mirror"]);
+    assert_height(&env, 0.25, -0.01, -0.02);
+    assert_height(&env, 0.25, 0.01, -0.02);
+}
+
+#[test]
+fn equal_drawings_keep_their_order_when_joined() {
+    let env = back_plate("equal", "pbr");
+    let ring = json!([
+        disc(0.0, 0.0, 0.2, "#000000"),
+        disc(0.0, 0.0, 0.16, "#FFFFFF")
+    ]);
+    for (name, z) in [("a", -0.2), ("b", -0.3)] {
+        let place = json!({"point": [0.25, 0, z], "normal": [0, 1, 0]});
+        draw(
+            &env,
+            ring.clone(),
+            json!({"name": name, "at": place, "mirror": "x"}),
+        );
+    }
+    let before = maps(&env);
+    let r = join(&env, &[[1.0, 1.0, -1.0]]);
+    assert_eq!(names(&env), ["a", "a_mirror", "b", "b_mirror"]);
+    let added = |n: &str| json!({"name": n, "added": format!("{n}_mirror")});
+    assert_eq!(r["drawings_mirrored"], json!([added("a"), added("b")]));
+    assert_same(&env, &before);
+}
+
+#[test]
+fn drawings_made_by_hand_are_separate() {
+    // Drawn on a node and on its mirrored instance: the same place of one mesh.
+    let env = half_plate("by-hand", "pbr", false);
+    env.call(
+        "instance_node",
+        json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"scale": [-1, 1, 1]}}),
+    );
+    dent(
+        &env,
+        "a",
+        (-0.25, -0.1),
+        json!({"node": "o", "mirror": "z"}),
+    );
+    dent(
+        &env,
+        "b",
+        (0.25, -0.1),
+        json!({"node": "other", "mirror": "z"}),
+    );
+    assert_height(&env, -0.25, -0.1, -0.02);
+    assert_height(&env, -0.25, 0.1, -0.02);
+
+    // Named as an image, without being one.
+    let env = back_plate("by-name", "pbr");
+    dent(&env, "d", (0.25, -0.1), json!({"mirror": "x"}));
+    dent(&env, "d_mirror", (0.25, -0.2), json!({"mirror": "x"}));
+    assert_height(&env, 0.25, -0.15, -0.02);
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    assert_eq!(
+        names(&env),
+        ["d", "d_mirror_2", "d_mirror", "d_mirror_mirror"]
+    );
+    assert_height(&env, 0.25, -0.15, -0.02);
+    assert_height(&env, 0.25, 0.15, -0.02);
+}
+
+#[test]
+fn a_pair_ends_with_its_original() {
+    let env = back_plate("ends-pair", "pbr");
+    dent(&env, "d", (0.25, -0.05), json!({"mirror": "x"}));
+    let mirror_z = || env.call("mirror", json!({"object": "o", "axis": "z"})).json;
+    mirror_z();
+    assert_eq!(names(&env), ["d", "d_mirror"]);
+    assert_height(&env, 0.25, 0.0, -0.01);
+    // All the images are there.
+    let drawn = decals(&env);
+    let r = mirror_z();
+    assert!(r.get("drawings_mirrored").is_none(), "{r}");
+    assert_eq!(decals(&env), drawn);
+
+    // Another drawing under the name of the original.
+    let mut other = disc(0.0, 0.0, 0.3, "#000000");
+    other["height"] = json!(-0.01);
+    let place = json!({"point": [0.25, 0, -0.05], "normal": [0, 1, 0]});
+    draw(&env, json!([other]), json!({"at": place, "mirror": "x"}));
+    assert_eq!(names(&env), ["d", "d_mirror"]);
+    assert_height(&env, 0.25, 0.0, -0.02);
+    env.call("undo", json!({"object": "o"}));
+    assert_height(&env, 0.25, 0.0, -0.01);
+
+    // Without the original, the image is a drawing like any other.
+    env.call("remove_decal", json!({"object": "o", "name": "d"}));
+    assert_eq!(names(&env), ["d_mirror"]);
+    assert_height(&env, 0.25, 0.04, -0.01);
+    assert_height(&env, 0.25, -0.12, 0.0);
+    dent(&env, "d", (0.25, -0.05), json!({"mirror": "x"}));
+    assert_height(&env, 0.25, 0.0, -0.02);
+}
+
+#[test]
+fn a_pair_stays_one_when_joined() {
+    // Four quarters at once: the same drawings as `mirror` twice.
+    let env = half_plate("quarters", "pbr", true);
+    dent(&env, "d", (-0.05, -0.05), json!({}));
+    join(
+        &env,
+        &[[-1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]],
+    );
+    assert_eq!(names(&env), ["d", "d_mirror"]);
+    assert!(decals(&env).iter().all(|d| d.mirrored.is_some()));
+    assert_height(&env, 0.0, 0.0, -0.01);
+    for (x, z) in [(-0.1, -0.1), (0.1, -0.1), (-0.1, 0.1), (0.1, 0.1)] {
+        assert_height(&env, x, z, -0.01);
+    }
+
+    // A pair that is copied beside itself, under other names.
+    let env = back_plate("pair-moved", "pbr");
+    dent(&env, "d", (0.25, -0.05), json!({"mirror": "x"}));
+    env.call("mirror", json!({"object": "o", "axis": "z"}));
+    env.call(
+        "instance_node",
+        json!({"object": "o", "source": "o", "node": "other", "parent": "o", "transform": {"position": [2, 0, 0]}}),
+    );
+    env.call("join_nodes", json!({"object": "o", "target": "o"}));
+    assert_eq!(names(&env), ["d", "d_mirror", "d_2", "d_2_mirror"]);
+    assert_height(&env, 0.25, 0.0, -0.01);
+    assert_height(&env, 2.25, 0.0, -0.01);
 }

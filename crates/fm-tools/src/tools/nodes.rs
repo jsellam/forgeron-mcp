@@ -426,14 +426,10 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
             return Err(ToolError::invalid("no node left to join")
                 .hint("check nodes / exclude, or set include_hidden=true for hidden nodes"));
         }
-        let mesh = o.node(target).mesh;
-        let decals = o.state.paint.decals.iter();
-        let old = decals.filter(|d| Some(d.mesh) == mesh);
-        let old = old.map(|d| d.name.clone()).collect();
         let rep = o.join_nodes(target, &sources, p.name_groups)?;
         let faces = o.node_mesh(target).map(|m| m.face_count()).unwrap_or(0);
         let mesh = o.node(target).mesh;
-        let paired = mesh.map(|m| fm_paint::symmetry::pair_drawings(o, m, &old));
+        let paired = mesh.map(|m| fm_paint::symmetry::pair_drawings(o, m, &rep.decals));
         Ok((rep, faces, paired.unwrap_or_default()))
     })?;
     let mut m = resp(&p.object, Some(&p.target), v);
@@ -450,7 +446,12 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
     m.insert("reparented".into(), json!(rep.reparented));
     if !paired.mirrored.is_empty() {
         let names = paired.mirrored.iter();
-        let list: Vec<Value> = names.map(|n| json!({ "name": n })).collect();
+        let list: Vec<Value> = names
+            .map(|(name, added)| match added {
+                Some(added) => json!({ "name": name, "added": added }),
+                None => json!({ "name": name }),
+            })
+            .collect();
         m.insert("drawings_mirrored".into(), json!(list));
     }
     let mut warnings = Vec::new();

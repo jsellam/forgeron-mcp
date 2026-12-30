@@ -205,3 +205,72 @@ impl Decal {
         }
     }
 }
+
+/// The names of the decals that hold more mirror images of the drawing `name`, by order of
+/// preference: `<name>_mirror`, `<name>_mirror_2`... Cut to the 64 characters of a name. Only
+/// `mirror` and `join_nodes` write them on an image: with the place of the decal, the name says
+/// that both are one drawing.
+fn image_name(name: &str, n: usize) -> String {
+    let end = if n < 2 {
+        "_mirror".to_string()
+    } else {
+        format!("_mirror_{n}")
+    };
+    // A damaged file can hold any characters.
+    let mut len = name.len().min(64_usize.saturating_sub(end.len()));
+    while !name.is_char_boundary(len) {
+        len -= 1;
+    }
+    format!("{}{end}", &name[..len])
+}
+
+/// The first of these names that is not `taken`.
+pub fn free_image_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let names = (1..).map(|n| image_name(name, n));
+    names
+        .into_iter()
+        .find(|n| !taken(n))
+        .expect("names without end")
+}
+
+/// Whether `image` is one of these names.
+pub fn is_image_name(name: &str, image: &str) -> bool {
+    let Some((_, end)) = image.rsplit_once("_mirror") else {
+        return false;
+    };
+    let n = match end.strip_prefix('_') {
+        Some(n) => n.parse().unwrap_or(0),
+        None => 1,
+    };
+    n > 0 && image_name(name, n) == image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_images() {
+        let long = "n".repeat(64);
+        for name in ["d", "d_mirror", "d_2", &long, &"\u{e9}".repeat(40)] {
+            let first = free_image_name(name, |_| false);
+            let second = free_image_name(name, |n| n == first);
+            for image in [&first, &second] {
+                assert!(image.len() <= 64 && is_image_name(name, image), "{image}");
+            }
+            assert!(second.ends_with("_mirror_2"));
+        }
+        assert!(!is_image_name("d_mirror", "d_mirror_2"));
+        for other in [
+            "d",
+            "d_2",
+            "d_mirror_0",
+            "d_mirror_1",
+            "d_mirror_02",
+            "d_mirrored",
+            "e_mirror",
+        ] {
+            assert!(!is_image_name("d", other), "{other}");
+        }
+    }
+}
