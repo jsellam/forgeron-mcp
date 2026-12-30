@@ -18,8 +18,9 @@ const BUDGET: usize = 4_000_000;
 const SAME: f32 = 0.02;
 
 /// The first two shapes of the drawing `d` of `o` with heights that are different but both up
-/// or both down, and that overlap without one being inside the other. The search is bounded:
-/// a drawing of many long outlines may hide such a pair.
+/// or both down, and that overlap without one being inside the other, or inside the relief that
+/// the other makes with those of its height: a shape over the joint of two tiles stands on both.
+/// The search is bounded: a drawing of many long outlines may hide such a pair.
 pub fn accidental_sum(o: &Object, d: &Decal) -> Option<(usize, usize)> {
     let placed = decal::placements(o, d).next()?;
     let shapes: Vec<Shape> = (0..d.shapes.len())
@@ -33,7 +34,10 @@ pub fn accidental_sum(o: &Object, d: &Decal) -> Option<(usize, usize)> {
                 let before = left;
                 let partly = a.partly_over(b, &mut left);
                 budget -= before - left;
-                if partly {
+                if partly
+                    && !a.stands_on(b, &shapes, &mut budget)
+                    && !b.stands_on(a, &shapes, &mut budget)
+                {
                     return Some((a.index, j));
                 }
             }
@@ -154,9 +158,13 @@ impl<'a> Shape<'a> {
 
     /// Signed distance to the outline, negative inside.
     fn distance(&self, p: Vec2) -> f32 {
-        let d = self.chain.iter().map(|&k| match self.placed.image(k) {
-            Some(image) => image.distance(p),
-            None => relief::distance(&self.placed.decal.shapes[k].geom, p),
+        let d = self.chain.iter().map(|&k| {
+            // In the mirrored copy, some shapes keep their side.
+            let p = self.placed.at(k, p);
+            match self.placed.image(k) {
+                Some(image) => image.distance(p),
+                None => relief::distance(&self.placed.decal.shapes[k].geom, p),
+            }
         });
         d.fold(f32::NEG_INFINITY, f32::max)
     }
@@ -261,6 +269,34 @@ impl<'a> Shape<'a> {
         }
         let most = others.iter().max_by(|a, b| a.2.total_cmp(&b.2));
         most.filter(|(.., area)| *area > 0.0).map(|(s, ..)| s.index)
+    }
+
+    /// Whether it is inside the union of `other` and the shapes that merge with it, when there
+    /// are any. When the search ends before that is known, it says so.
+    fn stands_on(&self, other: &Shape, all: &[Shape], budget: &mut usize) -> bool {
+        let of = |s: &Shape| (s.shape().height, s.shape().clip);
+        let (lo, hi) = (self.lo, self.hi);
+        let near = |s: &&Shape| {
+            of(s) == of(other)
+                && !is_map(&s.shape().geom)
+                && s.lo.cmplt(hi).all()
+                && s.hi.cmpgt(lo).all()
+        };
+        let plate: Vec<&Shape> = all.iter().filter(near).collect();
+        if plate.len() < 2 {
+            return false;
+        }
+        let hair = self.hair.min(other.hair);
+        let cost = self.cost + plate.iter().map(|s| s.cost).sum::<usize>();
+        let out = |p| {
+            let plate = plate.iter().map(|s| s.distance(p));
+            self.distance(p).max(-plate.fold(f32::INFINITY, f32::min))
+        };
+        let mut left = PAIR_BUDGET.min(*budget);
+        let before = left;
+        let comes_out = below(lo, hi, -hair, cost, &mut left, &out);
+        *budget -= before - left;
+        !comes_out
     }
 
     /// Whether the two overlap, and each has a part out of the other.
@@ -511,19 +547,127 @@ mod tests {
         assert_eq!(lost(vec![disc(5.0, 0.05, 0.0), plate(), cut]), []);
     }
 
+    /// The drawing half a meter to the right on the front of the cube, and its mirrored copy.
+    fn on_both_sides(shapes: Vec<DecalShape>) -> Decal {
+        let to_decal = Mat4::from_translation(-Vec3::new(0.5, 0.0, 1.0));
+        Decal {
+            to_decal,
+            mirrored: Some(to_decal * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))),
+            ..drawing(shapes)
+        }
+    }
+
     #[test]
     fn a_shape_that_keeps_its_side_can_come_out_in_the_copy() {
-        // On the plate in the drawing, and beside it in the copy.
-        let mut mark = disc(0.1, 0.02, 0.002);
-        let plate = square(0.0, -0.1, 0.2, 0.002);
-        let on_both = |mark: &DecalShape| {
-            let mut d = drawing(vec![plate.clone(), mark.clone()]);
-            d.mirrored = Some(d.to_decal * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)));
-            swallowed(&cube(), &d)
+        let on = |plate: &DecalShape, mark: &DecalShape, flip| {
+            let mut mark = mark.clone();
+            mark.flip = flip;
+            swallowed(&cube(), &on_both_sides(vec![plate.clone(), mark]))
         };
-        assert_eq!(on_both(&mark), [(1, 0)]);
-        mark.flip = false;
-        assert_eq!(on_both(&mark), []);
+        // From -0.03 to 0.1: in the copy the plate goes from -0.1 to 0.03, but not the mark.
+        let mut plate = square(0.0, 0.0, 0.13, 0.002);
+        let DecalGeom::Polygon { points } = &mut plate.geom else {
+            unreachable!()
+        };
+        points.iter_mut().for_each(|p| *p -= Vec2::new(0.03, 0.065));
+        let mark = disc(0.06, 0.02, 0.002);
+        assert_eq!(on(&plate, &mark, true), [(1, 0)]);
+        assert_eq!(on(&plate, &mark, false), []);
+        // Near the middle it is on the plate in both, and on a plate that is the same in both.
+        assert_eq!(on(&plate, &disc(0.0, 0.02, 0.002), false), [(1, 0)]);
+        assert_eq!(on(&disc(0.0, 0.1, 0.002), &mark, false), [(1, 0)]);
+    }
+
+    #[test]
+    fn lost_shapes_do_not_change_what_is_baked() {
+        use crate::relief::HeightField;
+        use crate::testing::face_near;
+        let mut seed = 7u32;
+        let mut next = |lo: f32, hi: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            lo + (hi - lo) * ((seed >> 8) as f32 / (1u32 << 24) as f32)
+        };
+        let mut named = 0;
+        for k in 0..300 {
+            // A clip shape, a plate, and small shapes that may keep their side.
+            let mut shapes = vec![disc(next(-0.05, 0.05), next(0.08, 0.2), 0.0)];
+            for n in 0..4 {
+                let side = if n == 0 {
+                    next(0.1, 0.25)
+                } else {
+                    next(0.02, 0.08)
+                };
+                let (x, y) = (next(-0.12, 0.1), next(-0.12, 0.05));
+                let mut s = if next(0.0, 1.0) < 0.5 {
+                    square(x, y, side, 0.002)
+                } else {
+                    line([x, y], [x + side, y + side * 0.5], side * 0.4, 0.002)
+                };
+                s.bevel = next(0.001, 0.02);
+                s.flip = next(0.0, 1.0) < 0.5;
+                s.clip = (k % 3 == 0).then_some(0);
+                shapes.push(s);
+            }
+            let height = |d: &Decal| {
+                let mut o = cube();
+                o.state.paint.decals.push(d.clone());
+                let (field, face) = (
+                    HeightField::new(&o, d.mesh),
+                    face_near(&o, Vec3::Z, Vec3::Z),
+                );
+                let at = |i: i32| {
+                    let (x, y) = (
+                        (i % 160) as f32 / 80.0 - 1.0,
+                        (i / 160) as f32 / 80.0 - 0.25,
+                    );
+                    field.at(face, Vec3::new(x, y, 1.0)).local
+                };
+                (0..160 * 40).map(at).collect::<Vec<f32>>()
+            };
+            let mut d = on_both_sides(shapes);
+            d.mesh = cube().node(cube().root()).mesh.unwrap();
+            let lost = swallowed(&cube(), &d);
+            named += lost.len();
+            let before = height(&d);
+            assert!(before.iter().any(|h| *h > 0.0));
+            for (i, _) in &lost {
+                d.shapes[*i].height = 0.0;
+            }
+            let most = before.iter().zip(height(&d)).map(|(a, b)| (a - b).abs());
+            let most = most.fold(0.0, f32::max);
+            assert!(
+                most < 0.002 * SAME * 2.5,
+                "drawing {k}: {most}, {lost:?}, {d:?}"
+            );
+        }
+        // Or nothing was checked.
+        assert!(named > 30, "{named}");
+    }
+
+    #[test]
+    fn a_shape_on_several_others_adds_up_on_purpose() {
+        let tile = |x: f32| square(x, -0.05, 0.1, 0.002);
+        // Three tiles side by side, and two that overlap, with a disc over the joints.
+        let three = |other: DecalShape| vec![tile(-0.15), tile(-0.05), tile(0.05), other];
+        assert_eq!(found(three(disc(0.0, 0.049, 0.003))), None);
+        assert_eq!(found(three(disc(0.05, 0.03, 0.003))), None);
+        let two = |other: DecalShape| vec![other, tile(-0.09), tile(-0.01)];
+        assert_eq!(found(two(disc(0.0, 0.03, 0.003))), None);
+        // Out of them, by their border or between them.
+        let stroke = |to: f32| line([0.0, 0.0], [to, 0.0], 0.02, 0.003);
+        assert_eq!(found(three(stroke(0.1))), None);
+        assert_eq!(found(three(stroke(0.2))), Some((1, 3)));
+        let apart = vec![tile(-0.12), tile(0.02), disc(0.0, 0.03, 0.003)];
+        assert_eq!(found(apart), Some((0, 2)));
+        // Two strokes that cross on a plate do not stand on one another.
+        let up = line([0.0, -0.03], [0.0, 0.03], 0.02, 0.004);
+        let mut crossed = three(stroke(0.1));
+        crossed.push(up);
+        assert_eq!(found(crossed), Some((3, 4)));
+        // Tiles of another height are another plate.
+        let mut other = three(disc(0.05, 0.03, 0.003));
+        other[2].height = 0.0025;
+        assert!(found(other).is_some());
     }
 
     #[test]

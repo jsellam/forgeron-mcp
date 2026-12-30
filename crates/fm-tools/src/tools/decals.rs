@@ -1096,27 +1096,54 @@ fn swallowed_warning(o: &Object, d: &Decal, from: &[usize]) -> Option<String> {
             said.push((i, over));
         }
     }
-    let height = d.shapes[said.first()?.0].height;
-    // Another one, that no shape has, and in the range.
-    let step = if height.abs() > 0.5 { 0.99 } else { 1.01 };
-    let steps = (1..=d.shapes.len() as i32 + 1).map(|k| height as f64 * f64::powi(step, k));
-    let mut steps = steps.map(|h| format!("{h:.3e}").parse::<f64>().unwrap_or(h));
-    let free = steps.find(|h| !d.shapes.iter().any(|s| s.height == *h as f32))?;
+    if said.is_empty() {
+        return None;
+    }
+    // Another height for each, close to its own and on the same side of the surface, that no
+    // shape has. Shapes of one height get the same one, so they still merge with one another.
+    let mut other: Vec<(f32, f64)> = Vec::new();
+    for &(i, _) in &said {
+        let height = d.shapes[i].height;
+        if other.iter().any(|(h, _)| *h == height) {
+            continue;
+        }
+        // In the range that `height` takes.
+        let step = if height.abs() > 0.5 { 0.99f64 } else { 1.01 };
+        let steps = (1..).map(|k| height as f64 * step.powi(k));
+        let mut steps = steps.map(|h| format!("{h:.3e}").parse::<f64>().unwrap_or(h));
+        let taken = |h: f64| {
+            d.shapes.iter().any(|s| s.height == h as f32) || other.iter().any(|(_, o)| *o == h)
+        };
+        // As many as can be taken, and one more.
+        let free = steps
+            .by_ref()
+            .take(2 * d.shapes.len() + 1)
+            .find(|h| !taken(*h))?;
+        other.push((height, free));
+    }
     const LISTED: usize = 4;
     let list = said.iter().take(LISTED);
     let list = list.map(|(i, over)| {
+        let free = other.iter().find(|(h, _)| *h == d.shapes[*i].height);
         format!(
-            "{}, covered by {}",
+            "{}, covered by {} (try `height` {})",
             shape_name(d, from, *i),
-            shape_name(d, from, *over)
+            shape_name(d, from, *over),
+            free.map_or(0.0, |(_, h)| *h)
         )
     });
     let mut list = list.collect::<Vec<_>>().join("; ");
     if said.len() > LISTED {
-        list += &format!(", and {} more", said.len() - LISTED);
+        list += &format!("; and {} more", said.len() - LISTED);
     }
+    let any = |up: bool| other.iter().any(|(h, _)| (*h > 0.0) == up);
+    let effect = match (any(true), any(false)) {
+        (true, false) => "stands out on top",
+        (false, _) => "cuts deeper",
+        (true, true) => "stands out on top, or cuts deeper if it is engraved",
+    };
     Some(format!(
-        "some shapes add nothing to the relief: {list}. Shapes with the same `height` (and `clip`) merge, and the others are as high there already. If they are there for their color or material, or if the flat look is wanted, nothing is wrong. To make one stand out on top, give it a slightly different `height`, such as {free}: different heights add up"
+        "some shapes add nothing to the relief: {list}. Shapes with the same `height` (and `clip`) merge, and the others reach as far there already. If they are there for their color or material, or if the flat look is wanted, nothing is wrong. With a slightly different `height`, a shape {effect}: different heights add up"
     ))
 }
 

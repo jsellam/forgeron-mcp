@@ -2020,6 +2020,99 @@ fn shapes_that_change_the_relief_are_not_reported() {
 }
 
 #[test]
+fn a_shape_that_keeps_its_side_is_measured_where_it_is() {
+    let env = Env::new("m16-swallowed-flip");
+    decal_box(&env, "pbr");
+    let draw = |shapes: Value| {
+        let args = json!({"object": "box", "name": "mark", "mirror": "x", "shapes": shapes,
+                          "at": {"point": [0.25, 0.5, 0], "normal": [0, 1, 0]}});
+        swallowed(&env.call("paint_decal", args).json)
+    };
+    let block = |x: [f64; 2], y: f64| json!({"polygon": {"points": [[x[0], -y], [x[1], -y], [x[1], y], [x[0], y]]}, "height": 0.002});
+    // On a plate that is the same on both sides, the line is lost on both.
+    let line = json!({"stroke": {"points": [[0.06, -0.03], [0.06, 0.03]], "width": 0.012},
+                      "height": 0.002, "flip": false});
+    let w = draw(json!([block([-0.1, 0.1], 0.05), line]));
+    assert_eq!(w.len(), 1);
+    assert!(w[0].contains("shape 1, covered by shape 0"), "{w:?}");
+    // It comes out of the plate in the copy only.
+    let mut out = block([-0.025, 0.065], 0.02);
+    out["flip"] = json!(false);
+    assert_eq!(draw(json!([block([-0.03, 0.1], 0.05), out])), [""; 0]);
+}
+
+/// The heights that a warning about swallowed shapes proposes, in its order.
+fn proposed(w: &str) -> Vec<f64> {
+    let parts = w.split("try `height` ").skip(1);
+    parts
+        .map(|p| p.split(')').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn the_advice_for_a_swallowed_shape_ends_there() {
+    let env = Env::new("m16-swallowed-advice");
+    let top = decal_box(&env, "pbr");
+    let block = |a: f64, b: f64, h: f64| json!({"polygon": {"points": [[a, -0.05], [b, -0.05], [b, 0.05], [a, 0.05]]}, "height": h});
+    let disc = |x: f64, d: f64, h: f64| {
+        json!({"ellipse": {"center": [x, 0], "size": [d, d]}, "height": h,
+               "bevel": d / 2.0, "bevel_curve": "circ_out"})
+    };
+    let about_heights = |r: &Value| {
+        let mut w = warnings(r);
+        w.retain(|w| w.contains("add up") || w.contains("nothing to the relief"));
+        w
+    };
+    // A plate of two blocks, and of three tiles, under a dome over the joint. They overlap a
+    // little: without that there is a groove between them, which the dome fills.
+    let two = vec![block(-0.2, 0.02, 0.002), block(-0.02, 0.2, 0.002)];
+    let three = vec![
+        block(-0.16, -0.04, 0.002),
+        block(-0.06, 0.06, 0.002),
+        block(0.04, 0.16, 0.002),
+    ];
+    for (plate, x) in [(two, 0.0), (three, 0.05)] {
+        let with = |h: f64| {
+            let mut shapes = plate.clone();
+            shapes.push(disc(x, 0.06, h));
+            json!(shapes)
+        };
+        let w = about_heights(&mark(&env, top, with(0.002)));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(proposed(&w[0]), [0.00202]);
+        assert!(w[0].contains("stands out on top"), "{w:?}");
+        let r = mark(&env, top, with(0.00202));
+        assert_eq!(about_heights(&r), [""; 0]);
+    }
+    // One lost in a raised plate and one in an engraved one: each has its own way out.
+    let shapes = |a: f64, b: f64| {
+        json!([
+            block(-0.2, -0.02, 0.01),
+            disc(-0.1, 0.03, a),
+            block(0.02, 0.2, -0.003),
+            disc(0.1, 0.03, b),
+        ])
+    };
+    let w = about_heights(&mark(&env, top, shapes(0.01, -0.003)));
+    assert_eq!(w.len(), 1, "{w:?}");
+    let free = proposed(&w[0]);
+    assert_eq!(free, [0.0101, -0.00303]);
+    assert!(w[0].contains("cuts deeper"), "{w:?}");
+    let r = mark(&env, top, shapes(free[0], free[1]));
+    assert_eq!(about_heights(&r), [""; 0]);
+    // Only engraved ones.
+    let w = about_heights(&mark(
+        &env,
+        top,
+        json!([block(0.02, 0.2, -0.003), disc(0.1, 0.03, -0.003)]),
+    ));
+    assert!(
+        w[0].contains("cuts deeper") && !w[0].contains("on top"),
+        "{w:?}"
+    );
+}
+
+#[test]
 fn render_texture_shows_the_heights() {
     let env = Env::new("m16-height-channel");
     let top = decal_box(&env, "pbr");
