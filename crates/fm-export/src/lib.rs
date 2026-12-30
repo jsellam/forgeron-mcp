@@ -1,10 +1,14 @@
 //! glTF 2.0 binary writer (§12).
 
+mod optimize;
+
 pub use fm_core::UvFn;
 use fm_core::{FaceId, Mesh, triangle_corners};
 use glam::{Quat, Vec2, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+
+pub use optimize::{OptimizePng, optimize_png};
 
 /// A node of the exported hierarchy.
 #[derive(Debug, Clone)]
@@ -240,13 +244,15 @@ struct Textures {
     images: Vec<Value>,
     samplers: Vec<Value>,
     textures: Vec<Value>,
-    stats: Vec<TextureStat>,
+    /// The name and the file of each image.
+    files: Vec<(String, Vec<u8>)>,
 }
 
 impl Textures {
-    /// Embed `png` and return the `textureInfo` that points to it.
-    fn add(&mut self, bin: &mut Bin, name: String, png: &[u8], m: &ExportMaterial) -> Value {
-        let view = bin.view(png, None);
+    /// Add `png` to the images and return the `textureInfo` that points to it.
+    fn add(&mut self, bin: &Bin, name: String, png: &[u8], m: &ExportMaterial) -> Value {
+        // Images come after everything else in the file, in their order.
+        let view = bin.views.len() + self.files.len();
         let sampler = match m.filter {
             TextureFilter::Linear => {
                 let min = if m.mipmaps { 9987 } else { 9729 };
@@ -268,13 +274,7 @@ impl Textures {
             .push(json!({ "bufferView": view, "mimeType": "image/png", "name": name }));
         self.textures
             .push(json!({ "source": self.images.len() - 1, "sampler": si }));
-        let (width, height) = png_size(png);
-        self.stats.push(TextureStat {
-            name,
-            width,
-            height,
-            bytes: png.len(),
-        });
+        self.files.push((name, png.to_vec()));
         json!({ "index": self.textures.len() - 1, "texCoord": 0 })
     }
 }
@@ -288,8 +288,8 @@ fn png_size(png: &[u8]) -> (u32, u32) {
     (at(16), at(20))
 }
 
-/// The glTF material of `m`, embedding its textures.
-fn material(m: &ExportMaterial, bin: &mut Bin, textures: &mut Textures) -> Value {
+/// The glTF material of `m`, adding its textures.
+fn material(m: &ExportMaterial, bin: &Bin, textures: &mut Textures) -> Value {
     let mut material = json!({
         "name": m.name,
         "pbrMetallicRoughness": { "baseColorFactor": m.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
@@ -329,8 +329,23 @@ fn material(m: &ExportMaterial, bin: &mut Bin, textures: &mut Textures) -> Value
 /// Lets emitted light exceed 1. Viewers without it show the glow dimmer, so it is never required.
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
 
+/// A file that is complete but for its bytes. It borrows nothing from the scene, so the long work
+/// on its textures can wait until the objects are free again.
+pub struct Glb {
+    root: Value,
+    bin: Bin,
+    /// The name and the file of each image, whose buffer views follow those of `bin`.
+    images: Vec<(String, Vec<u8>)>,
+    stats: ExportStats,
+}
+
 /// Write a GLB file, unless it would hold numbers that viewers cannot read.
 pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), NotFinite> {
+    build_glb(scene).map(Glb::write)
+}
+
+/// Gather all that [`write_glb`] writes.
+pub fn build_glb(scene: &ExportScene) -> Result<Glb, NotFinite> {
     let mut bin = Bin {
         data: Vec::new(),
         views: Vec::new(),
@@ -412,14 +427,13 @@ pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), NotFinit
     let materials: Vec<Value> = scene
         .materials
         .iter()
-        .map(|m| material(m, &mut bin, &mut textures))
+        .map(|m| material(m, &bin, &mut textures))
         .collect();
     if !textures.images.is_empty() {
         root["images"] = json!(textures.images);
         root["samplers"] = json!(textures.samplers);
         root["textures"] = json!(textures.textures);
     }
-    stats.textures = textures.stats;
     if !meshes.is_empty()
         && materials
             .iter()
@@ -455,38 +469,72 @@ pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), NotFinit
         root["meshes"] = json!(meshes);
         root["materials"] = json!(materials);
     }
-    bin.align();
-    if !bin.data.is_empty() {
-        root["buffers"] = json!([{ "byteLength": bin.data.len() }]);
-        root["bufferViews"] = json!(bin.views);
-        root["accessors"] = json!(bin.accessors);
+    Ok(Glb {
+        root,
+        bin,
+        images: textures.files,
+        stats,
+    })
+}
+
+impl Glb {
+    /// Replace each texture by what `optimize` makes of it, unless that fails or saves nothing.
+    /// It takes seconds for large ones.
+    pub fn optimize_textures(&mut self, optimize: &OptimizePng) {
+        optimize::optimize_all(&mut self.images, optimize);
     }
-    let mut js = serde_json::to_vec(&root).unwrap();
-    while !js.len().is_multiple_of(4) {
-        js.push(b' ');
+
+    /// The bytes of the file.
+    pub fn write(self) -> (Vec<u8>, ExportStats) {
+        let Glb {
+            mut root,
+            mut bin,
+            images,
+            mut stats,
+        } = self;
+        for (name, png) in images {
+            bin.view(&png, None);
+            let (width, height) = png_size(&png);
+            stats.textures.push(TextureStat {
+                name,
+                width,
+                height,
+                bytes: png.len(),
+            });
+        }
+        bin.align();
+        if !bin.data.is_empty() {
+            root["buffers"] = json!([{ "byteLength": bin.data.len() }]);
+            root["bufferViews"] = json!(bin.views);
+            root["accessors"] = json!(bin.accessors);
+        }
+        let mut js = serde_json::to_vec(&root).unwrap();
+        while !js.len().is_multiple_of(4) {
+            js.push(b' ');
+        }
+        let total = 12
+            + 8
+            + js.len()
+            + if bin.data.is_empty() {
+                0
+            } else {
+                8 + bin.data.len()
+            };
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(js.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&js);
+        if !bin.data.is_empty() {
+            out.extend_from_slice(&(bin.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"BIN\0");
+            out.extend_from_slice(&bin.data);
+        }
+        stats.bytes = out.len();
+        (out, stats)
     }
-    let total = 12
-        + 8
-        + js.len()
-        + if bin.data.is_empty() {
-            0
-        } else {
-            8 + bin.data.len()
-        };
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(b"glTF");
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&(js.len() as u32).to_le_bytes());
-    out.extend_from_slice(b"JSON");
-    out.extend_from_slice(&js);
-    if !bin.data.is_empty() {
-        out.extend_from_slice(&(bin.data.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"BIN\0");
-        out.extend_from_slice(&bin.data);
-    }
-    stats.bytes = out.len();
-    Ok((out, stats))
 }
 
 #[cfg(test)]

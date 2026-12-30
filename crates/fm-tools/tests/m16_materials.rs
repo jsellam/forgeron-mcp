@@ -19,7 +19,7 @@ use fm_tools::tools::render::{paint_material, snapshot};
 use fm_tools::{ErrorCode, ToolContext};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Face count of the fixtures, and of their checkpoint "before".
@@ -1297,9 +1297,7 @@ impl Glb {
     /// The RGBA pixels of the image of `info`, read with the `gltf` crate.
     fn pixels(&self, info: &Value) -> Vec<u8> {
         let (_, _, images) = gltf::import_slice(&self.file).expect("valid glb");
-        let image = &images[self.image(info)];
-        assert_eq!(image.format, gltf::image::Format::R8G8B8A8);
-        image.pixels.clone()
+        rgba(&images[self.image(info)])
     }
 
     /// The names of the images, after checking that `textures` of the response lists each
@@ -1409,6 +1407,55 @@ fn pbr_maps_are_exported() {
     for t in glb.json["textures"].as_array().unwrap() {
         assert_eq!(t["sampler"], 0);
     }
+}
+
+/// The files of the images of a GLB, by name.
+fn image_files(glb: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let (json, bin) = glb_chunks(glb);
+    let files = list(&json, "images").iter().map(|image| {
+        let view = &json["bufferViews"][index(&image["bufferView"])];
+        let file = &bin[index(&view["byteOffset"])..][..index(&view["byteLength"])];
+        (image["name"].as_str().unwrap().to_string(), file.to_vec())
+    });
+    files.collect()
+}
+
+/// Exported textures are optimized, the same on every run; those of the live preview are not,
+/// since it has to be fast.
+#[test]
+fn only_exported_textures_are_optimized() {
+    let env = Env::new("m16-export-optimized");
+    glowing_metal_crate(&env, 4.0);
+    let mark_top = json!({"object": "box", "name": "dot", "at": {"point": [0.4, 0.5, 0.4], "normal": [0, 1, 0]},
+        "shapes": [{"ellipse": {"size": [0.1, 0.1]}, "fill": "#C02020", "height": 0.01, "bevel": 0.02}]});
+    env.call("paint_decal", mark_top);
+    let maps = maps_of(&env);
+    let baked = [
+        ("box", &maps.color),
+        ("box_normal", maps.normal.as_ref().unwrap()),
+        ("box_orm", maps.orm.as_ref().unwrap()),
+        ("box_emissive", maps.emissive.as_ref().unwrap()),
+    ];
+    let args = json!({"object": "box", "path": "box.glb"});
+    let one = export(&env, "export_glb", args.clone());
+    let all = export(&env, "export_scene_glb", json!({"path": "all.glb"}));
+    assert_eq!(one.listed(), baked.map(|(name, _)| name));
+    assert_eq!(all.listed(), baked.map(|(name, _)| name));
+    let (one_files, all_files) = (image_files(&one.file), image_files(&all.file));
+    assert!(one_files == all_files);
+    let shown = fm_tools::tools::export::preview_glb(&env.engine, &[]).unwrap();
+    let shown = image_files(&shown.bytes);
+    for (name, map) in baked {
+        let plain = fm_paint::encode_png(map);
+        let file = &one_files[name];
+        assert!(shown[name] == plain, "{name} of the preview");
+        assert!(file.len() < plain.len(), "{name}: {} bytes", file.len());
+        // Opaque: 8-bit RGB, not interlaced.
+        assert_eq!((file[24], file[25], file[28]), (8, 2, 0), "{name}");
+        let image = fm_render::image::decode(file).unwrap();
+        assert!(image.px == map.rgba, "{name}: other pixels");
+    }
+    assert!(export(&env, "export_glb", args).file == one.file);
 }
 
 #[test]
@@ -3235,7 +3282,9 @@ fn hidden_nodes_have_to_be_shown_before_they_are_joined() {
         "set_visibility",
         json!({"object": "plate", "node": "plate", "visible": false}),
     );
-    asks(&map_warnings(&env, "plate")[0][0], "plate");
+    // Not the exports, which refuse an object that is hidden as a whole.
+    let baked = env.call("bake_texture", json!({"object": "plate"})).json;
+    asks(&warnings(&baked)[0], "plate");
 }
 
 #[test]

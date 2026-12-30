@@ -1231,7 +1231,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and emissive maps that are used. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and emissive maps that are used. The PNG textures are optimized without loss: about 1 s at 1024 px, 10 s at 4096 px. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1244,7 +1244,7 @@ No parameters.
 
 ### export_scene_glb
 
-*read*. Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, as export_glb writes them. Example: export_scene_glb {"path":"exports/all.glb"}
+*read*. Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, optimized without loss as export_glb writes them. Hidden nodes are left out. Example: export_scene_glb {"path":"exports/all.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

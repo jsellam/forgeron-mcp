@@ -499,7 +499,8 @@ paint_decal {"object":"case","node":"case","name":"lamp","at":{"point":[0.1,0.05
    fixed or a deliberate choice.
 2. `preview_pose` on every moving part.
 3. `describe` for counts; `uv_stats` in texture mode (no overlaps, low distortion).
-4. `export_glb {"path":"exports/<name>.glb"}`.
+4. `export_glb {"path":"exports/<name>.glb"}`. For the web, bake at 1024 or 2048 px: exported textures are
+   optimized without loss, but 4096 px still weighs megabytes.
 5. `preview` opens the live viewer for the person reviewing the asset, if it is not open yet.
 
 ## CLI: using Forgeron MCP from a terminal

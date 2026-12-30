@@ -31,7 +31,7 @@ Prebuilt binaries: macOS (Apple Silicon, Intel), Linux (x86_64, arm64, glibc 2.3
 
 ## Build from source
 
-Needs Rust (see `rust-toolchain.toml`) and a C++ compiler (for the vendored xatlas).
+Needs Rust (see `rust-toolchain.toml`) and a C and C++ compiler (for the vendored xatlas, and for libdeflate, which compresses exported textures).
 
 ```sh
 cargo build --release
@@ -181,7 +181,7 @@ paint_noise    {"object":"house","selector":{"group":"roof"},"base":"#8B3A3A","v
 render_texture {"object":"house"}
 ```
 
-Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the textures automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG, and the other maps below when the object asks for them.
+Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the textures automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG, and the other maps below when the object asks for them. `export_glb` and `export_scene_glb` optimize these PNG files without loss: the same pixels in about a quarter fewer bytes, 8-bit RGB when a texture is opaque. Other agents can edit the object meanwhile, and the file holds the version of the response. The live preview does not optimize.
 
 **Materials.** By default an object has one color texture, with edges and shadows painted into it, on a matte material. `maps: "pbr"` makes it out of metal, varnish, stone or light instead, in either paint mode:
 
@@ -269,4 +269,4 @@ See `docs/DECISIONS.md` for design decisions taken during implementation and `do
 
 ## License
 
-Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Vendored xatlas: MIT (`crates/fm-uv/vendor/xatlas/LICENSE`).
+Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Vendored xatlas: MIT (`crates/fm-uv/vendor/xatlas/LICENSE`). Exported textures are compressed with oxipng (MIT) and libdeflate (MIT, C code built from source by the Apache-2.0 crates `libdeflater` and `libdeflate-sys`).

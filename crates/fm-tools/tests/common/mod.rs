@@ -215,3 +215,15 @@ pub fn glb_chunks(glb: &[u8]) -> (Value, &[u8]) {
     let (json, rest) = glb[20..].split_at(len);
     (serde_json::from_slice(json).unwrap(), &rest[8..])
 }
+
+/// The pixels of an image of a GLB as RGBA. Opaque textures are exported as RGB.
+pub fn rgba(image: &gltf::image::Data) -> Vec<u8> {
+    match image.format {
+        gltf::image::Format::R8G8B8A8 => image.pixels.clone(),
+        gltf::image::Format::R8G8B8 => {
+            let pixels = image.pixels.chunks(3);
+            pixels.flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+        }
+        other => panic!("{other:?}"),
+    }
+}

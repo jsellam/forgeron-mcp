@@ -6,8 +6,8 @@ use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
 use fm_core::{ToolError, ToolResult};
 use fm_export::{
-    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, NotFinite,
-    Tangents, TextureFilter, write_glb,
+    ExportMaterial, ExportMesh, ExportNode, ExportPbr, ExportScene, ExportStats, Glb, NotFinite,
+    OptimizePng, Tangents, TextureFilter, build_glb, optimize_png,
 };
 use fm_scene::paint::{Maps, PaintMode};
 use fm_scene::{MeshId, NodeId, Object};
@@ -76,7 +76,7 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors \
 (tangents for meshes with a normal map, or as `tangents` says). With maps=\"pbr\" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and \
-emissive maps that are used. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
+emissive maps that are used. The PNG textures are optimized without loss: about 1 s at 1024 px, 10 s at 4096 px. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief. Example: export_glb {\"object\":\"house\",\"path\":\"exports/house.glb\"}",
             export_glb,
         ),
         ToolSpec::new(
@@ -84,7 +84,7 @@ emissive maps that are used. `textures` lists the images written; `warnings` nam
             "export",
             Read,
             Server,
-            "Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, as export_glb writes them. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
+            "Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, optimized without loss as export_glb writes them. Hidden nodes are left out. Example: export_scene_glb {\"path\":\"exports/all.glb\"}",
             export_scene_glb,
         ),
     ]
@@ -239,7 +239,7 @@ fn do_export(
     filter: FilterParam,
     side_by_side: bool,
     tangents: Option<bool>,
-) -> ToolResult<(Vec<u8>, ExportStats)> {
+) -> ToolResult<Glb> {
     let mut nodes = Vec::new();
     let mut meshes: Vec<(MeshId, &Object)> = Vec::new();
     let mut mesh_index = BTreeMap::new();
@@ -326,7 +326,7 @@ fn do_export(
             Some(false) => Tangents::Never,
         },
     };
-    write_glb(&scene).map_err(|e| {
+    build_glb(&scene).map_err(|e| {
         let (object, why) = match e {
             NotFinite::Mesh(i) => {
                 let name = &scene.meshes[i].name;
@@ -383,19 +383,53 @@ fn with_warnings(mut answer: Value, warnings: Vec<String>) -> ToolOutput {
     ToolOutput::json(answer)
 }
 
+/// Refuse an export that has no visible faces: glTF forbids the empty lists of nodes and accessors
+/// it would write. `other_way` starts the hint.
+fn refuse_hidden(objs: &[&Object], include_hidden: bool, other_way: &str) -> ToolResult<()> {
+    let is_written = |o: &Object, id: NodeId| {
+        let mesh = o.node(id).mesh;
+        mesh.is_some_and(|m| o.mesh(m).face_count() > 0)
+            && (include_hidden || o.effective_visible(id))
+    };
+    let mut nodes = objs
+        .iter()
+        .flat_map(|o| o.subtree(o.root()).into_iter().map(move |id| (o, id)));
+    if nodes.any(|(o, id)| is_written(o, id)) {
+        return Ok(());
+    }
+    if objs.iter().all(|o| o.face_count() == 0) {
+        return Err(ToolError::invalid("the objects have no geometry to export"));
+    }
+    let hint = format!("{other_way}show nodes again with set_visibility");
+    Err(ToolError::invalid("nothing to export: every node with geometry is hidden").hint(hint))
+}
+
 fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
+    export_object(ctx, p, &optimize_png)
+}
+
+/// [`export_glb`] with `optimize` for its textures.
+fn export_object(
+    ctx: &ToolContext,
+    p: ExportParams,
+    optimize: &OptimizePng,
+) -> ToolResult<ToolOutput> {
     let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
-    let (bytes, stats, warnings, version) = ctx.engine.read(&p.object, |o| {
+    let (mut glb, warnings, version) = ctx.engine.read(&p.object, |o| {
         if o.face_count() == 0 {
             return Err(ToolError::invalid(format!(
                 "object '{}' has no geometry to export",
                 o.name
             )));
         }
-        let (b, s) = do_export(&[o], p.include_hidden, p.texture_filter, false, p.tangents)?;
+        refuse_hidden(&[o], p.include_hidden, "pass include_hidden=true, or ")?;
+        let glb = do_export(&[o], p.include_hidden, p.texture_filter, false, p.tangents)?;
         let warnings = Vec::from_iter(relief_warning(o, p.include_hidden));
-        Ok((b, s, warnings, o.version))
+        Ok((glb, warnings, o.version))
     })?;
+    // The objects are free again: this takes seconds for large textures.
+    glb.optimize_textures(optimize);
+    let (bytes, stats) = glb.write();
     write_atomic(&path, &bytes)?;
     let answer = json!({
         "object": p.object, "version": version, "path": path.display().to_string(),
@@ -406,6 +440,15 @@ fn export_glb(ctx: &ToolContext, p: ExportParams) -> ToolResult<ToolOutput> {
 }
 
 fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolOutput> {
+    export_objects(ctx, p, &optimize_png)
+}
+
+/// [`export_scene_glb`] with `optimize` for its textures.
+fn export_objects(
+    ctx: &ToolContext,
+    p: ExportSceneParams,
+    optimize: &OptimizePng,
+) -> ToolResult<ToolOutput> {
     let path = resolve_output(ctx, &p.path, "glb", p.allow_outside_project)?;
     let names = p
         .objects
@@ -414,13 +457,17 @@ fn export_scene_glb(ctx: &ToolContext, p: ExportSceneParams) -> ToolResult<ToolO
     if names.is_empty() {
         return Err(ToolError::invalid("there are no objects to export"));
     }
-    let (bytes, stats, warnings) = ctx.engine.read_many(&names, |objs| {
-        let (bytes, stats) = do_export(objs, false, p.texture_filter, true, p.tangents)?;
+    let (mut glb, warnings) = ctx.engine.read_many(&names, |objs| {
+        refuse_hidden(objs, false, "")?;
+        let glb = do_export(objs, false, p.texture_filter, true, p.tangents)?;
         let warnings = objs
             .iter()
             .filter_map(|o| Some(format!("{}: {}", o.name, relief_warning(o, false)?)));
-        Ok((bytes, stats, warnings.collect()))
+        Ok((glb, warnings.collect()))
     })?;
+    // The objects are free again: this takes seconds for large textures.
+    glb.optimize_textures(optimize);
+    let (bytes, stats) = glb.write();
     write_atomic(&path, &bytes)?;
     let answer = json!({
         "objects": names, "path": path.display().to_string(),
@@ -476,7 +523,8 @@ fn build_preview(all: &[&Object]) -> ToolResult<PreviewGlb> {
                 .sum::<usize>()
         })
         .sum();
-    let (bytes, stats) = do_export(&objs, false, FilterParam::Linear, objs.len() > 1, None)?;
+    let (bytes, stats) =
+        do_export(&objs, false, FilterParam::Linear, objs.len() > 1, None)?.write();
     Ok(PreviewGlb {
         bytes,
         versions,
@@ -484,4 +532,89 @@ fn build_preview(all: &[&Object]) -> ToolResult<PreviewGlb> {
         triangles: stats.triangles,
         vertices: stats.vertices,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, EngineConfig, registry};
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// Runs `export` and an edit of "box" that starts with the work on the first texture. Returns
+    /// the response and whether the edit ended before that work did.
+    fn edit_meanwhile(
+        engine: &Engine,
+        export: impl FnOnce(&ToolContext, &OptimizePng) -> ToolResult<ToolOutput>,
+    ) -> (Value, bool) {
+        let (start, started) = channel();
+        let (end, ended) = channel();
+        // Several threads optimize; a channel's end serves one.
+        let (start, ended) = (Mutex::new(Some(start)), Mutex::new(ended));
+        let in_time = Mutex::new(false);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                started.recv().expect("no texture was optimized");
+                let rename = |o: &mut Object| {
+                    let root = o.root();
+                    o.node_mut(root).name = "edited".into();
+                    Ok(())
+                };
+                let ctx = ToolContext::new(engine);
+                engine.mutate(&ctx, "box", rename).unwrap();
+                let _ = end.send(());
+            });
+            let optimize = |_: &[u8]| {
+                if let Some(start) = start.lock().unwrap().take() {
+                    start.send(()).unwrap();
+                    let wait = ended.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    *in_time.lock().unwrap() = wait.is_ok();
+                }
+                None
+            };
+            let answer = export(&ToolContext::new(engine), &optimize);
+            // Without a texture, the edit would wait forever.
+            start.lock().unwrap().take();
+            (answer.unwrap().json, *in_time.lock().unwrap())
+        })
+    }
+
+    #[test]
+    fn an_object_can_be_edited_while_its_textures_are_optimized() {
+        let dir = std::env::temp_dir().join(format!("fm-export-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(EngineConfig::new(&dir));
+        let call = |tool: &str, args: Value| {
+            let ctx = ToolContext::new(&engine);
+            registry().call(&ctx, tool, args).unwrap().json
+        };
+        call("create_object", json!({"object": "box"}));
+        call("create_box", json!({"object": "box", "size": [1, 1, 1]}));
+        let version = || engine.read("box", |o| Ok(o.version)).unwrap();
+        let root_in = |answer: &Value| {
+            let file = std::fs::read(answer["path"].as_str().unwrap()).unwrap();
+            let length = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+            let doc: Value = serde_json::from_slice(&file[20..20 + length]).unwrap();
+            doc["nodes"][0]["name"].as_str().unwrap().to_string()
+        };
+
+        let read = version();
+        let (answer, in_time) = edit_meanwhile(&engine, |ctx, optimize| {
+            let p = json!({"object": "box", "path": "one.glb"});
+            export_object(ctx, serde_json::from_value(p).unwrap(), optimize)
+        });
+        assert!(in_time, "the edit waited for export_glb");
+        // The response and the file are those of the version that was read.
+        assert_eq!(answer["version"], read);
+        assert_eq!(root_in(&answer), "box");
+        assert_eq!(version(), read + 1);
+
+        let (_, in_time) = edit_meanwhile(&engine, |ctx, optimize| {
+            let p = json!({"path": "all.glb"});
+            export_objects(ctx, serde_json::from_value(p).unwrap(), optimize)
+        });
+        assert!(in_time, "the edit waited for export_scene_glb");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

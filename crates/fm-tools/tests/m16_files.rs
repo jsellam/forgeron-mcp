@@ -526,6 +526,59 @@ fn a_hidden_object_does_not_change_which_one_is_named() {
     }
 }
 
+/// glTF has no way to write a scene without nodes, or meshes without accessors.
+#[test]
+fn an_export_that_would_show_nothing_is_refused() {
+    let env = Env::new("m16-export-hidden");
+    let show = |object: &str, node: &str, visible: bool| {
+        let args = json!({"object": object, "node": node, "visible": visible});
+        env.call("set_visibility", args);
+    };
+    for name in ["left", "right"] {
+        env.call("create_object", json!({"object": name}));
+        env.call(
+            "create_box",
+            json!({"object": name, "node": "part", "parent": name, "size": [1, 1, 1]}),
+        );
+    }
+    let one = json!({"object": "left", "path": "one.glb"});
+    let all = json!({"path": "all.glb"});
+    let refused = |tool: &str, args: &Value, hints: &[&str]| {
+        let e = env.err(tool, args.clone());
+        assert_eq!(e.code, fm_tools::ErrorCode::InvalidArgument);
+        assert!(e.message.contains("hidden"), "{}", e.message);
+        let hint = e.hint.unwrap();
+        assert!(hints.iter().all(|h| hint.contains(h)), "{hint}");
+        let file = args["path"].as_str().unwrap();
+        assert!(!env.engine.project_dir().join(file).exists());
+    };
+    // The root, or the only node that has faces.
+    for node in ["left", "part"] {
+        show("left", node, false);
+        refused("export_glb", &one, &["include_hidden", "set_visibility"]);
+        let mut args = one.clone();
+        args["include_hidden"] = json!(true);
+        env.call("export_glb", args);
+        std::fs::remove_file(env.engine.project_dir().join("one.glb")).unwrap();
+        // The other object is enough for a scene.
+        env.call("export_scene_glb", all.clone());
+        std::fs::remove_file(env.engine.project_dir().join("all.glb")).unwrap();
+
+        show("right", "right", false);
+        refused("export_scene_glb", &all, &["set_visibility"]);
+        // The preview shows an empty scene, as it does while an agent hides parts.
+        fm_tools::tools::export::preview_glb(&env.engine, &[]).unwrap();
+        show("right", "right", true);
+        show("left", node, true);
+    }
+    env.call("create_object", json!({"object": "empty"}));
+    let e = env.err(
+        "export_scene_glb",
+        json!({"objects": ["empty"], "path": "all.glb"}),
+    );
+    assert!(e.message.contains("no geometry"), "{}", e.message);
+}
+
 #[test]
 fn the_first_bad_node_is_named() {
     let env = Env::new("m16-not-finite-first");
