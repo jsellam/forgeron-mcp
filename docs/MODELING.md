@@ -349,13 +349,14 @@ outline matches from the reference's camera, and the remaining differences are d
   `{"image":{"path":"refs/logo.png","size":[0.2,0.1]},"fill":"#202028"}`. White is the shape, or the opaque part of a
   picture with transparency; the result says how much of it is inside, so set `invert` if it is the wrong part. Give the node more pixels first: `pack_uvs {"weights":{"head":3}}`, after the last
   `unwrap`. Calling it again with the same `name` replaces the drawing (another expression, another number).
-- **Share the texels out, last:** once painted, `pack_uvs {"detail":1}` shrinks the plain islands in favor of
-  the drawn ones; add `weights` for the parts seen up close. For a symmetric asset, model, unwrap, paint and pack one half,
-  then `mirror` it (or `join_nodes` a mirrored instance): both halves keep the same texels, twice as many, and the
-  drawings go with them. Drawings made with `symmetric` can be there before or after. Any other drawing made or changed after
-  `mirror` needs `mirror` with the same axis: without its image on the other half, it is hidden on both. Packing again afterwards would
-  separate the halves. After `make_unique` on a painted
-  instance, call `pack_uvs` before drawing on one of the two: until then they share their texels, and one hides the other. `array` does not carry drawings to its copies: draw after unwrapping them, or use `instance_node`.
+- **Share the texels out, last:** once painted, `pack_uvs {"detail":1}` shrinks the plain islands in favor of the
+  drawn ones; add `weights` for the parts seen up close. For a symmetric asset, model, unwrap, paint and pack one
+  half, then `mirror` it (or `join_nodes` a mirrored instance): both halves keep the same texels, twice as many, and
+  the drawings go with them. Drawings made with `symmetric` can be there before or after. Any other drawing made or
+  changed after `mirror` needs `mirror` with the same axis: without its image on the other half, it is hidden on both.
+  Packing again afterwards would separate the halves. After `make_unique` on a painted instance, call `pack_uvs`
+  before drawing on one of the two: until then they share their texels, and one hides the other. `array` does not
+  carry drawings to its copies: draw after unwrapping them, or use `instance_node`.
 - **Finishes make forms readable:** `set_finish` with `edges` (light band on convex edges, dark
   line in creases) and `ao` (darker recesses). Check them with `render_texture` channels
   `edges` and `ao`.
