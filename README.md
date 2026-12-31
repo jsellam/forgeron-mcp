@@ -20,6 +20,20 @@ These models were built and painted with Forgeron MCP. The views are rendered by
 
 ![A cartoon grumpy old man with a big red nose and a "Tel Aviv team" bucket hat, driving a blue number 1 go-kart, seen from four angles](docs/images/kart.png)
 
+## Real materials (PBR)
+
+Ask for metal, varnish, carbon fiber or glowing lights, and Forgeron MCP makes the texture maps that game engines use to light them.
+
+![A green armored helmet with a black visor, brushed metal parts, orange lights and a carbon fiber back, seen from four angles](docs/images/helmet.png)
+
+Rivets, vents, engravings and even the weave of the carbon fiber are painted, not modeled. They become a **normal map**, which makes light react as if the relief were there, without adding a single polygon:
+
+![The back of the helmet in four steps: the smooth gray mesh, its normal map, the gray mesh with the normal map showing vents, rivets and carbon weave, and the finished helmet](docs/images/helmet-normal-map.png)
+
+The exported `.glb` carries everything: color, normal, metallic, roughness, occlusion and emissive maps. This helmet has about 25,000 triangles. It is shown here with the photo studio lighting of the live preview.
+
+> *"Model a sci-fi helmet from this picture, with PBR materials: painted metal, a glossy black visor and a carbon fiber back."*
+
 ## Why try it
 
 - **Free.** Forgeron MCP is open source (MIT license). No subscription, no credits, no limit on the number of models. *(Your AI agent has its own pricing.)*

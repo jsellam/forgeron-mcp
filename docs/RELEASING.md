@@ -4,7 +4,7 @@ Releases are built by [dist](https://github.com/axodotdev/cargo-dist) 0.34 (`dis
 
 ## Each release
 
-1. Bump `version` in the root `Cargo.toml` (workspace); `cargo build` to refresh `Cargo.lock`.
+1. Bump `version` in the root `Cargo.toml` (workspace); `cargo build` to refresh `Cargo.lock`. Add a `## vX.Y.Z` section to `CHANGELOG.md`: dist puts it at the top of the GitHub release.
 2. Make sure CI is green (`fmt`, `clippy -D warnings`, tests on Linux, macOS, Windows, binary size < 15 MB).
 3. `dist plan` locally to check the artifact list.
 4. Commit, tag `vX.Y.Z`, push the tag. `release.yml` builds the five targets, creates the GitHub release with archives, checksums and the shell / PowerShell installers.

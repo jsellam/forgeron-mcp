@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "fm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy_mikktspace",
  "glam",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "fm-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fm-core",
  "glam",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "fm-paint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fm-core",
  "fm-scene",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "fm-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fm-core",
  "fontdue",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "fm-scene"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fm-core",
  "glam",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "fm-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "fm-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fm-core",
  "fm-export",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "fm-uv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "fm-core",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "forgeron-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
