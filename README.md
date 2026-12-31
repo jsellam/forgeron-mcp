@@ -140,7 +140,10 @@ You don't need to know these: your agent picks them for you.
 | Ready-made materials | Wood planks, stone bricks, rough stone, roof tiles, painted metal, fabric |
 | Hand-painted finishes | Lit edges, shaded creases, contact shadows, subtle color shifts |
 | Decals | Eyes, mouths, logos, numbers, dials, stripes, stains |
+| Real materials (PBR) | Metal, varnish, glow and relief such as rivets and engravings, exported as glTF texture maps |
 | Automatic UV unwrapping | Prepares surfaces for textures, with no effort from you |
+
+![A wooden crate with riveted metal corners and a brass plate engraved with two arrows, seen in the live preview](docs/images/showcase-pbr.png)
 
 ## Good to know
 

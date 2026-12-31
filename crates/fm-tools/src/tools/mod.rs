@@ -6,6 +6,7 @@ pub mod batch;
 pub mod common;
 pub mod decals;
 pub mod export;
+mod finish;
 pub mod history;
 pub mod modeling;
 pub mod nodes;
@@ -18,7 +19,9 @@ pub mod preview;
 pub mod primitives;
 pub mod reference;
 pub mod render;
+mod scale_advice;
 pub mod scene;
+mod symmetric;
 pub mod uv;
 
 /// All tool definitions, in catalog order.

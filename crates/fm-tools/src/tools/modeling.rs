@@ -1,6 +1,7 @@
 //! Modeling, selection and validation tools (§14.4, §14.5).
 
 use super::common::*;
+use super::decals::MAX_DECALS;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -10,7 +11,8 @@ use fm_core::{
     Axis, EdgeList, EdgeRef, ErrorCode, IdList, Mesh, OpReport, Selector, ToolError, ToolResult,
     format_ids,
 };
-use fm_scene::Object;
+use fm_paint::symmetry::{MirroredDrawing, mirror_drawings, reflection};
+use fm_scene::{MeshId, Object};
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,18 @@ pub fn mesh_op<R>(
     parent: Option<&str>,
     f: impl FnOnce(&mut Mesh, Mat4) -> ToolResult<R>,
 ) -> ToolResult<MeshOpOut<R>> {
+    mesh_op_then(ctx, object, node, parent, f, |_, _, r| Ok(r))
+}
+
+/// The same, then `then` in the same mutation, for what goes with the mesh in the object.
+fn mesh_op_then<R, S>(
+    ctx: &ToolContext,
+    object: &str,
+    node: Option<&str>,
+    parent: Option<&str>,
+    f: impl FnOnce(&mut Mesh, Mat4) -> ToolResult<R>,
+    then: impl FnOnce(&mut Object, MeshId, R) -> ToolResult<S>,
+) -> ToolResult<MeshOpOut<S>> {
     let ((r, rep, name, created, instances), version) =
         ctx.engine.mutate(ctx, object, |o: &mut Object| {
             let (id, created) = node_or_create(o, node, parent)?;
@@ -68,6 +82,7 @@ pub fn mesh_op<R>(
                 .filter(|&n| n != id)
                 .map(|n| o.node_name(n).to_string())
                 .collect();
+            let r = then(o, mid, r)?;
             Ok((r, rep, name, created, instances))
         })?;
     Ok(MeshOpOut {
@@ -743,7 +758,7 @@ Example: array {\"object\":\"fence\",\"node\":\"posts\",\"count\":6,\"offset\":[
             Mutate,
             Object,
             "Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. \
-Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. Example: mirror {\"object\":\"car\",\"node\":\"body\",\"axis\":\"x\"}",
+Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. The new faces share the texels of the old ones: paint and pack the UVs of the half first, and its drawings get their mirror image too (`drawings_mirrored`). A drawing made afterwards needs `mirror` in paint_decal. Example: mirror {\"object\":\"car\",\"node\":\"body\",\"axis\":\"x\"}",
             mirror,
         ),
         ToolSpec::new(
@@ -1214,25 +1229,78 @@ fn scale(ctx: &ToolContext, p: ScaleParams) -> ToolResult<ToolOutput> {
 }
 
 fn mirror(ctx: &ToolContext, p: MirrorParams) -> ToolResult<ToolOutput> {
-    let out = mesh_op(ctx, &p.object, p.node.as_deref(), None, |mesh, world| {
-        if p.space == ParamSpace::World {
-            let inv = world.inverse();
-            let origin = inv.transform_point3(Vec3::ZERO);
-            let n = (Mat3::from_mat4(world).transpose() * p.axis.unit()).normalize_or_zero();
-            ops::mirror_plane(mesh, origin, n, p.merge_threshold)
-        } else {
-            ops::mirror(mesh, p.axis, p.merge_threshold)
-        }
-    })?;
-    Ok(finish(
+    let out = mesh_op_then(
+        ctx,
         &p.object,
-        &out,
-        json!({
-            "faces_created": ids(out.r.faces_created.iter().copied()),
-            "welded_vertices": ids(out.r.welded_vertices.iter().copied()),
-            "plane_faces_deleted": ids(out.r.faces_deleted.iter().copied()),
-        }),
-    ))
+        p.node.as_deref(),
+        None,
+        |mesh, world| {
+            let (origin, n) = if p.space == ParamSpace::World {
+                let n = Mat3::from_mat4(world).transpose() * p.axis.unit();
+                (
+                    world.inverse().transform_point3(Vec3::ZERO),
+                    n.normalize_or_zero(),
+                )
+            } else {
+                (Vec3::ZERO, p.axis.unit())
+            };
+            let r = ops::mirror_plane(mesh, origin, n, p.merge_threshold)?;
+            Ok((r, reflection(origin, n)))
+        },
+        |o, mesh, (r, across)| {
+            let originals = r.originals.iter().copied().collect();
+            let drawings = mirror_drawings(o, mesh, across, &originals, MAX_DECALS)?;
+            Ok((r, drawings))
+        },
+    )?;
+    let (r, drawings) = &out.r;
+    let mut extra = json!({
+        "faces_created": ids(r.faces_created.iter().copied()),
+        "welded_vertices": ids(r.welded_vertices.iter().copied()),
+        "plane_faces_deleted": ids(r.faces_deleted.iter().copied()),
+    });
+    describe_mirrored(drawings, extra.as_object_mut().unwrap());
+    Ok(finish(&p.object, &out, extra))
+}
+
+/// Say that `flip: false` was turned off in these drawings.
+pub(super) fn flip_warning(names: &[String]) -> String {
+    format!(
+        "the mirrored copy of these drawings is on the texels of the drawing, or needs an image of its own, so every shape is flipped in it now (`flip`: false does not hold): '{}'",
+        names.join("', '")
+    )
+}
+
+/// Say which drawings follow the new half, and what may surprise.
+pub(super) fn describe_mirrored(drawings: &[MirroredDrawing], m: &mut Map<String, Value>) {
+    let mirrored = drawings.iter().filter(|d| d.image);
+    let list: Vec<Value> = mirrored
+        .map(|d| match &d.added {
+            Some(added) => json!({ "name": d.name, "added": added }),
+            None => json!({ "name": d.name }),
+        })
+        .collect();
+    if !list.is_empty() {
+        m.insert("drawings_mirrored".into(), json!(list));
+    }
+    let named = |f: fn(&MirroredDrawing) -> bool| -> Option<Vec<String>> {
+        let names = drawings.iter().filter(|d| f(d));
+        let names: Vec<String> = names.map(|d| d.name.clone()).collect();
+        (!names.is_empty()).then_some(names)
+    };
+    let warnings: Vec<String> = [
+        named(|d| d.crosses).map(|n| format!(
+            "drawings that cross the plane and are not symmetric now show their mirror image over the half that was there: '{}'. Draw them with `symmetric` in paint_decal",
+            n.join("', '")
+        )),
+        named(|d| d.flipped).map(|n| flip_warning(&n)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !warnings.is_empty() {
+        m.insert("warnings".into(), json!(warnings));
+    }
 }
 
 fn array(ctx: &ToolContext, p: ArrayParams) -> ToolResult<ToolOutput> {

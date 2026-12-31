@@ -9,10 +9,12 @@ rust-version.workspace = true
 [dependencies]
 fm-core.workspace = true
 glam.workspace = true
-bevy_mikktspace = "1"
+oxipng = { version = "10.2", default-features = false, features = ["parallel"] }
+rayon.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+png = "0.18"
 gltf = { version = "1.4", default-features = false, features = ["import", "names", "utils"] }
 
 [lints]

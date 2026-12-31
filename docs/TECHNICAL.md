@@ -4,7 +4,7 @@ Forgeron MCP is a headless, CPU-only 3D modeling engine for low-poly game assets
 
 Agents create objects, place primitives, extrude / inset / bevel / loop-cut them, organise parts into node hierarchies with pivots, look at their work through six-view orthographic renders or perspective cameras, compare it with a reference picture, and export glTF binary (`.glb`).
 
-> Status: milestone M15: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), daemon, CLI, multiple agents.
+> Status: milestone M16: modeling (including extruded outlines, limbs grown step by step, tapered / beveled boxes, tubes, tori, lathe, sweep, arrays, bridges, smoothing groups, edge selectors, parts placed on faces), atomic batches, rendering (orthographic views and perspective cameras, reference comparison with silhouettes and camera fitting), z-fighting and planted-piece checks, GLB export, history, persistence, pivots, picking, UVs, painting (including hand-painted textures: patterns, color ramps, edge highlights, ambient occlusion, material presets, drawings projected on surfaces), PBR materials (metal, roughness, emitted light, occlusion, normal maps from drawn relief and rounded edges, images as decals), daemon, CLI, multiple agents.
 
 ## Quick start (Claude Code, about 2 minutes)
 
@@ -31,7 +31,7 @@ Prebuilt binaries: macOS (Apple Silicon, Intel), Linux (x86_64, arm64, glibc 2.3
 
 ## Build from source
 
-Needs Rust (see `rust-toolchain.toml`) and a C++ compiler (for the vendored xatlas).
+Needs Rust (see `rust-toolchain.toml`) and a C and C++ compiler (for the vendored xatlas, and for libdeflate, which compresses exported textures).
 
 ```sh
 cargo build --release
@@ -111,7 +111,7 @@ forgeron-mcp preview house                    # opens a three.js viewer in your 
 forgeron-mcp preview --open false             # only print the URL
 ```
 
-The page shows the model as `export_glb` would write it and follows every edit as it is made, so you can watch an agent work. The parts an edit changed light up for a moment, and a list at the bottom left names the latest edits (tool, object, parts, version; click one to show its object); both can be turned off in the panel. The camera follows the model as it grows until you move it, then stays where you put it, even when the object is deleted and built again; `F` hands it back. Drag to orbit, right-drag to pan, scroll to zoom, `F` frames the model, `W` cycles the view modes (shaded, shaded with wireframe or polygon edges, wireframe, edges). The side panel sets the sun, sky and environment light, exposure and tone mapping, the cast shadow, the ground (solid, shadow only, none), SSAO (GTAO) and the grid; settings are remembered by the browser. The corner shows faces, triangles, vertices, and draw calls for the model and for the whole frame. Agents open the same page with the `preview` MCP tool.
+The page shows the model as `export_glb` would write it and follows every edit as it is made, so you can watch an agent work. The parts an edit changed light up for a moment, and a list at the bottom left names the latest edits (tool, object, parts, version; click one to show its object); both can be turned off in the panel. The camera follows the model as it grows until you move it, then stays where you put it, even when the object is deleted and built again; `F` hands it back. Drag to orbit, right-drag to pan, scroll to zoom, `F` frames the model, `W` cycles the view modes (shaded, shaded with wireframe or polygon edges, wireframe, edges). The list of modes in the panel also shows one map at a time, unlit and with its stored values: base color, normal, roughness, metallic, occlusion, emissive; an object without that map shows the value it has instead. The side panel sets the sun, sky and environment light, exposure and tone mapping, the cast shadow, the ground (solid, shadow only, none), SSAO (GTAO) and the grid; settings are remembered by the browser. Objects with `maps: "pbr"` have their own environment to reflect (a studio, a photo studio with two softboxes, or an outdoor sky, all drawn by the page), with its rotation and intensity, and a strength for their baked occlusion, which is 0.5 while SSAO is on and 1 otherwise until you set it. Turning off "Environment light" (Lighting) turns off this environment too. Other objects keep the same light whatever these settings. The corner shows faces, triangles, vertices, and draw calls for the model and for the whole frame. Agents open the same page with the `preview` MCP tool.
 
 The viewer is served by the daemon on `127.0.0.1` under a random path, read-only, and only answers requests addressed to the loopback host. Its address is kept in `.forgeron-mcp/preview.json`, so a page left open reconnects by itself when the daemon restarts. three.js is loaded from the jsDelivr CDN (pinned to 0.187.0), so the page needs internet access. Set `FORGERON_MCP_NO_BROWSER=1` to never launch a browser.
 
@@ -181,7 +181,56 @@ paint_noise    {"object":"house","selector":{"group":"roof"},"base":"#8B3A3A","v
 render_texture {"object":"house"}
 ```
 
-Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the texture automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG.
+Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split by modeling keep their paint. Renders and exports bake the textures automatically. The GLB carries one material per object, with the palette or baked texture embedded as PNG, and the other maps below when the object asks for them. `export_glb` and `export_scene_glb` optimize these PNG files without loss: the same pixels in about a quarter fewer bytes, 8-bit RGB when a texture is opaque. Other agents can edit the object meanwhile, and the file holds the version of the response. When two exports write the same path, the one that started later stays on disk, whichever ends first; the other says so in its `warnings`. An object that shows nothing brings no material or texture into the file. The live preview does not optimize.
+
+**Materials.** By default an object has one color texture, with edges and shadows painted into it, on a matte material. `maps: "pbr"` makes it out of metal, varnish, stone or light instead, in either paint mode:
+
+```text
+set_paint_mode {"object":"house","mode":"texture","maps":"pbr"}
+set_finish     {"object":"house","selector":{"group":"gutter"},"surface":{"metallic":1,"roughness":0.35}}
+set_finish     {"object":"house","edges":{"wear":0.4,"wear_metallic":1},"ao":{"strength":0.6}}
+```
+
+**Maps.** With `maps: "color"` (the default) the material is the color texture alone, `metallicFactor` 0 and `roughnessFactor` 1. With `"pbr"`, only the maps that are used are written:
+
+| glTF | Holds | Written when |
+|---|---|---|
+| `baseColorTexture` | the paint, without painted light or shadows (sRGB) | always |
+| `normalTexture` | relief and rounded edges, tangent space, green up | it is not neutral everywhere |
+| `metallicRoughnessTexture` | roughness in green, metallic in blue (linear) | metallic or roughness vary, or something is occluded; otherwise they are factors |
+| `occlusionTexture` | occlusion, in the red of the same image | something is occluded |
+| `emissiveTexture` | color × strength, scaled to at most 1 (sRGB), with `KHR_materials_emissive_strength` when the scale is over 1 (not required to open the file) | something glows |
+
+Occlusion gathers ray-cast AO times `ao.strength`, creases, and the cavities of joints and engravings (`relief.cavity`). `edges.highlight` is painted light and is left out; `edges.wear` mixes another material in along convex edges. A pattern's joints are always matte non-metal. In palette mode each entry has its own material (`set_palette_color`), the metallic-roughness and emissive maps use the palette's layout, and there is no normal or occlusion map. `tangents` on the export tools is automatic when left out: written for the meshes that have a normal map. `export_glb` and `export_scene_glb` list the images they wrote with their sizes. `render_texture` shows one channel at a time: `color`, `edges`, `ao`, `roughness`, `metallic`, `occlusion`, `emissive`, `normal` or `height`. Switching `maps` alone loses no setting; converting to palette mode with maps `"color"` drops materials.
+
+**Height.** One function gives the height, in meters, of the surface at a point: the relief of the paint operation (`set_finish` `relief`: joints of a pattern, fine `grain`) plus the relief of the decals that reach it (`height` and `bevel` of their shapes). Within a decal, shapes with the same height and clip shape form one relief, where the highest rise wins; different heights, and separate decals, add up. The shape of the mesh does not change. The normal map is the slope of that function, measured across one texel in the mesh's local space, so UV seams and island rotation do not matter; slopes are capped at 75°. A bevel follows a named curve of the distance to the outline, from the outline inward: `smoothstep` (default), `linear`, `cubic_in`, `cubic_out`, `cubic_in_out` or `circ_out`. `edges.round` adds to the normal map a rounding of hard edges; keep it under the width of the faces beside the edge.
+
+**Border of the islands.** The color of each UV island is spread over `padding_px` texels around it, for the smaller copies of the texture that viewers show from afar. With `maps: "pbr"` the default is max(4, resolution / 256): 4 up to 1024, 8 at 2048, 16 at 4096.
+
+**Mirrored meshes.** `mirror` gives the new faces the UVs of the old ones, so both halves show the same texels. The drawings that reach the mirrored faces get their mirror image, unless they have it or are symmetric. Where a face shares its texels with its mirror image, each shape of a drawing is painted once, with the largest coverage of its images, so that nothing is painted twice at the plane. The images that a second plane makes are in another drawing, `<name>_mirror`, right after the first: both are baked as one, as long as the first is not drawn again with other shapes or removed.
+
+**Relief.** `render` lights an object with its normal map as glTF viewers do, so an engraving or a rivet can be checked without opening the file. It also shows what those viewers get wrong. The tools say so in `warnings`, with `maps: "pbr"` only:
+
+| Warning | When | Tools |
+|---|---|---|
+| Relief too fine | a line or joint under 3 texels, a bevel or rounded edge under 2, a pixel of a height map under 1; names the resolution that is enough, and the `pack_uvs` weight when other nodes can give up texels | `set_finish`, `paint_material`, `paint_decal`, `bake_texture` |
+| Mirrored nodes | relief on a node with a negative scale: some viewers show it inverted | `bake_texture`, `export_glb`, `export_scene_glb` |
+| Uneven scale | relief on a node whose largest world scale is over 1.05 times its smallest: it looks too steep or too flat | `bake_texture`, `export_glb`, `export_scene_glb` |
+
+The last two give the calls that apply the scale of one node to its mesh and keep its place, its pivot and its drawings; bake again for the next node.
+
+**Images.** `paint_decal` draws a PNG or JPEG file as a shape or as a height map:
+
+```text
+paint_decal {"object":"house","name":"sign","at":{"point":[0,1.5,2],"normal":[0,0,1]},
+             "shapes":[{"image":{"path":"refs/logo.png","size":[0.4,0.2]},"fill":"#202028","height":-0.02,"bevel":0.08}]}
+paint_decal {"object":"house","name":"carving","at":{"point":[1,1.5,2],"normal":[0,0,1]},
+             "shapes":[{"image":{"path":"refs/carving.png","size":[0.5,0.5],"mode":"height"},"height":0.01}]}
+```
+
+With `mode: "mask"` (default) the image is a black and white shape: its opaque part if it has transparency, else its white part, and `invert` swaps them. With `mode: "height"` it is a height map: mid-grey is the surface, white `+height`, black `-height`. Files over 64 MB or 8192 px on a side are refused. The pixels are copied into the object and saved in its `.mfo` as a grayscale PNG of at most 1024 px on a side, 16 bits when the file has 16: about 30 KB for a logo, 2 MB at most. The file is not read again.
+
+**Scene files.** A `.mfo` file is the magic `MFOBJ`, a format version and the object encoded with postcard, images and checkpoints included. This build writes version 5 and also reads versions 3 and 4, checkpoints included: their objects get `maps: "color"` and bake as before. A file is rewritten in version 5 at its next change, and older builds then refuse it. Images that neither the object nor its checkpoints use are left out when saving. A damaged file whose nodes are not a tree, or whose texture resolution or padding is out of range, is refused as unreadable. Other damage can load; an object with infinite or missing numbers in its geometry is not exported, and a material out of range is brought back in it.
 
 ## Conventions
 
@@ -204,7 +253,7 @@ Paint belongs to faces, not to texels. It survives a re-unwrap, and faces split 
 | History | `undo`, `redo`, `checkpoint`, `rollback`, `list_checkpoints`, `delete_checkpoint` |
 | Pivots | `set_pivot` (presets, face/edge/vertex/point, `align_to`), `preview_pose` |
 | UV | `mark_seams`, `clear_seams`, `auto_seams`, `unwrap` (auto, seams, box, planar, cylinder), `pack_uvs`, `uv_stats`, `render_uvs` |
-| Paint | `set_paint_mode` (palette, texture), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `clear_paint`, `bake_texture`, `render_texture` |
+| Paint | `set_paint_mode` (palette, texture; maps color, pbr), `get_palette`, `set_palette_color`, `paint_faces`, `paint_group`, `paint_gradient`, `paint_noise`, `paint_ramp`, `paint_pattern`, `paint_material`, `set_finish`, `paint_decal`, `list_decals`, `remove_decal`, `clear_paint`, `bake_texture`, `render_texture` |
 | Render | `render` (six views, overlays: edges, seams, pivots, vertex/face IDs, grid; `region` zoom), `render_ids` (faces in distinct colors with ID labels), `pick_faces` (faces visible in grid cells, a rectangle or a point), `preview` (live three.js viewer in the browser) |
 | Export | `export_glb`, `export_scene_glb` |
 
@@ -220,4 +269,4 @@ See `docs/DECISIONS.md` for design decisions taken during implementation and `do
 
 ## License
 
-Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Vendored xatlas: MIT (`crates/fm-uv/vendor/xatlas/LICENSE`).
+Code: MIT. Embedded font Space Mono: SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Vendored xatlas: MIT (`crates/fm-uv/vendor/xatlas/LICENSE`). Exported textures are compressed with oxipng (MIT) and libdeflate (MIT, C code built from source by the Apache-2.0 crates `libdeflater` and `libdeflate-sys`).

@@ -25,13 +25,28 @@ pub fn multiply(a: Rgba, b: Rgba) -> Rgba {
     }))
 }
 
-fn linear(v: u8) -> f32 {
+/// A 0-1 value as a byte.
+pub(crate) fn unit(v: f32) -> u8 {
+    byte(255.0 * v)
+}
+
+/// Linear value (0-1) of an sRGB byte.
+pub(crate) fn linear(v: u8) -> f32 {
     let v = v as f32 / 255.0;
     if v <= 0.04045 {
         v / 12.92
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// sRGB byte of a linear value (0-1).
+pub(crate) fn srgb(v: f32) -> u8 {
+    unit(if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    })
 }
 
 /// Mean of sRGB colors in linear light, weighted by their alpha; `None` for no color.
@@ -50,14 +65,7 @@ pub fn average(colors: &[[u8; 4]]) -> Option<[u8; 4]> {
             .map(|c| linear(c[k]) * c[3] as f32)
             .sum::<f32>()
             / alpha;
-        byte(
-            255.0
-                * if v <= 0.003_130_8 {
-                    v * 12.92
-                } else {
-                    1.055 * v.powf(1.0 / 2.4) - 0.055
-                },
-        )
+        srgb(v)
     });
     out[3] = byte(alpha / colors.len() as f32);
     Some(out)

@@ -4,6 +4,8 @@ use crate::decal::Decal;
 use crate::object::NodeId;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// An RGBA8 color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,6 +39,7 @@ impl Rgba {
     }
 }
 
+// Stored in files of every version: append variants only.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -45,6 +48,20 @@ pub enum PaintMode {
     #[default]
     Palette,
     Texture,
+}
+
+/// The textures an object is made of.
+// Stored in files of every version: append variants only.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Maps {
+    /// One color texture on a matte material. Occlusion and edges are painted into it.
+    #[default]
+    Color,
+    /// Every map a glTF material can use.
+    Pbr,
 }
 
 /// Maximum palette entries.
@@ -59,6 +76,7 @@ pub const PALETTE_CELL: u32 = 4;
 pub const UNPAINTED_CELL: u32 = 256;
 
 /// Coordinate space of a gradient.
+// Stored in files of every version: append variants only.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -71,6 +89,7 @@ pub enum PaintSpace {
 
 /// What a paint operation does to its faces. Every kind fully determines the color, so
 /// a face shows the last operation applied to it.
+// Stored in files of every version: append variants only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PaintKind {
     Fill {
@@ -123,6 +142,7 @@ pub enum PaintKind {
 }
 
 /// Procedural patterns of [`PaintKind::Pattern`].
+// Stored in files of every version: append variants only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PatternKind {
@@ -133,6 +153,7 @@ pub enum PatternKind {
 }
 
 /// Edge band profile.
+// Stored in files of every version: append variants only.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -143,6 +164,28 @@ pub enum Falloff {
     Hard,
     /// A gradient from the edge to the band's border.
     Soft,
+}
+
+/// How a bevel rises, from the outline (0) inward to the plateau (1).
+// Stored in files of every version: append variants only.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BevelCurve {
+    /// Flat chamfer with two crisp edges.
+    Linear,
+    /// Smooth start, crisp top edge.
+    CubicIn,
+    /// Steep start, rounded top.
+    CubicOut,
+    /// Soft at both ends, steep in the middle.
+    CubicInOut,
+    /// Soft at both ends, gentler than `cubic_in_out`.
+    #[default]
+    Smoothstep,
+    /// Quarter circle.
+    CircOut,
 }
 
 /// Defines a finish section and its sparse override: same fields, each optional.
@@ -187,6 +230,17 @@ finish_section!(
         /// 0-1: noise-modulated band width.
         irregularity: f32 = 0.3,
         falloff: Falloff = Falloff::Hard,
+        /// 0-1: how much another material, such as bare metal, shows along convex edges.
+        /// It uses the band of the highlight.
+        wear: f32 = 0.0,
+        wear_tint: Rgba = Rgba([0xC8, 0xCC, 0xD0, 255]),
+        /// 0-1.
+        wear_metallic: f32 = 1.0,
+        /// 0-1.
+        wear_roughness: f32 = 0.35,
+        /// Distance in meters over which hard edges are shaded as if rounded. Keep it under the
+        /// width of the faces beside the edge: over narrower ones it breaks off where they end.
+        round: f32 = 0.0,
     }
 );
 
@@ -212,12 +266,48 @@ finish_section!(
     }
 );
 
+finish_section!(
+    /// The material under the light. The defaults are a matte, non-metallic surface.
+    SurfaceFinish / SurfaceOverride {
+        /// 0-1.
+        metallic: f32 = 0.0,
+        /// 0-1.
+        roughness: f32 = 1.0,
+        /// 0-1: noise added to the roughness, at `variation.scale`.
+        roughness_variation: f32 = 0.0,
+        emissive: Rgba = Rgba([0, 0, 0, 255]),
+        /// 0-100, multiplies `emissive`.
+        emissive_strength: f32 = 1.0,
+    }
+);
+
+finish_section!(
+    /// Relief of a paint operation, shown by the normal map.
+    ReliefFinish / ReliefOverride {
+        /// Depth of a pattern's joints in meters.
+        joint: f32 = 0.0,
+        /// Width in meters of the slope from the joint to the top of the cell
+        /// (0 = the joint depth, or the grain height without a joint).
+        bevel: f32 = 0.0,
+        bevel_curve: BevelCurve = BevelCurve::Smoothstep,
+        /// Height of the fine relief in meters.
+        grain: f32 = 0.0,
+        /// Feature size in meters of the grain of fills and gradients. Other operations
+        /// use their own noise.
+        grain_scale: f32 = 0.01,
+        /// 0-1: how much joints and engraved shapes darken the occlusion map.
+        cavity: f32 = 0.5,
+    }
+);
+
 /// Geometry-driven effects applied over paint operations when baking.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Finish {
     pub edges: EdgeFinish,
     pub ao: AoFinish,
     pub variation: VariationFinish,
+    pub surface: SurfaceFinish,
+    pub relief: ReliefFinish,
 }
 
 /// Sparse override of [`Finish`], carried by a paint operation.
@@ -226,6 +316,8 @@ pub struct FinishOverride {
     pub edges: EdgeOverride,
     pub ao: AoOverride,
     pub variation: VariationOverride,
+    pub surface: SurfaceOverride,
+    pub relief: ReliefOverride,
 }
 
 impl Finish {
@@ -235,6 +327,8 @@ impl Finish {
             edges: self.edges.resolve(&o.edges),
             ao: self.ao.resolve(&o.ao),
             variation: self.variation.resolve(&o.variation),
+            surface: self.surface.resolve(&o.surface),
+            relief: self.relief.resolve(&o.relief),
         }
     }
 }
@@ -245,10 +339,31 @@ impl FinishOverride {
         self.edges.merge(&newer.edges);
         self.ao.merge(&newer.ao);
         self.variation.merge(&newer.variation);
+        self.surface.merge(&newer.surface);
+        self.relief.merge(&newer.relief);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.edges.is_empty() && self.ao.is_empty() && self.variation.is_empty()
+        self.edges.is_empty()
+            && self.ao.is_empty()
+            && self.variation.is_empty()
+            && self.surface.is_empty()
+            && self.relief.is_empty()
+    }
+
+    /// Unset the material settings: `surface`, `relief`, and the wear and rounding of the
+    /// edges. The other fields change how the paint looks, not what it is made of: they stay.
+    pub fn clear_material(&mut self) {
+        self.surface = SurfaceOverride::default();
+        self.relief = ReliefOverride::default();
+        self.edges = EdgeOverride {
+            wear: None,
+            wear_tint: None,
+            wear_metallic: None,
+            wear_roughness: None,
+            round: None,
+            ..self.edges
+        };
     }
 }
 
@@ -291,6 +406,10 @@ pub struct PaintData {
     pub finish: Finish,
     /// Drawings baked over the paint, in order (texture mode).
     pub decals: Vec<Decal>,
+    /// The textures to make. Settings the current value does not use are kept.
+    pub maps: Maps,
+    /// Material of the palette entries that have one, by index.
+    pub palette_surface: BTreeMap<u16, SurfaceOverride>,
 }
 
 impl Default for PaintData {
@@ -300,14 +419,32 @@ impl Default for PaintData {
             palette: Vec::new(),
             ops: Vec::new(),
             resolution: 512,
-            padding: 4,
+            padding: PaintData::PADDING,
             finish: Finish::default(),
             decals: Vec::new(),
+            maps: Maps::Color,
+            palette_surface: BTreeMap::new(),
         }
     }
 }
 
 impl PaintData {
+    /// The `padding` of a new object.
+    pub const PADDING: u32 = 4;
+    /// The largest `padding`.
+    pub const MAX_PADDING: u32 = 64;
+
+    /// The default `padding` of PBR maps. Viewers shrink a large texture until it fits the
+    /// screen: a border that is thin for its size lets the background show along the seams.
+    pub fn pbr_padding(resolution: u32) -> u32 {
+        (resolution / 256).max(PaintData::PADDING)
+    }
+
+    /// Whether a texture can have this resolution.
+    pub fn is_resolution(r: u32) -> bool {
+        (64..=4096).contains(&r) && r.is_power_of_two()
+    }
+
     /// Color of a face given its palette slot.
     pub fn face_color(&self, slot: Option<u16>) -> Rgba {
         slot.and_then(|i| self.palette.get(i as usize).copied())
@@ -319,6 +456,28 @@ impl PaintData {
         if let Some(i) = self.palette.iter().position(|&c| c == color) {
             return Some(i as u16);
         }
+        self.push_color(color)
+    }
+
+    /// First entry with this color and exactly this material, added if needed. `None` when
+    /// the palette is full.
+    pub fn find_or_add_material(&mut self, c: Rgba, s: &SurfaceOverride) -> Option<u16> {
+        let same = |(i, &color): (usize, &Rgba)| {
+            let material = self.palette_surface.get(&(i as u16));
+            color == c && material.copied().unwrap_or_default() == *s
+        };
+        if let Some(i) = self.palette.iter().enumerate().position(same) {
+            return Some(i as u16);
+        }
+        let i = self.push_color(c)?;
+        if !s.is_empty() {
+            self.palette_surface.insert(i, *s);
+        }
+        Some(i)
+    }
+
+    /// Append an entry with no material. `None` when the palette is full.
+    fn push_color(&mut self, color: Rgba) -> Option<u16> {
         if self.palette.len() >= PALETTE_MAX {
             return None;
         }
@@ -342,27 +501,26 @@ impl PaintData {
 
     /// The palette as an RGBA texture (see [`PALETTE_COLS`]).
     pub fn palette_texture(&self) -> Texture {
+        self.swatches(Rgba::UNPAINTED.0, |i| self.palette[i as usize].0)
+    }
+
+    /// A texture with the palette's layout: `entry` gives the pixel of each entry, and the
+    /// rest, unpainted cell included, is `unpainted`.
+    pub fn swatches(&self, unpainted: [u8; 4], entry: impl Fn(u16) -> [u8; 4]) -> Texture {
         let w = PALETTE_COLS * PALETTE_CELL;
         let h = ((PALETTE_ROWS + 1) * PALETTE_CELL).next_power_of_two();
         let mut t = Texture {
             width: w,
             height: h,
-            rgba: vec![Rgba::UNPAINTED.0; (w * h) as usize],
+            rgba: vec![unpainted; (w * h) as usize],
         };
-        for cell in 0..=UNPAINTED_CELL {
-            let c = if cell == UNPAINTED_CELL {
-                Rgba::UNPAINTED
-            } else {
-                match self.palette.get(cell as usize) {
-                    Some(c) => *c,
-                    None => continue,
-                }
-            };
+        for cell in 0..self.palette.len().min(PALETTE_MAX) as u32 {
+            let c = entry(cell as u16);
             let (cx, cy) = (cell % PALETTE_COLS, cell / PALETTE_COLS);
             for y in 0..PALETTE_CELL {
                 for x in 0..PALETTE_CELL {
                     let i = ((cy * PALETTE_CELL + y) * w + cx * PALETTE_CELL + x) as usize;
-                    t.rgba[i] = c.0;
+                    t.rgba[i] = c;
                 }
             }
         }
@@ -389,6 +547,12 @@ impl Texture {
 
     /// Bilinear sample at a UV (v down), clamped to the edge like the glTF export sampler.
     pub fn sample_bilinear(&self, uv: Vec2) -> [u8; 4] {
+        self.sample_decoded(uv, |t| t.map(f32::from))
+            .map(|v| v.round() as u8)
+    }
+
+    /// As [`Self::sample_bilinear`], but `decode` turns each texel into the values to blend.
+    pub fn sample_decoded(&self, uv: Vec2, decode: impl Fn([u8; 4]) -> [f32; 4]) -> [f32; 4] {
         let (w, h) = (self.width as i64, self.height as i64);
         let x = uv.x * self.width as f32 - 0.5;
         let y = uv.y * self.height as f32 - 0.5;
@@ -396,7 +560,7 @@ impl Texture {
         let (fx, fy) = (x - x0, y - y0);
         let px = |xi: i64, yi: i64| {
             let (xi, yi) = (xi.clamp(0, w - 1), yi.clamp(0, h - 1));
-            self.rgba[(yi * w + xi) as usize]
+            decode(self.rgba[(yi * w + xi) as usize])
         };
         let (x0, y0) = (x0 as i64, y0 as i64);
         let (a, b, c, d) = (
@@ -406,10 +570,48 @@ impl Texture {
             px(x0 + 1, y0 + 1),
         );
         std::array::from_fn(|k| {
-            let top = a[k] as f32 * (1.0 - fx) + b[k] as f32 * fx;
-            let bot = c[k] as f32 * (1.0 - fx) + d[k] as f32 * fx;
-            (top * (1.0 - fy) + bot * fy).round() as u8
+            let top = a[k] * (1.0 - fx) + b[k] * fx;
+            let bot = c[k] * (1.0 - fx) + d[k] * fx;
+            top * (1.0 - fy) + bot * fy
         })
+    }
+}
+
+/// The textures and factors of an object's material, as glTF defines them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapSet {
+    /// Base color, sRGB.
+    pub color: Arc<Texture>,
+    /// Tangent-space normals, green up.
+    pub normal: Option<Arc<Texture>>,
+    /// Occlusion in red, roughness in green, metallic in blue, linear. `None` when the
+    /// factors below say it all.
+    pub orm: Option<Arc<Texture>>,
+    /// Emitted light divided by `emissive_strength`, sRGB. `None` when nothing glows.
+    pub emissive: Option<Arc<Texture>>,
+    /// Whether the red of `orm` holds occlusion (it is white otherwise).
+    pub occlusion: bool,
+    /// Multiplies the blue of `orm`: 1 when there is an `orm`, else the value everywhere.
+    pub metallic: f32,
+    /// Multiplies the green of `orm`, as `metallic` does the blue.
+    pub roughness: f32,
+    /// At least 1.
+    pub emissive_strength: f32,
+}
+
+impl MapSet {
+    /// A color texture on the plain material: matte, no metal, no light.
+    pub fn plain(color: Arc<Texture>) -> MapSet {
+        MapSet {
+            color,
+            normal: None,
+            orm: None,
+            emissive: None,
+            occlusion: false,
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive_strength: 1.0,
+        }
     }
 }
 
@@ -433,6 +635,65 @@ mod tests {
         assert_eq!(o.edges.highlight, Some(0.6));
         assert_eq!(o.edges.width, Some(0.05));
         assert!(!o.is_empty());
+    }
+
+    #[test]
+    fn material_sections_resolve_and_clear() {
+        // A highlight is not a material.
+        let mut o = FinishOverride::default();
+        o.edges.highlight = Some(0.6);
+        let only_highlight = o;
+        for set in [
+            |o: &mut FinishOverride| o.surface.metallic = Some(1.0),
+            |o: &mut FinishOverride| o.relief.joint = Some(0.004),
+            |o: &mut FinishOverride| o.edges.wear = Some(0.5),
+            |o: &mut FinishOverride| o.edges.wear_tint = Some(Rgba([1, 2, 3, 255])),
+            |o: &mut FinishOverride| o.edges.wear_metallic = Some(0.0),
+            |o: &mut FinishOverride| o.edges.wear_roughness = Some(0.0),
+            |o: &mut FinishOverride| o.edges.round = Some(0.01),
+        ] {
+            let mut one = FinishOverride::default();
+            set(&mut one);
+            assert!(!one.is_empty(), "{one:?}");
+            o.merge(&one);
+            one.clear_material();
+            assert!(one.is_empty(), "{one:?}");
+        }
+
+        let r = Finish::default().resolve(&o);
+        assert_eq!((r.surface.metallic, r.surface.roughness), (1.0, 1.0));
+        assert_eq!((r.relief.joint, r.relief.cavity), (0.004, 0.5));
+        assert_eq!((r.edges.wear, r.edges.highlight), (0.5, 0.6));
+
+        o.clear_material();
+        assert_eq!(o, only_highlight);
+    }
+
+    #[test]
+    fn palette_entries_differ_by_material() {
+        let red = Rgba([255, 0, 0, 255]);
+        let metal = SurfaceOverride {
+            metallic: Some(1.0),
+            ..Default::default()
+        };
+        let mut p = PaintData::default();
+        let a = p.find_or_add_material(red, &metal).unwrap();
+        let b = p.find_or_add_material(red, &Default::default()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(p.find_or_add_material(red, &metal), Some(a));
+        assert_eq!(p.find_or_add_material(red, &Default::default()), Some(b));
+        assert_eq!(p.palette, [red, red]);
+        // By color only: the first entry, whatever its material.
+        assert_eq!(p.find_or_add(red), Some(a));
+        while p.palette.len() < PALETTE_MAX {
+            p.palette.push(Rgba::UNPAINTED);
+        }
+        let varnish = SurfaceOverride {
+            roughness: Some(0.2),
+            ..Default::default()
+        };
+        assert_eq!(p.find_or_add_material(red, &varnish), None);
+        assert_eq!(p.palette_surface.len(), 1);
     }
 
     #[test]

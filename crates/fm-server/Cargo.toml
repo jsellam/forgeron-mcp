@@ -30,5 +30,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 getrandom = "0.4"
 tokio-util = "0.7"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
 [lints]
 workspace = true

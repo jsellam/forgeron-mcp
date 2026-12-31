@@ -1,6 +1,7 @@
 //! Node and transform tools (§14.2).
 
 use super::common::*;
+use super::modeling::flip_warning;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
 use crate::registry::{Scope, ToolKind, ToolSpec};
@@ -378,7 +379,7 @@ fn set_transform(ctx: &ToolContext, p: SetTransformParams) -> ToolResult<ToolOut
 }
 
 fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
-    let ((rep, target_faces), v) = ctx.engine.mutate(ctx, &p.object, |o| {
+    let ((rep, target_faces, paired), v) = ctx.engine.mutate(ctx, &p.object, |o| {
         let target = o.resolve_node(Some(&p.target))?;
         let mut excluded = std::collections::BTreeSet::new();
         for name in &p.exclude {
@@ -427,7 +428,9 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
         }
         let rep = o.join_nodes(target, &sources, p.name_groups)?;
         let faces = o.node_mesh(target).map(|m| m.face_count()).unwrap_or(0);
-        Ok((rep, faces))
+        let mesh = o.node(target).mesh;
+        let paired = mesh.map(|m| fm_paint::symmetry::pair_drawings(o, m, &rep.meshes));
+        Ok((rep, faces, paired.unwrap_or_default()))
     })?;
     let mut m = resp(&p.object, Some(&p.target), v);
     let per_node: serde_json::Map<String, Value> = rep
@@ -441,6 +444,29 @@ fn join_nodes(ctx: &ToolContext, p: JoinNodesParams) -> ToolResult<ToolOutput> {
     m.insert("faces_added".into(), json!(added));
     m.insert("target_faces".into(), json!(target_faces));
     m.insert("reparented".into(), json!(rep.reparented));
+    if !paired.mirrored.is_empty() {
+        let names = paired.mirrored.iter();
+        let list: Vec<Value> = names
+            .map(|(name, added)| match added {
+                Some(added) => json!({ "name": name, "added": added }),
+                None => json!({ "name": name }),
+            })
+            .collect();
+        m.insert("drawings_mirrored".into(), json!(list));
+    }
+    let mut warnings = Vec::new();
+    if !paired.removed.is_empty() {
+        warnings.push(format!(
+            "removed drawings that a symmetric one shows already: {}",
+            paired.removed.join(", ")
+        ));
+    }
+    if !paired.flipped.is_empty() {
+        warnings.push(flip_warning(&paired.flipped));
+    }
+    if !warnings.is_empty() {
+        m.insert("warnings".into(), json!(warnings));
+    }
     Ok(ToolOutput::json(Value::Object(m)))
 }
 

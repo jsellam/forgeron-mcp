@@ -15,10 +15,16 @@ use std::sync::Arc;
 
 pub const INSTRUCTIONS: &str = concat!(
     "Forgeron MCP builds low-poly 3D game assets. Units are meters, +Y is up, assets face +Z. \
-Before modeling, read the guide tool (guide {}), then the topic of each stage. The method: study the reference, \
+Before creating anything, check that you know two things: the polygon budget (or where the asset will be used), and the \
+kind of paint: flat face colors, a hand-painted texture, or PBR materials. If the request, the reference or the project \
+does not settle them, ask the person both in one short message, each with your recommendation. If no one can answer, \
+choose, say what you chose, and go on. Before modeling, read the guide tool (guide {}), then the topic of each stage. The method: study the reference, \
 block out every part from its silhouette (outline extrusion, extrude_steps, lathe, sweep; primitives only for \
 parts that are primitive), compare_reference from the picture's camera, shape at vertex level, add secondary details, \
 paint, validate_mesh, export_glb. Look at a render after every few edits. \
+Flat palette colors are only the default paint. Flat colors with metal or lamps: set_paint_mode with mode palette and \
+maps pbr. For glass, wear, engraved details or a realistic look: mode texture and maps pbr, and read the guide topic \
+`texture` before painting. \
 When create_object answers with live_preview, no one can see the model yet: if a person is working with you, open preview right then. \
 Every response returns the IDs it created and the object version. Call server_info for conventions. ",
     fm_tools::one_skin_rule!(),

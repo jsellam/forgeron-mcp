@@ -1,9 +1,14 @@
 //! glTF 2.0 binary writer (§12).
 
-use fm_core::{FaceId, Mesh};
+mod optimize;
+
+pub use fm_core::UvFn;
+use fm_core::{FaceId, Mesh, triangle_corners};
 use glam::{Quat, Vec2, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+
+pub use optimize::{OptimizePng, optimize_png};
 
 /// A node of the exported hierarchy.
 #[derive(Debug, Clone)]
@@ -17,8 +22,23 @@ pub struct ExportNode {
     pub children: Vec<usize>,
 }
 
-/// UV of a face corner: `(face, corner index, stored corner UV) → UV`.
-pub type UvFn<'a> = dyn Fn(FaceId, usize, Option<Vec2>) -> Option<Vec2> + 'a;
+impl ExportNode {
+    /// Whether viewers can read its transform.
+    pub fn is_finite(&self) -> bool {
+        // A rotation next to zero has no direction left.
+        let rotation = self.rotation.normalize();
+        self.translation.is_finite() && rotation.is_finite() && self.scale.is_finite()
+    }
+}
+
+/// What has numbers that are infinite or not numbers: an index into the meshes or the nodes of
+/// the [`ExportScene`]. Viewers refuse such a file, or show nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFinite {
+    Mesh(usize),
+    Node(usize),
+}
+
 /// Vertex color of a face.
 pub type ColorFn<'a> = dyn Fn(FaceId) -> [u8; 4] + 'a;
 
@@ -48,6 +68,36 @@ pub struct ExportMaterial {
     /// Allow mipmapped minification (linear filter only). Off for palette textures,
     /// whose 4 px cells would bleed into each other at lower mip levels.
     pub mipmaps: bool,
+    /// The maps of a material lit by the engine. `None`: a matte material, the color alone.
+    pub pbr: Option<ExportPbr>,
+}
+
+/// What a material has besides its base color. Its textures are sampled like the color.
+pub struct ExportPbr {
+    /// Tangent-space normals, green up.
+    pub normal_png: Option<Vec<u8>>,
+    /// Occlusion in red, roughness in green, metallic in blue.
+    pub orm_png: Option<Vec<u8>>,
+    /// Emitted light divided by `emissive_strength`; `None`: nothing glows.
+    pub emissive_png: Option<Vec<u8>>,
+    /// Whether the red of `orm_png` holds occlusion.
+    pub occlusion: bool,
+    /// Multiplies the blue of `orm_png`, or is the value everywhere without one.
+    pub metallic: f32,
+    /// As `metallic`, for the green.
+    pub roughness: f32,
+    /// Written only with an emissive texture, and only above 1.
+    pub emissive_strength: f32,
+}
+
+/// An image embedded in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureStat {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Size of the PNG.
+    pub bytes: usize,
 }
 
 pub struct ExportScene<'a> {
@@ -56,8 +106,17 @@ pub struct ExportScene<'a> {
     pub roots: Vec<usize>,
     pub meshes: Vec<ExportMesh<'a>>,
     pub materials: Vec<ExportMaterial>,
-    /// Compute MikkTSpace tangents for meshes with UVs.
-    pub tangents: bool,
+    pub tangents: Tangents,
+}
+
+/// Which meshes get MikkTSpace tangents. Only meshes with UVs can.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tangents {
+    /// Those whose material has a normal map.
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 /// Statistics of an export.
@@ -68,8 +127,11 @@ pub struct ExportStats {
     pub vertices: usize,
     pub triangles: usize,
     pub bytes: usize,
+    /// In the order of the file's images.
+    pub textures: Vec<TextureStat>,
 }
 
+#[derive(Default)]
 struct Bin {
     data: Vec<u8>,
     views: Vec<Value>,
@@ -139,97 +201,22 @@ pub struct Geometry {
     pub indices: Vec<u32>,
 }
 
-/// One triangle corner before welding.
-#[derive(Clone, Copy)]
-struct Corner {
-    vert: u32,
-    pos: Vec3,
-    normal: Vec3,
-    uv: Vec2,
-    color: [u8; 4],
-    tangent: Vec4,
-}
-
-/// MikkTSpace over unwelded triangles.
-struct MikkTris<'a>(&'a mut [Corner]);
-
-impl bevy_mikktspace::Geometry for MikkTris<'_> {
-    fn num_faces(&self) -> usize {
-        self.0.len() / 3
-    }
-    fn num_vertices_of_face(&self, _face: usize) -> usize {
-        3
-    }
-    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.0[face * 3 + vert].pos.to_array()
-    }
-    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.0[face * 3 + vert].normal.to_array()
-    }
-    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-        self.0[face * 3 + vert].uv.to_array()
-    }
-    fn set_tangent(&mut self, ts: Option<bevy_mikktspace::TangentSpace>, face: usize, vert: usize) {
-        if let Some(ts) = ts {
-            self.0[face * 3 + vert].tangent = Vec4::from_array(ts.tangent_encoded());
-        }
-    }
-}
-
-/// A tangent orthogonal to `n` (used where MikkTSpace has no answer, e.g. degenerate UVs).
-fn fallback_tangent(n: Vec3) -> Vec4 {
-    let t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    (t - n * n.dot(t)).normalize_or_zero().extend(1.0)
-}
-
 /// Build export geometry: triangulated, one vertex per unique (position, normal, uv,
-/// color, tangent). With `tangents`, MikkTSpace tangents are computed on the corners
-/// before welding, as the algorithm expects.
+/// color, tangent). With `tangents`, meshes with UVs get those of [`triangle_corners`],
+/// computed before welding.
 pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
-    let mesh = em.mesh;
-    let normals = fm_core::normals::corner_normals(mesh);
-    let has_uv = em.uv.is_some();
-    let mut corners: Vec<Corner> = Vec::new();
-    for (fid, f) in mesh.faces() {
-        let pts = mesh.face_points(f);
-        let color = em.color.map(|c| c(fid)).unwrap_or([255; 4]);
-        let per: Vec<Corner> = f
-            .verts
-            .iter()
-            .enumerate()
-            .map(|(c, &v)| {
-                let n = normals[&fid][c];
-                let uv = if has_uv {
-                    (em.uv.unwrap())(fid, c, f.uvs.as_ref().map(|u| u[c])).unwrap_or(Vec2::ZERO)
-                } else {
-                    Vec2::ZERO
-                };
-                Corner {
-                    vert: v,
-                    pos: pts[c],
-                    normal: n,
-                    uv,
-                    color,
-                    tangent: fallback_tangent(n),
-                }
-            })
-            .collect();
-        for t in fm_core::triangulate::triangulate(&pts) {
-            corners.extend([per[t[0]], per[t[1]], per[t[2]]]);
-        }
-    }
-    let with_tangents = tangents && has_uv;
-    if with_tangents {
-        let _ = bevy_mikktspace::generate_tangents(&mut MikkTris(&mut corners));
-    }
+    let no_uv: &UvFn = &|_, _, _| None;
+    let with_tangents = tangents && em.uv.is_some();
+    let corners = triangle_corners(em.mesh, em.uv.unwrap_or(no_uv), with_tangents);
     let mut g = Geometry::default();
     let mut map: HashMap<(u32, [u32; 3], [u32; 2], [u8; 4], [u32; 4]), u32> = HashMap::new();
     for c in &corners {
+        let color = em.color.map(|f| f(c.face)).unwrap_or([255; 4]);
         let key = (
             c.vert,
             c.normal.to_array().map(f32::to_bits),
             c.uv.to_array().map(f32::to_bits),
-            c.color,
+            color,
             if with_tangents {
                 c.tangent.to_array().map(f32::to_bits)
             } else {
@@ -240,7 +227,7 @@ pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
             g.positions.push(c.pos);
             g.normals.push(c.normal);
             g.uvs.push(c.uv);
-            g.colors.push(c.color);
+            g.colors.push(color);
             if with_tangents {
                 g.tangents.push(c.tangent);
             }
@@ -251,8 +238,114 @@ pub fn build_geometry(em: &ExportMesh, tangents: bool) -> Geometry {
     g
 }
 
-/// Write a GLB file.
-pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
+/// The images of the file with their textures and samplers.
+#[derive(Default)]
+struct Textures {
+    images: Vec<Value>,
+    samplers: Vec<Value>,
+    textures: Vec<Value>,
+    /// The name and the file of each image.
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl Textures {
+    /// Add `png` to the images and return the `textureInfo` that points to it.
+    fn add(&mut self, bin: &Bin, name: String, png: &[u8], m: &ExportMaterial) -> Value {
+        // Images come after everything else in the file, in their order.
+        let view = bin.views.len() + self.files.len();
+        let sampler = match m.filter {
+            TextureFilter::Linear => {
+                let min = if m.mipmaps { 9987 } else { 9729 };
+                json!({ "magFilter": 9729, "minFilter": min, "wrapS": 33071, "wrapT": 33071 })
+            }
+            TextureFilter::Nearest => {
+                json!({ "magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071 })
+            }
+        };
+        let si = self
+            .samplers
+            .iter()
+            .position(|s| *s == sampler)
+            .unwrap_or_else(|| {
+                self.samplers.push(sampler);
+                self.samplers.len() - 1
+            });
+        self.images
+            .push(json!({ "bufferView": view, "mimeType": "image/png", "name": name }));
+        self.textures
+            .push(json!({ "source": self.images.len() - 1, "sampler": si }));
+        self.files.push((name, png.to_vec()));
+        json!({ "index": self.textures.len() - 1, "texCoord": 0 })
+    }
+}
+
+/// Width and height from the header chunk, which starts every PNG.
+fn png_size(png: &[u8]) -> (u32, u32) {
+    let at = |i: usize| {
+        png.get(i..i + 4)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    (at(16), at(20))
+}
+
+/// The glTF material of `m`, adding its textures.
+fn material(m: &ExportMaterial, bin: &Bin, textures: &mut Textures) -> Value {
+    let mut material = json!({
+        "name": m.name,
+        "pbrMetallicRoughness": { "baseColorFactor": m.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
+    });
+    if let Some(png) = &m.base_color_png {
+        material["pbrMetallicRoughness"]["baseColorTexture"] =
+            textures.add(bin, m.name.clone(), png, m);
+    }
+    let Some(pbr) = &m.pbr else {
+        return material;
+    };
+    // Tells the viewer which materials to light with an environment.
+    material["extras"] = json!({ "maps": "pbr" });
+    material["pbrMetallicRoughness"]["metallicFactor"] = json!(pbr.metallic);
+    material["pbrMetallicRoughness"]["roughnessFactor"] = json!(pbr.roughness);
+    if let Some(png) = &pbr.normal_png {
+        material["normalTexture"] = textures.add(bin, format!("{}_normal", m.name), png, m);
+    }
+    if let Some(png) = &pbr.orm_png {
+        let info = textures.add(bin, format!("{}_orm", m.name), png, m);
+        if pbr.occlusion {
+            material["occlusionTexture"] = info.clone();
+        }
+        material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = info;
+    }
+    if let Some(png) = &pbr.emissive_png {
+        material["emissiveTexture"] = textures.add(bin, format!("{}_emissive", m.name), png, m);
+        material["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+        if pbr.emissive_strength > 1.0 {
+            material["extensions"] =
+                json!({ EMISSIVE_STRENGTH: { "emissiveStrength": pbr.emissive_strength } });
+        }
+    }
+    material
+}
+
+/// Lets emitted light exceed 1. Viewers without it show the glow dimmer, so it is never required.
+const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
+
+/// A file that is complete but for its bytes. It borrows nothing from the scene, so the long work
+/// on its textures can wait until the objects are free again.
+pub struct Glb {
+    root: Value,
+    bin: Bin,
+    /// The name and the file of each image, whose buffer views follow those of `bin`.
+    images: Vec<(String, Vec<u8>)>,
+    stats: ExportStats,
+}
+
+/// Write a GLB file, unless it would hold numbers that viewers cannot read.
+pub fn write_glb(scene: &ExportScene) -> Result<(Vec<u8>, ExportStats), NotFinite> {
+    build_glb(scene).map(Glb::write)
+}
+
+/// Gather all that [`write_glb`] writes.
+pub fn build_glb(scene: &ExportScene) -> Result<Glb, NotFinite> {
     let mut bin = Bin {
         data: Vec::new(),
         views: Vec::new(),
@@ -264,13 +357,29 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
         ..Default::default()
     };
     let mut meshes = Vec::new();
-    for em in &scene.meshes {
-        let g = build_geometry(em, scene.tangents);
+    for (i, em) in scene.meshes.iter().enumerate() {
+        let tangents = match scene.tangents {
+            Tangents::Auto => scene
+                .materials
+                .get(em.material)
+                .and_then(|m| m.pbr.as_ref())
+                .is_some_and(|p| p.normal_png.is_some()),
+            Tangents::Always => true,
+            Tangents::Never => false,
+        };
+        let g = build_geometry(em, tangents);
         stats.vertices += g.positions.len();
         stats.triangles += g.indices.len() / 3;
         let n = g.positions.len();
         let pos: Vec<f32> = g.positions.iter().flat_map(|p| p.to_array()).collect();
         let nor: Vec<f32> = g.normals.iter().flat_map(|p| p.to_array()).collect();
+        let mut parts = pos.iter().chain(&nor);
+        let finite = parts.all(|v| v.is_finite())
+            && g.uvs.iter().all(|v| v.is_finite())
+            && g.tangents.iter().all(|v| v.is_finite());
+        if !finite {
+            return Err(NotFinite::Mesh(i));
+        }
         let mut attrs = serde_json::Map::new();
         attrs.insert("POSITION".into(), json!(bin.floats(&pos, "VEC3", n, true)));
         attrs.insert("NORMAL".into(), json!(bin.floats(&nor, "VEC3", n, false)));
@@ -306,47 +415,31 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
         };
         meshes.push(json!({ "name": em.name, "primitives": [{ "attributes": attrs, "indices": indices, "material": em.material, "mode": 4 }] }));
     }
+    if let Some(i) = scene.nodes.iter().position(|n| !n.is_finite()) {
+        return Err(NotFinite::Node(i));
+    }
     let mut root = json!({
         "asset": { "version": "2.0", "generator": scene.generator },
         "scene": 0,
         "scenes": [{ "nodes": scene.roots }],
     });
-    let mut materials = Vec::new();
-    let (mut images, mut samplers, mut textures) = (Vec::new(), Vec::new(), Vec::new());
-    for m in &scene.materials {
-        let mut material = json!({
-            "name": m.name,
-            "pbrMetallicRoughness": { "baseColorFactor": m.base_color_factor, "metallicFactor": 0.0, "roughnessFactor": 1.0 }
-        });
-        if let Some(png) = &m.base_color_png {
-            let view = bin.view(png, None);
-            let sampler = match m.filter {
-                TextureFilter::Linear => {
-                    let min = if m.mipmaps { 9987 } else { 9729 };
-                    json!({ "magFilter": 9729, "minFilter": min, "wrapS": 33071, "wrapT": 33071 })
-                }
-                TextureFilter::Nearest => {
-                    json!({ "magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071 })
-                }
-            };
-            let si = samplers
-                .iter()
-                .position(|s| *s == sampler)
-                .unwrap_or_else(|| {
-                    samplers.push(sampler);
-                    samplers.len() - 1
-                });
-            images.push(json!({ "bufferView": view, "mimeType": "image/png", "name": m.name }));
-            textures.push(json!({ "source": images.len() - 1, "sampler": si }));
-            material["pbrMetallicRoughness"]["baseColorTexture"] =
-                json!({ "index": textures.len() - 1, "texCoord": 0 });
-        }
-        materials.push(material);
+    let mut textures = Textures::default();
+    let materials: Vec<Value> = scene
+        .materials
+        .iter()
+        .map(|m| material(m, &bin, &mut textures))
+        .collect();
+    if !textures.images.is_empty() {
+        root["images"] = json!(textures.images);
+        root["samplers"] = json!(textures.samplers);
+        root["textures"] = json!(textures.textures);
     }
-    if !images.is_empty() {
-        root["images"] = json!(images);
-        root["samplers"] = json!(samplers);
-        root["textures"] = json!(textures);
+    if !meshes.is_empty()
+        && materials
+            .iter()
+            .any(|m| m["extensions"].get(EMISSIVE_STRENGTH).is_some())
+    {
+        root["extensionsUsed"] = json!([EMISSIVE_STRENGTH]);
     }
     let nodes: Vec<Value> = scene
         .nodes
@@ -376,44 +469,78 @@ pub fn write_glb(scene: &ExportScene) -> (Vec<u8>, ExportStats) {
         root["meshes"] = json!(meshes);
         root["materials"] = json!(materials);
     }
-    bin.align();
-    if !bin.data.is_empty() {
-        root["buffers"] = json!([{ "byteLength": bin.data.len() }]);
-        root["bufferViews"] = json!(bin.views);
-        root["accessors"] = json!(bin.accessors);
-    }
-    let mut js = serde_json::to_vec(&root).unwrap();
-    while !js.len().is_multiple_of(4) {
-        js.push(b' ');
-    }
-    let total = 12
-        + 8
-        + js.len()
-        + if bin.data.is_empty() {
-            0
-        } else {
-            8 + bin.data.len()
-        };
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(b"glTF");
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&(js.len() as u32).to_le_bytes());
-    out.extend_from_slice(b"JSON");
-    out.extend_from_slice(&js);
-    if !bin.data.is_empty() {
-        out.extend_from_slice(&(bin.data.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"BIN\0");
-        out.extend_from_slice(&bin.data);
-    }
-    stats.bytes = out.len();
-    (out, stats)
+    Ok(Glb {
+        root,
+        bin,
+        images: textures.files,
+        stats,
+    })
 }
 
-/// Per-vertex tangents (filled in M5 with MikkTSpace).
+impl Glb {
+    /// Replace each texture by what `optimize` makes of it, unless that fails or saves nothing.
+    /// It takes seconds for large ones.
+    pub fn optimize_textures(&mut self, optimize: &OptimizePng) {
+        optimize::optimize_all(&mut self.images, optimize);
+    }
+
+    /// The bytes of the file.
+    pub fn write(self) -> (Vec<u8>, ExportStats) {
+        let Glb {
+            mut root,
+            mut bin,
+            images,
+            mut stats,
+        } = self;
+        for (name, png) in images {
+            bin.view(&png, None);
+            let (width, height) = png_size(&png);
+            stats.textures.push(TextureStat {
+                name,
+                width,
+                height,
+                bytes: png.len(),
+            });
+        }
+        bin.align();
+        if !bin.data.is_empty() {
+            root["buffers"] = json!([{ "byteLength": bin.data.len() }]);
+            root["bufferViews"] = json!(bin.views);
+            root["accessors"] = json!(bin.accessors);
+        }
+        let mut js = serde_json::to_vec(&root).unwrap();
+        while !js.len().is_multiple_of(4) {
+            js.push(b' ');
+        }
+        let total = 12
+            + 8
+            + js.len()
+            + if bin.data.is_empty() {
+                0
+            } else {
+                8 + bin.data.len()
+            };
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(js.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&js);
+        if !bin.data.is_empty() {
+            out.extend_from_slice(&(bin.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"BIN\0");
+            out.extend_from_slice(&bin.data);
+        }
+        stats.bytes = out.len();
+        (out, stats)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fm_core::Face;
     use fm_core::primitives::{create_box, create_cylinder};
     use glam::Mat4;
 
@@ -469,10 +596,11 @@ mod tests {
                 base_color_png: None,
                 filter: TextureFilter::Linear,
                 mipmaps: true,
+                pbr: None,
             }],
-            tangents: false,
+            tangents: Tangents::Never,
         };
-        let (bytes, stats) = write_glb(&scene);
+        let (bytes, stats) = write_glb(&scene).unwrap();
         assert_eq!(stats.triangles, 12 + 8 * 2 + 2 * 6);
         let (doc, buffers, _) = gltf::import_slice(&bytes).expect("valid glb");
         assert_eq!(doc.nodes().count(), 3);
@@ -491,5 +619,155 @@ mod tests {
         // flat box: 6 faces x 4 corners
         assert_eq!(reader.read_positions().unwrap().count(), 24);
         assert_eq!(reader.read_indices().unwrap().into_u32().count(), 36);
+    }
+
+    /// The header of a PNG of this size: all the writer reads of an image.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(width.to_be_bytes());
+        png.extend(height.to_be_bytes());
+        png
+    }
+
+    /// A square in XY facing +Z, U along +X and V down, or with U mirrored.
+    fn quad(mirrored: bool) -> Mesh {
+        let mut mesh = Mesh::new();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let verts = corners.map(|(x, y)| mesh.add_vertex(Vec3::new(x, y, 0.0)));
+        let uvs = corners.map(|(x, y)| Vec2::new(if mirrored { 1.0 - x } else { x }, 1.0 - y));
+        mesh.add_face(Face {
+            verts: verts.to_vec(),
+            uvs: Some(uvs.to_vec()),
+            smooth: false,
+            paint: None,
+        })
+        .unwrap();
+        mesh
+    }
+
+    #[test]
+    fn exported_bitangents_point_up_the_image() {
+        let stored = |_: FaceId, _: usize, uv: Option<Vec2>| uv;
+        for (mirrored, sign) in [(false, 1.0), (true, -1.0)] {
+            let mesh = quad(mirrored);
+            let em = ExportMesh {
+                name: "quad".into(),
+                mesh: &mesh,
+                uv: Some(&stored),
+                color: None,
+                material: 0,
+            };
+            let g = build_geometry(&em, true);
+            assert_eq!(g.tangents, [Vec4::new(sign, 0.0, 0.0, sign); 4]);
+            // Tangents neither split nor reorder the vertices of this quad.
+            let plain = build_geometry(&em, false);
+            assert_eq!(g.positions, plain.positions);
+            assert_eq!(g.indices, [0, 1, 2, 0, 2, 3]);
+            assert_eq!(g.indices, plain.indices);
+            assert!(plain.tangents.is_empty());
+        }
+    }
+
+    #[test]
+    fn tangents_follow_the_normal_map_unless_told_otherwise() {
+        let mesh = quad(false);
+        let stored = |_: FaceId, _: usize, uv: Option<Vec2>| uv;
+        let writes = |normal_map: bool, tangents| {
+            let scene = ExportScene {
+                generator: "test".into(),
+                nodes: Vec::new(),
+                roots: Vec::new(),
+                meshes: vec![ExportMesh {
+                    name: "quad".into(),
+                    mesh: &mesh,
+                    uv: Some(&stored),
+                    color: None,
+                    material: 0,
+                }],
+                materials: vec![ExportMaterial {
+                    name: "m".into(),
+                    base_color_factor: [1.0; 4],
+                    base_color_png: None,
+                    filter: TextureFilter::Linear,
+                    mipmaps: true,
+                    pbr: Some(ExportPbr {
+                        normal_png: normal_map.then(|| png_header(4, 4)),
+                        orm_png: None,
+                        emissive_png: None,
+                        occlusion: false,
+                        metallic: 0.0,
+                        roughness: 1.0,
+                        emissive_strength: 1.0,
+                    }),
+                }],
+                tangents,
+            };
+            let (bytes, _) = write_glb(&scene).unwrap();
+            let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+            doc["meshes"][0]["primitives"][0]["attributes"]
+                .get("TANGENT")
+                .is_some()
+        };
+        for normal_map in [false, true] {
+            assert_eq!(writes(normal_map, Tangents::Auto), normal_map);
+            assert!(writes(normal_map, Tangents::Always));
+            assert!(!writes(normal_map, Tangents::Never));
+        }
+    }
+
+    #[test]
+    fn a_normal_map_is_written_and_occlusion_only_when_baked() {
+        let mut body = Mesh::new();
+        create_box(&mut body, Mat4::IDENTITY, [1.0; 3], [1, 1, 1]).unwrap();
+        let scene = ExportScene {
+            generator: "test".into(),
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            meshes: vec![ExportMesh {
+                name: "body".into(),
+                mesh: &body,
+                uv: None,
+                color: None,
+                material: 0,
+            }],
+            materials: vec![ExportMaterial {
+                name: "m".into(),
+                base_color_factor: [1.0; 4],
+                base_color_png: Some(png_header(64, 32)),
+                filter: TextureFilter::Linear,
+                mipmaps: true,
+                pbr: Some(ExportPbr {
+                    normal_png: Some(png_header(16, 8)),
+                    orm_png: Some(png_header(4, 4)),
+                    emissive_png: None,
+                    occlusion: false,
+                    metallic: 1.0,
+                    roughness: 1.0,
+                    emissive_strength: 3.0,
+                }),
+            }],
+            tangents: Tangents::Never,
+        };
+        let (bytes, stats) = write_glb(&scene).unwrap();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+        let names: Vec<_> = stats
+            .textures
+            .iter()
+            .map(|t| (t.name.as_str(), t.width, t.height))
+            .collect();
+        assert_eq!(names, [("m", 64, 32), ("m_normal", 16, 8), ("m_orm", 4, 4)]);
+        assert_eq!(doc.get("extensionsUsed"), None);
+        let material = &doc["materials"][0];
+        assert_eq!(
+            material["normalTexture"],
+            json!({ "index": 1, "texCoord": 0 })
+        );
+        assert_eq!(material.get("occlusionTexture"), None);
+        // No emissive map: no emissive field, whatever the strength.
+        for field in ["emissiveTexture", "emissiveFactor", "extensions"] {
+            assert_eq!(material.get(field), None, "{field}");
+        }
     }
 }

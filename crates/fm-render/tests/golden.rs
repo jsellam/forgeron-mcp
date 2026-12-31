@@ -98,18 +98,24 @@ fn render_scene(opts: &RenderOptions) -> Vec<u8> {
             mesh: &s.body,
             world: Mat4::IDENTITY,
             shade: &shade_body,
+            material: None,
+            corners: None,
         },
         RenderItem {
             name: "wheel_a".into(),
             mesh: &s.wheel,
             world: wl,
             shade: &shade_wheel,
+            material: None,
+            corners: None,
         },
         RenderItem {
             name: "wheel_b".into(),
             mesh: &s.wheel,
             world: wr,
             shade: &shade_wheel,
+            material: None,
+            corners: None,
         },
     ];
     let pivots = [

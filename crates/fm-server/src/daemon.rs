@@ -168,7 +168,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    fm_tools::exports::replace_file(&tmp, path)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

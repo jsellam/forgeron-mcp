@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MirrorResult {
     pub faces_created: Vec<FaceId>,
+    /// The original of each created face.
+    pub originals: Vec<FaceId>,
     /// Original faces lying on the mirror plane (internal after mirroring), deleted.
     pub faces_deleted: Vec<FaceId>,
     /// Vertices on the mirror plane, shared by both halves.
@@ -84,6 +86,7 @@ pub fn mirror_plane(
         let mut nf = face.derive(nv);
         nf.uvs = face.uvs.as_ref().map(|u| u.iter().rev().copied().collect());
         res.faces_created.push(mesh.add_face_like(f, nf)?);
+        res.originals.push(f);
     }
     for f in on_plane {
         mesh.remove_face(f);

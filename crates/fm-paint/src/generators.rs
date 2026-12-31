@@ -67,6 +67,12 @@ pub fn ramp_color(
     seed: u32,
     q: Vec3,
 ) -> Rgba {
+    let t = ((ramp_noise(scale, stretch, warp, seed, q) - 0.5) * 2.2 + 0.5).clamp(0.0, 1.0);
+    ramp(colors, t)
+}
+
+/// The noise that [`ramp_color`] maps through its colors, in [0, 1].
+pub(crate) fn ramp_noise(scale: f32, stretch: Vec3, warp: f32, seed: u32, q: Vec3) -> f32 {
     let mut p = q / (stretch * scale).max(Vec3::splat(1e-4));
     if warp > 0.0 {
         let w = Vec3::new(
@@ -76,8 +82,7 @@ pub fn ramp_color(
         );
         p += (w * 2.0 - Vec3::ONE) * warp;
     }
-    let t = ((fbm(p, seed) - 0.5) * 2.2 + 0.5).clamp(0.0, 1.0);
-    ramp(colors, t)
+    fbm(p, seed)
 }
 
 /// 2D pattern coordinates: the plane of `n`'s dominant axis, with u the plane axis
@@ -97,34 +102,43 @@ fn project(q: Vec3, n: Vec3, axis: Vec3) -> Vec2 {
     Vec2::new(q.dot(u), q.dot(v))
 }
 
-/// Value multiplier from grain noise: 1 ± grain.
-fn grain_factor(grain: f32, p: Vec3, seed: u32) -> f32 {
-    1.0 + grain.clamp(0.0, 1.0) * (fbm(p, seed) * 2.0 - 1.0)
+/// Noise inside the cells of a pattern of seed `seed` at [`Cell::grain_p`], in [-1, 1].
+pub(crate) fn grain_noise(p: Vec3, seed: u32) -> f32 {
+    fbm(p, seed.wrapping_add(5)) * 2.0 - 1.0
 }
 
-/// Color of a [`PaintKind::Pattern`] at `q` on a face of normal `n` (both in the op's
-/// space). Any other kind yields the unpainted color.
-pub fn pattern_color(kind: &PaintKind, q: Vec3, n: Vec3) -> Rgba {
+/// A joint covers the points closer than this to the border of their cell.
+pub(crate) fn half_gap(gap: f32) -> f32 {
+    gap.max(0.0) * 0.5
+}
+
+/// Where a point falls in a pattern. Color and relief share it, so they agree.
+pub(crate) struct Cell {
+    pub id: (i32, i32),
+    /// Distance to the border of the cell, in meters.
+    pub border: f32,
+    /// Coordinates of the grain noise.
+    pub grain_p: Vec3,
+}
+
+/// The cell of a [`PaintKind::Pattern`] at `q` on a face of normal `n` (both in the op's
+/// space), `None` for any other kind.
+pub(crate) fn pattern_cell(kind: &PaintKind, q: Vec3, n: Vec3) -> Option<Cell> {
     let PaintKind::Pattern {
         pattern,
         size,
-        gap,
-        gap_color,
-        colors,
-        grain,
         offset,
         axis,
         seed,
         ..
     } = kind
     else {
-        return Rgba::UNPAINTED;
+        return None;
     };
     let seed = *seed;
     let uv = project(q, n, *axis);
     let len = size.x.max(1e-4);
-    let half_gap = gap.max(0.0) * 0.5;
-    let (cell, border, grain_p) = match pattern {
+    let (id, border, grain_p) = match pattern {
         PatternKind::Cells => {
             let p = uv / len;
             let base = p.floor();
@@ -178,15 +192,41 @@ pub fn pattern_color(kind: &PaintKind, q: Vec3, n: Vec3) -> Rgba {
             ((col as i32, row as i32), border, gp)
         }
     };
-    if border < half_gap {
-        return *gap_color;
+    Some(Cell {
+        id,
+        border,
+        grain_p,
+    })
+}
+
+/// Color of a [`PaintKind::Pattern`] at `q` on a face of normal `n` (both in the op's
+/// space), and whether it is a joint's. Any other kind yields the unpainted color.
+pub fn pattern_color(kind: &PaintKind, q: Vec3, n: Vec3) -> (Rgba, bool) {
+    let (
+        PaintKind::Pattern {
+            gap,
+            gap_color,
+            colors,
+            grain,
+            seed,
+            ..
+        },
+        Some(cell),
+    ) = (kind, pattern_cell(kind, q, n))
+    else {
+        return (Rgba::UNPAINTED, false);
+    };
+    if cell.border < half_gap(*gap) {
+        return (*gap_color, true);
     }
-    let c = ramp(colors, hash3(cell.0, cell.1, 0, seed));
-    if *grain > 0.0 {
-        shift(c, 0.0, grain_factor(*grain, grain_p, seed.wrapping_add(5)))
+    let c = ramp(colors, hash3(cell.id.0, cell.id.1, 0, *seed));
+    let c = if *grain > 0.0 {
+        let noise = grain_noise(cell.grain_p, *seed);
+        shift(c, 0.0, 1.0 + grain.clamp(0.0, 1.0) * noise)
     } else {
         c
-    }
+    };
+    (c, false)
 }
 
 #[cfg(test)]
@@ -209,6 +249,12 @@ mod tests {
             space: PaintSpace::Local,
             seed: 3,
         }
+    }
+
+    fn pattern_color(kind: &PaintKind, q: Vec3, n: Vec3) -> Rgba {
+        let (c, joint) = super::pattern_color(kind, q, n);
+        assert_eq!(joint, c == RED);
+        c
     }
 
     fn shades() -> Vec<Rgba> {

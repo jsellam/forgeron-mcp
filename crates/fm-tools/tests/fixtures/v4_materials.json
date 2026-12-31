@@ -1,0 +1,19 @@
+[
+  {
+    "name": "old",
+    "pbrMetallicRoughness": {
+      "baseColorFactor": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "metallicFactor": 0.0,
+      "roughnessFactor": 1.0,
+      "baseColorTexture": {
+        "index": 0,
+        "texCoord": 0
+      }
+    }
+  }
+]

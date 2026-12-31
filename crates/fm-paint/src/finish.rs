@@ -2,7 +2,7 @@
 
 use crate::color::{mix, multiply, shift};
 use crate::generators::fbm;
-use fm_scene::paint::{Finish, Rgba};
+use fm_scene::paint::{Finish, Rgba, VariationFinish};
 use glam::Vec3;
 
 /// Whether any finish of `f` changes colors.
@@ -15,6 +15,15 @@ pub fn edges_active(f: &Finish) -> bool {
     f.edges.highlight > 0.0 || f.edges.crease > 0.0
 }
 
+/// `c` with its slow drift at `p_world`.
+pub(crate) fn vary(c: Rgba, v: &VariationFinish, p_world: Vec3) -> Rgba {
+    if v.hue == 0.0 && v.value == 0.0 {
+        return c;
+    }
+    let n = fbm(p_world / v.scale.max(1e-4), 23) * 2.0 - 1.0;
+    shift(c, v.hue * n, 1.0 + v.value * n)
+}
+
 /// Apply variation, then AO, then crease, then highlight to `c`. Alpha is kept.
 pub fn apply(
     c: Rgba,
@@ -24,12 +33,7 @@ pub fn apply(
     crease: f32,
     occlusion: f32,
 ) -> Rgba {
-    let mut c = c;
-    let v = &fin.variation;
-    if v.hue != 0.0 || v.value != 0.0 {
-        let n = fbm(p_world / v.scale.max(1e-4), 23) * 2.0 - 1.0;
-        c = shift(c, v.hue * n, 1.0 + v.value * n);
-    }
+    let mut c = vary(c, &fin.variation, p_world);
     if fin.ao.strength > 0.0 && occlusion > 0.0 {
         c = mix(c, multiply(c, fin.ao.tint), fin.ao.strength * occlusion);
     }

@@ -573,6 +573,9 @@ mod tests {
         assert_eq!(page.status(), 200);
         assert!(page.text().await.unwrap().contains("viewer.js"));
 
+        // Its environments are drawn by the page: no picture to serve, nor to carry in the binary.
+        assert!(!VIEWER_JS.contains(".hdr"));
+
         let scene: serde_json::Value = http
             .get(format!("{base}api/scene"))
             .send()
@@ -652,6 +655,82 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("{what}: not in time");
+    }
+
+    /// The page lights an object with an environment when its material says `maps: "pbr"`:
+    /// both sides must agree on that mark, and an object of colors must not carry it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_can_tell_pbr_materials() {
+        let dir = std::env::temp_dir().join(format!("fm-preview-pbr-{}", std::process::id()));
+        let engine = Arc::new(Engine::new(EngineConfig::new(&dir)));
+        let reg = fm_tools::registry();
+        let call = |tool: &str, args: Value| {
+            reg.call(&ToolContext::new(&engine), tool, args).unwrap();
+        };
+        for (object, maps) in [("crate", "color"), ("tank", "pbr")] {
+            call("create_object", json!({"object": object}));
+            call(
+                "create_box",
+                json!({"object": object, "size": [1.0, 1.0, 1.0]}),
+            );
+            call("unwrap", json!({"object": object, "method": "box"}));
+            call(
+                "set_paint_mode",
+                json!({"object": object, "mode": "texture", "resolution": 64, "maps": maps}),
+            );
+        }
+        let sd = CancellationToken::new();
+        let host = PreviewServer::new(&engine, tokio::runtime::Handle::current(), sd.clone());
+        let base = host.install().base_url().unwrap();
+        let glb = reqwest::get(format!("{base}api/model.glb")).await.unwrap();
+        let glb = glb.bytes().await.unwrap();
+        let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let gltf: Value = serde_json::from_slice(&glb[20..20 + len]).unwrap();
+        let maps = |name: &str| {
+            let materials = gltf["materials"].as_array().unwrap();
+            let m = materials.iter().find(|m| m["name"] == name).unwrap();
+            m["extras"]["maps"].clone()
+        };
+        assert_eq!(maps("tank"), "pbr");
+        assert_eq!(maps("crate"), Value::Null);
+        assert!(VIEWER_JS.contains("material.userData.maps === 'pbr'"));
+        sd.cancel();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_page_offers_a_view_of_each_map() {
+        for (label, view) in [
+            ("Base color", "map-color"),
+            ("Normal", "map-normal"),
+            ("Roughness", "map-roughness"),
+            ("Metallic", "map-metallic"),
+            ("Occlusion", "map-occlusion"),
+            ("Emissive", "map-emissive"),
+        ] {
+            assert!(
+                VIEWER_JS.contains(&format!("'{label}': '{view}'")),
+                "{label}"
+            );
+            assert!(VIEWER_JS.contains(&format!("'{view}': (m) =>")), "{view}");
+        }
+    }
+
+    /// The environments are drawn in the page or served by the daemon: it downloads three.js and
+    /// nothing else.
+    #[test]
+    fn the_page_downloads_only_three() {
+        let three = "https://cdn.jsdelivr.net/npm/three@0.187.0/";
+        for (file, text) in [("index.html", INDEX_HTML), ("viewer.js", VIEWER_JS)] {
+            for (at, _) in text.match_indices("://") {
+                let start = text[..at].rfind(['"', '\'', '`', ' ']).unwrap() + 1;
+                let rest = &text[start..];
+                assert!(rest.starts_with(three), "{file}: {:.60}", rest);
+            }
+        }
+        for line in VIEWER_JS.lines().filter(|l| l.starts_with("import ")) {
+            assert!(line.contains("from 'three"), "{line}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -12,6 +12,7 @@ pub mod ops;
 pub mod primitives;
 pub mod selector;
 pub mod shapes;
+pub mod tangents;
 pub mod topology;
 pub mod triangulate;
 
@@ -20,4 +21,5 @@ pub use error::{ErrorCode, ToolError, ToolResult};
 pub use idlist::{EdgeList, EdgeRef, IdList, format_ids};
 pub use mesh::{Edge, EdgeId, Face, FaceId, IdCounters, Mesh, OpReport, UvStatus, VertId};
 pub use selector::{Axis, Selector, Space};
+pub use tangents::{TriCorner, UvFn, triangle_corners};
 pub use topology::Topology;

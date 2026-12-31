@@ -35,7 +35,7 @@ No parameters.
 
 ### guide
 
-*read*. Return the modeling guide: how to build an asset that matches its reference (silhouette-first block-out, shaping at vertex level, secondary details, checking against the reference, paint, export) and the mistakes to avoid. Without a topic: the principles, the workflow and the list of topics. Read it before modeling, and the topic of each stage when you reach it. Example: guide {}; guide {"topic":"blockout"}
+*read*. Return the modeling guide: how to build an asset that matches its reference (polygon budget and kind of paint, silhouette-first block-out, shaping at vertex level, secondary details, checking against the reference, paint, PBR textures, export) and the mistakes to avoid. Without a topic: the principles, the workflow and the list of topics. Read it before modeling, and the topic of each stage when you reach it. Example: guide {}; guide {"topic":"blockout"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -539,7 +539,7 @@ No parameters.
 
 ### mirror
 
-*mutates*. Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. Example: mirror {"object":"car","node":"body","axis":"x"}
+*mutates*. Mirror the node's whole mesh across the plane axis=0 (through the node origin), welding vertices on the plane. Faces lying on the plane are deleted. Typical use: model the +X half, delete faces on x=0, mirror axis x. The new faces share the texels of the old ones: paint and pack the UVs of the half first, and its drawings get their mirror image too (`drawings_mirrored`). A drawing made afterwards needs `mirror` in paint_decal. Example: mirror {"object":"car","node":"body","axis":"x"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -938,18 +938,19 @@ No parameters.
 
 ### set_paint_mode
 
-*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024}
+*mutates*. Switch paint mode. "palette" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. "texture": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and, with maps "pbr", its material (PALETTE_FULL past 256 different entries). Converting with maps "color" does not keep materials: set maps "pbr" in the same call to keep them. In either mode, `maps` chooses what the object is made of: "color" (default) for one hand-painted texture, "pbr" for materials with metal, roughness and emitted light. Settings the current maps do not use are kept, and reported in `warnings` when you set them. Example: set_paint_mode {"object":"house","mode":"texture","resolution":1024,"maps":"pbr"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `mode` | "palette" \| "texture" | yes |  | "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes). |
-| `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). |
-| `padding_px` | integer |  |  | Border dilation when baking, in pixels (default 4). |
+| `maps` | "color" \| "pbr" |  |  | "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting. |
+| `resolution` | integer |  |  | Texture resolution: power of two, 64-4096 (default 512). With maps="pbr", 4096 takes 1.2-1.4 GB of memory while baking. |
+| `padding_px` | integer |  |  | Border painted around the UV islands, in pixels (0-64, default 4). With maps="pbr" the default follows the resolution: 4 up to 1024, 8 at 2048, 16 at 4096. It is set when the resolution changes or pbr is turned on; a value you gave stays, unless it is 4 or the default of the resolution before. |
 
 ### get_palette
 
-*read*. List the palette: index, color and number of faces using it (palette mode). Example: get_palette {"object":"house"}
+*read*. List the palette: index, color, material if it has one, and number of faces using it (palette mode). Example: get_palette {"object":"house"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -957,17 +958,21 @@ No parameters.
 
 ### set_palette_color
 
-*mutates*. Set a palette entry; in palette mode every face using it changes color. Without index, returns the entry with that color or adds one (PALETTE_FULL past 256). Example: set_palette_color {"object":"house","index":0,"color":"#B03A2E"}
+*mutates*. Set a palette entry, a color with an optional material (metallic, roughness, emissive); in palette mode every face using it changes. With index, the material values you leave out stay as they are. Without index, returns the entry with that color (and that material, if you give one) or adds one (PALETTE_FULL past 256). paint_faces with a color uses the first entry of that color: pass palette_index to choose between materials. Example: set_palette_color {"object":"house","index":0,"color":"#B03A2E","metallic":1,"roughness":0.35}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `index` | integer |  |  | Entry to set (0-255); an index equal to the palette size appends. Default: the entry with this color, else a new one. |
+| `index` | integer |  |  | Entry to set (0-255); an index equal to the palette size appends. Default: the entry with this color (and exactly this material when one is given), else a new one. |
 | `color` | string | yes |  | "#RRGGBB" or "#RRGGBBAA". |
+| `metallic` | number |  |  | 0 = not a metal (default), 1 = bare metal. Needs maps="pbr" (set_paint_mode). |
+| `roughness` | number |  |  | 0 = mirror, 1 = matte (default). Needs maps="pbr". |
+| `emissive` | string |  |  | Color of the light the surface gives off (default "#000000": none). Needs maps="pbr". |
+| `emissive_strength` | number |  |  | Multiplier of emissive, 0-100 (default 1). Needs maps="pbr". |
 
 ### paint_faces
 
-*mutates*. Paint faces with a flat color ("#RRGGBB" / "#RRGGBBAA") or a palette_index. Paint lives on the mesh: instances share it, and faces later split by modeling keep it. Example: paint_faces {"object":"house","node":"house","selector":{"group":"roof"},"color":"#8B3A3A"}
+*mutates*. Paint faces with a flat color ("#RRGGBB" / "#RRGGBBAA") or a palette_index. Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; with maps "pbr" the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, and faces later split by modeling keep it. Example: paint_faces {"object":"house","node":"house","selector":{"group":"roof"},"color":"#8B3A3A"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -975,7 +980,7 @@ No parameters.
 | `node` | string |  |  | Node whose faces to paint (default: root). |
 | `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
 | `color` | string |  |  | "#RRGGBB" or "#RRGGBBAA" (or give palette_index). |
-| `palette_index` | integer |  |  | Existing palette entry (or give color). |
+| `palette_index` | integer |  |  | Existing palette entry, with its color and material (or give color). |
 
 ### paint_group
 
@@ -1056,21 +1061,21 @@ No parameters.
 
 ### paint_material
 
-*mutates*. Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors it, `scale` resizes it. The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
+*mutates*. Texture mode: one-call material: a pattern or color ramp plus matching finishes (painted edges, creases, AO, variation; with maps="pbr" also metal, roughness, relief, wear and rounded edges). Presets: wood_planks (staggered boards), stone_bricks (cut blocks, wide joints), rough_stone (uneven rock), roof_tiles (rows of clay tiles), painted_metal (satin paint, chipped to steel on the edges), fabric (matte streaked cloth); and made for maps="pbr" (set_paint_mode): bare_metal (clean satin steel), worn_metal (dull patchy steel, polished edges), varnished_wood (glossy, fine figure along x), plastic (smooth, one color). `base` recolors it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / set_finish. Example: paint_material {"object":"crate","selector":{"all":true},"preset":"wood_planks","base":"#8B5A2B"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
 | `node` | string |  |  |  |
 | `selector` | object \| string \| [integer] \| integer | yes |  | Face selector. Forms: {"faces":"12-16"} \| {"group":"roof"} \| {"all":true} \| {"normal":{"direction":[0,1,0],"max_angle_deg":30,"space":"world"}} \| {"connected_to":12,"stop_at":"sharp_edges\|seams\|groups\|none"} \| {"uv_island_of":12} \| {"position":{"axis":"y","min":1.5,"max":null,"space":"world"}} \| {"all_of":[...]} \| {"any_of":[...]} \| {"not":{...}}. A bare ID list like "12-16" means {"faces":"12-16"}. Space defaults to world. |
-| `preset` | string | yes |  | wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal or fabric. |
+| `preset` | string | yes |  | wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric; made for maps="pbr": bare_metal, worn_metal, varnished_wood, plastic. |
 | `base` | string |  |  | Main color; the preset derives its shades from it (default: the preset's own). |
-| `scale` | number |  |  | Multiplier of every size in the preset (planks, bricks, edge width, AO radius; default 1). |
+| `scale` | number |  |  | Multiplier of every length in the preset (planks, bricks, edge width, AO radius, relief, rounding; default 1). |
 | `seed` | integer |  | `0` |  |
 
 ### set_finish
 
-*mutates*. Texture mode: hand-painted finishes baked over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity), `ao` (darker recesses and contacts), `variation` (slow hue/value drift). Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels. Check with render_texture channel="edges" / "ao". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}
+*mutates*. Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps="pbr"; highlight and the shadow tints need maps="color" (set_paint_mode): a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps overrides). Warns when the band is under 1.5 texels, or relief too fine for the texture. Check with render_texture channel="edges" / "ao", or "roughness", "metallic", "occlusion", "height", "normal", "emissive". Example: set_finish {"object":"crate","edges":{"highlight":0.5,"width":0.02,"crease":0.4},"ao":{"strength":0.5}}; with maps="pbr": set_finish {"object":"crate","surface":{"metallic":1,"roughness":0.35},"edges":{"round":0.01}}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1080,6 +1085,8 @@ No parameters.
 | `edges` | object |  |  |  |
 | `ao` | object |  |  |  |
 | `variation` | object |  |  |  |
+| `surface` | object |  |  | Material: metal, roughness, emitted light. Needs maps="pbr" (set_paint_mode). |
+| `relief` | object |  |  | Fine relief: joints and grain, heights in meters. Needs maps="pbr" (set_paint_mode). |
 | `reset` | boolean |  | `false` | Back to the defaults first (object: all finishes off; faces: drop their overrides). |
 
 ### clear_paint
@@ -1094,27 +1101,27 @@ No parameters.
 
 ### bake_texture
 
-*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
+*mutates*. Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, the list of those made (with maps="pbr", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {"object":"house","resolution":1024}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `resolution` | integer |  |  | New texture resolution (power of two, 64-4096). |
-| `padding_px` | integer |  |  | New border dilation in pixels. |
+| `resolution` | integer |  |  | New texture resolution (power of two, 64-4096). With maps="pbr", 4096 takes 1.2-1.4 GB of memory while baking. |
+| `padding_px` | integer |  |  | New border around the UV islands, in pixels. Left out: unchanged, but with maps="pbr" a default one follows a new resolution (4 up to 1024, 8 at 2048, 16 at 4096). |
 
 ### render_texture
 
-*read*. Show the object's texture as exported: the palette swatches (palette mode) or the baked texture with UV islands outlined (texture mode). Example: render_texture {"object":"house"}
+*read*. Show the object's texture as exported: the palette swatches (palette mode) or the baked texture with UV islands outlined (texture mode). With maps="pbr", `channel` shows the other maps. Example: render_texture {"object":"house"}; render_texture {"object":"house","channel":"roughness"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `object` | string | yes |  |  |
-| `channel` | "color" \| "edges" \| "ao" |  | `"color"` | "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode). |
+| `channel` | "color" \| "edges" \| "ao" \| "roughness" \| "metallic" \| "occlusion" \| "emissive" \| "normal" \| "height" |  | `"color"` | "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion", "normal" (the normal map, green up: relief and rounded edges) and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao". |
 | `show_islands` | boolean |  | `true` | Outline UV islands (texture mode, default true). |
 
 ### paint_decal
 
-*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons and brush strokes in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
+*mutates*. Texture mode: draw on a surface: eyes and mouths, logos, numbers, dials, stripes, stains. Ellipses, polygons, brush strokes and black and white images in meters, projected on the node and baked over its paint, independent of the mesh's edges and of UV seams. Calling it again with the same `name` replaces the drawing. `mirror` draws the other side too, which a drawing made after the mirror tool needs: the two halves share their texels; `symmetric` completes one half of a drawing that lies across the plane of symmetry. With maps="pbr" a shape can also stand out or be engraved (`height`, in meters), and set metallic, roughness and emissive, with or without a `fill`. An `image` (PNG or JPEG) draws a logo as any other shape, or a height map; `covered_pct` in the result is the share of it inside the shape, or not at mid-grey. Small drawings need pixels: the result gives the drawing's size in texels; raise the density of the node with pack_uvs `weights`, or the resolution. Example: paint_decal {"object":"clock","node":"dial","name":"face","at":{"point":[0,1.2,0.1],"normal":[0,0,1]},"shapes":[{"id":"disc","ellipse":{"size":[0.3,0.3]},"fill":"#F5F0E0"},{"stroke":{"points":[[0,0],[0.02,0.11]],"widths":[0.014,0.004]},"fill":"#202028","clip":"disc"}]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1123,13 +1130,14 @@ No parameters.
 | `name` | string | yes |  | Name of the drawing; an existing one on this node is replaced in place. |
 | `at` | object | yes |  |  |
 | `shapes` | [object] | yes |  | Shapes painted in order (1-64), later ones on top. |
-| `mirror` | "x" \| "y" \| "z" \| null |  |  | Also draw the mirror image across the node's local plane x, y or z = 0. |
+| `mirror` | "x" \| "y" \| "z" \| null |  |  | Also draw the mirror image across the node's local plane x, y or z = 0: a pair, such as two eyes. For a drawing that touches or crosses that plane, use `symmetric`. |
+| `symmetric` | "x" \| "y" \| "z" \| null |  |  | One drawing, symmetric across the node's local plane x, y or z = 0: give the shapes of one half, the plane goes through the drawing's origin (the anchor is moved onto it). An outline or a line that ends on the plane is joined with its mirror image into one shape, without a seam or a ridge; what does not touch the plane is drawn on both sides. Points within 0.5 % of the drawing's size, or 0.1 mm, are on the plane. Not with `mirror`. |
 | `depth` | number |  |  | How far the projection reaches in front of and behind the anchor (default: the drawing's larger side). Raise it on strongly curved surfaces, lower it when the drawing also shows on another layer. |
 | `max_angle_deg` | number |  |  | Skip faces turned further than this from the drawing's direction, in degrees (default 80). |
 
 ### list_decals
 
-*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes. Example: list_decals {"object":"clock"}
+*read*. List the drawings of an object: name, node, size in meters and in texels, number of shapes, what they set (`has`: color, material, relief), the local axes across whose planes they are `symmetric`, and which ones are images. Example: list_decals {"object":"clock"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1150,7 +1158,7 @@ No parameters.
 
 ### render
 
-*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
+*read*. Render shaded orthographic views (default all six in one PNG: front/back/left in row 1, right/top/bottom in row 2). All views share one scale (caption shows '1 m = N px' and which world axes point right/up). Back faces (flipped normals) are tinted red. With maps="pbr", shows materials and relief as glTF viewers do. Overlays: edges (default on), seams, smoothing, pivots, vertex_ids, face_ids, grid. `region` zooms into part of one view. `camera` (or `cameras`) renders in perspective instead, like a reference picture: use it to judge silhouettes, proportions and details on faces seen at an angle; compare_reference puts it next to the reference. Example: render {"object":"house","overlays":{"pivots":true}}; render {"object":"lamp","cameras":["three_quarter","three_quarter_back_left"]}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1223,7 +1231,7 @@ No parameters.
 
 ### export_glb
 
-*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents only with tangents=true, for a normal map added later). Example: export_glb {"object":"house","path":"exports/house.glb"}
+*read*. Export an object to a glTF binary (.glb): node hierarchy with pivots, instancing (shared meshes), normals, UVs and colors (tangents for meshes with a normal map, or as `tangents` says). With maps="pbr" (set_paint_mode) the file also holds the normal (relief, rounded edges), metallic-roughness, occlusion and emissive maps that are used. The PNG textures are optimized without loss: about 1 s at 1024 px, 10 s at 4096 px. `textures` lists the images written; `warnings` name the nodes whose scale spoils their relief, and say when an export to the same path that started later was kept instead. Example: export_glb {"object":"house","path":"exports/house.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1231,18 +1239,18 @@ No parameters.
 | `path` | string | yes |  | Output path (.glb). Relative paths are resolved against the project directory. |
 | `texture_filter` | "linear" \| "nearest" |  |  | Texture sampling: "linear" (default) or "nearest" (crisp pixel art / palettes). |
 | `include_hidden` | boolean |  | `false` | Include hidden nodes (default false). |
-| `tangents` | boolean |  | `false` | Write MikkTSpace tangents (default false). Only a normal map uses them, and Forgeron MCP exports none: enable this if you add one in your engine. |
+| `tangents` | boolean |  |  | MikkTSpace tangents. Leave out to write them for the meshes that have a normal map. Set true if you will add one in your engine, false to leave them out and let the engine compute its own. |
 | `allow_outside_project` | boolean |  | `false` | Allow writing outside the project directory (default false). |
 
 ### export_scene_glb
 
-*read*. Export several objects into one .glb, side by side along +X as top-level nodes. Example: export_scene_glb {"path":"exports/all.glb"}
+*read*. Export several objects into one .glb, side by side along +X as top-level nodes, each with its own material and textures, optimized without loss as export_glb writes them. Hidden nodes are left out, and the textures of an object that is hidden as a whole. Example: export_scene_glb {"path":"exports/all.glb"}
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `path` | string | yes |  |  |
 | `objects` | [string] |  |  | Objects to export (default: all), placed side by side along +X. |
 | `texture_filter` | "linear" \| "nearest" |  |  |  |
-| `tangents` | boolean |  | `false` | Write MikkTSpace tangents (default false). Only a normal map uses them, and Forgeron MCP exports none: enable this if you add one in your engine. |
+| `tangents` | boolean |  |  | MikkTSpace tangents. Leave out to write them for the meshes that have a normal map. Set true if you will add one in your engine, false to leave them out and let the engine compute its own. |
 | `allow_outside_project` | boolean |  | `false` |  |
 

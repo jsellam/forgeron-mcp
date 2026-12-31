@@ -4,12 +4,14 @@
 pub mod canvas;
 pub mod fit;
 pub mod image;
+pub mod pbr;
 pub mod text;
 pub mod uvmap;
 
 use canvas::{Canvas, Color, PixelId, SVert, line, line_depth, pack_id, triangle, unpack_id};
-use fm_core::{FaceId, Mesh, Topology};
+use fm_core::{FaceId, Mesh, Topology, TriCorner};
 use glam::{Mat3, Mat4, Vec2, Vec3};
+pub use pbr::{MaterialFn, MaterialSample};
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,13 @@ pub struct RenderItem<'a> {
     pub mesh: &'a Mesh,
     pub world: Mat4,
     pub shade: &'a ShadeFn<'a>,
+    /// Lights the front faces with their material, in the shaded style. With `None` they show
+    /// the color of `shade` under a plain matte light, as back faces always do.
+    pub material: Option<&'a MaterialFn<'a>>,
+    /// For a material with a normal map: the corners of all the triangles of the mesh, from
+    /// [`fm_core::triangle_corners`] with the UVs and tangents of the exported file. They are
+    /// found by their place in the list, so none may be missing.
+    pub corners: Option<&'a [TriCorner]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +203,8 @@ impl Framing {
     }
 }
 
+/// See [`Proj::to_eye`].
+const EYE_EXTENTS: f32 = 2.5;
 const BG: Color = [236, 236, 236, 255];
 const CAPTION_H: u32 = 20;
 const GAP: u32 = 2;
@@ -331,6 +342,16 @@ impl Proj {
         }
     }
 
+    /// Direction from `p` toward the eye, for reflections. A view without perspective is lit
+    /// as if seen from some `extent`s away: from infinity, a flat face would reflect a
+    /// single point of the environment, and metal would look like paint.
+    fn to_eye(&self, p: Vec3, extent: f32) -> Vec3 {
+        match self.persp {
+            Some(_) => -self.view_dir(p),
+            None => (self.center - self.fwd * (EYE_EXTENTS * extent) - p).normalize_or(-self.fwd),
+        }
+    }
+
     /// Whether a projected point is in front of the near plane.
     fn visible_depth(&self, v: &SVert) -> bool {
         self.persp.is_none_or(|ps| v.z >= ps.near)
@@ -381,6 +402,8 @@ fn draw(
         let nm = Mat3::from_mat4(it.world).inverse().transpose();
         let mirrored = Mat3::from_mat4(it.world).determinant() < 0.0;
         let ids_style = opts.style == Style::Ids;
+        // The corners of the triangles still to draw, in the order of `triangle_corners`.
+        let mut corners = it.corners.map(|c| c.chunks_exact(3));
         for (fid, f) in it.mesh.faces() {
             let pts: Vec<Vec3> = it
                 .mesh
@@ -394,6 +417,8 @@ fn draw(
             }
             let centroid = pts.iter().copied().sum::<Vec3>() / pts.len().max(1) as f32;
             let back = fnrm.dot(pj.view_dir(centroid)) > 1e-4;
+            // ID colors say nothing of the material, and back faces are a warning.
+            let material = it.material.filter(|_| !back && !ids_style);
             let cn: Vec<Vec3> = normals[&fid]
                 .iter()
                 .map(|n| (nm * *n).normalize_or_zero())
@@ -402,13 +427,18 @@ fn draw(
             let local_pts = it.mesh.face_points(f);
             let id = pack_id(ii, fid);
             for t in fm_core::triangulate::triangulate(&local_pts) {
+                let corners = corners.as_mut().and_then(Iterator::next);
                 let tri = [sv[t[0]], sv[t[1]], sv[t[2]]];
                 if !tri.iter().all(|v| pj.visible_depth(v)) {
                     continue; // crosses the near plane
                 }
                 let uvs = f.uvs.as_ref().map(|u| [u[t[0]], u[t[1]], u[t[2]]]);
                 let ns = [cn[t[0]], cn[t[1]], cn[t[2]]];
+                let ps = [pts[t[0]], pts[t[1]], pts[t[2]]];
                 let smooth = f.smooth;
+                let tangents = corners
+                    .filter(|_| material.is_some())
+                    .map(|c| pbr::Tangents::new(c, Mat3::from_mat4(it.world), nm));
                 triangle(&mut cv, tri, id, |_, _, b| {
                     let mut n = if smooth {
                         (ns[0] * b[0] + ns[1] * b[1] + ns[2] * b[2]).normalize_or_zero()
@@ -418,14 +448,20 @@ fn draw(
                     if back {
                         n = -n;
                     }
+                    let uv = || uvs.map(|u| u[0] * b[0] + u[1] * b[1] + u[2] * b[2]);
+                    if let Some(material) = material {
+                        let p = ps[0] * b[0] + ps[1] * b[1] + ps[2] * b[2];
+                        let m = material(fid, uv(), tangents.as_ref().map(|t| t.at(b)));
+                        let [r, g, b] = pbr::shade(&m, n, pj.to_eye(p, extent), light);
+                        return Some([r, g, b, 255]);
+                    }
                     let lam = n.dot(light).max(0.0);
                     // In ID style the color is a grey intensity, tinted after
                     // the screen-space coloring pass below.
                     let (base, intensity) = if ids_style {
                         ([255, 255, 255, 255], 0.8 + 0.2 * lam)
                     } else {
-                        let uv = uvs.map(|u| u[0] * b[0] + u[1] * b[1] + u[2] * b[2]);
-                        ((it.shade)(fid, uv), 0.38 + 0.62 * lam)
+                        ((it.shade)(fid, uv()), 0.38 + 0.62 * lam)
                     };
                     let mut c = [0u8; 4];
                     for k in 0..3 {
@@ -1048,6 +1084,8 @@ mod tests {
             mesh: &m,
             world: Mat4::IDENTITY,
             shade: &shade,
+            material: None,
+            corners: None,
         }];
         let b = m.bounds().unwrap();
         let o1 = render(&items, &[], b, &RenderOptions::default());
@@ -1073,6 +1111,8 @@ mod tests {
             mesh: &m,
             world: Mat4::IDENTITY,
             shade: &shade,
+            material: None,
+            corners: None,
         }];
         let b = m.bounds().unwrap();
         let opts = RenderOptions::default();
@@ -1112,5 +1152,205 @@ mod tests {
         let f = m.face(r.visible[0][0].0).unwrap();
         assert!(m.face_normal(f).x > 0.99);
         assert!((r.setup.right - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
+    }
+
+    fn metal(_f: FaceId, _uv: Option<Vec2>, _space: Option<Mat3>) -> MaterialSample {
+        MaterialSample {
+            base: [200, 200, 200, 255],
+            metallic: 1.0,
+            roughness: 0.3,
+            occlusion: 1.0,
+            emissive: Vec3::ZERO,
+            normal: None,
+        }
+    }
+
+    #[test]
+    fn a_material_lights_only_the_front_faces_of_shaded_views() {
+        let mut m = Mesh::new();
+        create_box(&mut m, Mat4::IDENTITY, [1.0, 1.0, 1.0], [1, 1, 1]).unwrap();
+        let mut flipped = m.clone();
+        let all = flipped.face_ids().into_iter().collect();
+        fm_core::ops::flip_normals(&mut flipped, &all).unwrap();
+        let shade = |_f: FaceId, _uv: Option<Vec2>| [200, 200, 200, 255];
+        let views = |mesh: &Mesh, material: Option<&MaterialFn>, style: Style| {
+            let item = RenderItem {
+                name: "box".into(),
+                mesh,
+                world: Mat4::IDENTITY,
+                shade: &shade,
+                material,
+                corners: None,
+            };
+            let opts = RenderOptions {
+                cell: 64,
+                style,
+                ..Default::default()
+            };
+            render(&[item], &[], m.bounds().unwrap(), &opts).png
+        };
+        let same = |mesh, style| views(mesh, Some(&metal), style) == views(mesh, None, style);
+        assert!(!same(&m, Style::Shaded));
+        assert!(same(&m, Style::Ids));
+        assert!(same(&flipped, Style::Shaded));
+    }
+
+    /// Flat polygons facing +Z, side by side along X: a square, one that is deleted, a pentagon
+    /// without UVs and a triangle.
+    fn row_of_faces() -> Mesh {
+        let mut mesh = Mesh::new();
+        let mut face = |x: f32, sides: usize, with_uvs: bool| {
+            let turn = std::f32::consts::TAU / sides as f32;
+            let at = (0..sides).map(|i| Vec2::from_angle(i as f32 * turn));
+            let at: Vec<Vec2> = at.collect();
+            let verts = at
+                .iter()
+                .map(|p| mesh.add_vertex(Vec3::new(x + p.x, p.y, 0.0)));
+            let verts = verts.collect();
+            mesh.add_face(fm_core::Face {
+                verts,
+                uvs: with_uvs.then(|| at.iter().map(|p| *p * 0.1 + 0.5).collect()),
+                smooth: false,
+                paint: None,
+            })
+            .unwrap()
+        };
+        face(0.0, 4, true);
+        let deleted = face(2.5, 4, true);
+        face(5.0, 5, false);
+        face(7.5, 3, true);
+        mesh.remove_face(deleted).unwrap();
+        mesh
+    }
+
+    #[test]
+    fn each_triangle_is_drawn_with_its_own_corners() {
+        let mesh = row_of_faces();
+        let stored = |_: FaceId, _: usize, uv: Option<Vec2>| uv;
+        let mut corners = fm_core::triangle_corners(&mesh, &stored, true);
+        // Turn the tangent of each triangle by its number, to tell which one a pixel got.
+        const STEP: f32 = 0.3;
+        for (i, tri) in corners.chunks_mut(3).enumerate() {
+            let t = Vec2::from_angle(i as f32 * STEP);
+            tri.iter_mut()
+                .for_each(|c| c.tangent = t.extend(0.0).extend(1.0));
+        }
+        // It glows with 30 times that number, plus 20.
+        let glow = |i: usize| (20 + 30 * i) as u8;
+        let material = |_: FaceId, _: Option<Vec2>, space: Option<Mat3>| {
+            let t = space.expect("corners were given").x_axis;
+            let i = (t.y.atan2(t.x) / STEP).round() as usize;
+            MaterialSample {
+                base: [0, 0, 0, 255],
+                metallic: 0.0,
+                roughness: 1.0,
+                emissive: Vec3::splat(pbr::linear(glow(i))),
+                ..metal(0, None, None)
+            }
+        };
+        let shade = |_: FaceId, _: Option<Vec2>| [255, 0, 0, 255];
+        let items = [RenderItem {
+            name: "row".into(),
+            mesh: &mesh,
+            world: Mat4::IDENTITY,
+            shade: &shade,
+            material: Some(&material),
+            corners: Some(&corners),
+        }];
+        let fr = Framing::new(mesh.bounds().unwrap(), 512);
+        let opts = RenderOptions {
+            overlays: Overlays::default(),
+            ..Default::default()
+        };
+        let (cv, _) = render_view(&items, &[], fr, View::Front, 512, Window::FULL, &opts);
+        let (mut seen, mut pixels) = (std::collections::BTreeSet::new(), 0);
+        for y in 0..512 {
+            for x in 0..512 {
+                let p = Vec2::new(x as f32 - 255.5, 255.5 - y as f32) / fr.scale;
+                let p = p + fr.center.truncate();
+                // The triangle under this pixel, away from its sides.
+                let over = corners.chunks(3).position(|t| {
+                    let [a, b, c] = [0, 1, 2].map(|i| t[i].pos.truncate());
+                    let side = |a: Vec2, b: Vec2| (b - a).normalize().perp_dot(p - a);
+                    side(a, b).min(side(b, c)).min(side(c, a)) > 0.03
+                });
+                if let Some(i) = over {
+                    let c = cv.color[(y * cv.w + x) as usize];
+                    assert_eq!(c[0], glow(i), "triangle {i} at {p}");
+                    seen.insert(i);
+                    pixels += 1;
+                }
+            }
+        }
+        // Two triangles in the square, three in the pentagon, and the last one.
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        assert!(pixels > 2000, "{pixels}");
+    }
+
+    #[test]
+    fn the_tangent_space_follows_the_node() {
+        let mesh = row_of_faces();
+        let stored = |_: FaceId, _: usize, uv: Option<Vec2>| uv;
+        // The UVs of the square go right and down the image, so the top of the image is at -Y.
+        let corners = &fm_core::triangle_corners(&mesh, &stored, true)[..3];
+        let place = |world: Mat4| {
+            let m = Mat3::from_mat4(world);
+            let space = pbr::Tangents::new(corners, m, m.inverse().transpose());
+            space.at([0.2, 0.3, 0.5])
+        };
+        let near = |world: Mat4, t: Vec3, b: Vec3, n: Vec3| {
+            let got = place(world);
+            let want = Mat3::from_cols(t, b, n);
+            assert!(got.abs_diff_eq(want, 1e-5), "{got}, not {want}");
+        };
+        near(Mat4::IDENTITY, Vec3::X, Vec3::NEG_Y, Vec3::Z);
+        // Turned and resized: unit vectors, turned the same.
+        let turned = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.3, -1.1, 2.0);
+        let world = Mat4::from_scale_rotation_translation(Vec3::splat(3.0), turned, Vec3::ONE);
+        near(
+            world,
+            turned * Vec3::X,
+            turned * Vec3::NEG_Y,
+            turned * Vec3::Z,
+        );
+        // Sheared: the tangent goes with the surface, the normal stays perpendicular to it.
+        let mut leaning = Mat4::IDENTITY;
+        leaning.x_axis.z = 1.0;
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let (t, n) = (Vec3::new(half, 0.0, half), Vec3::new(-half, 0.0, half));
+        near(leaning, t, Vec3::NEG_Y, n);
+        // Mirrored: the normal still looks out, but the bitangent that viewers derive from the
+        // others is upside down.
+        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        near(mirror, Vec3::NEG_X, Vec3::Y, Vec3::Z);
+    }
+
+    #[test]
+    fn a_flat_metal_face_varies_in_a_view_without_perspective() {
+        let mut m = Mesh::new();
+        create_box(&mut m, Mat4::IDENTITY, [1.0, 1.0, 1.0], [1, 1, 1]).unwrap();
+        let shade = |_f: FaceId, _uv: Option<Vec2>| [200, 200, 200, 255];
+        let items = [RenderItem {
+            name: "box".into(),
+            mesh: &m,
+            world: Mat4::IDENTITY,
+            shade: &shade,
+            material: Some(&metal),
+            corners: None,
+        }];
+        let fr = Framing::new(m.bounds().unwrap(), 128);
+        let opts = RenderOptions {
+            overlays: Overlays::default(),
+            ..Default::default()
+        };
+        let (cv, _) = render_view(&items, &[], fr, View::Front, 128, Window::FULL, &opts);
+        let at = |x: u32, y: u32| cv.color[(y * cv.w + x) as usize][1];
+        // The sky is reflected above the horizon, the ground below.
+        assert!(
+            at(64, 30) > at(64, 98) + 40,
+            "{} {}",
+            at(64, 30),
+            at(64, 98)
+        );
     }
 }

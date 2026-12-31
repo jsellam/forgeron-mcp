@@ -1,6 +1,12 @@
 //! Paint tools (§10, §14.8): palette and texture modes, paint operations, baking.
 
 use super::common::*;
+use super::finish::{
+    SetFinishParams, SurfaceParam, digits4, entry_surface, fine_warnings, finish_json,
+    has_material, material_json, names_warning, opt_color, override_json, palette_material, r3,
+    share_resolution, shield_material, unused_fields, unused_warning,
+};
+use super::scale_advice::scale_warning;
 use super::uv::AxisParam;
 use crate::context::ToolContext;
 use crate::output::ToolOutput;
@@ -9,8 +15,8 @@ use fm_core::selector::Selector;
 use fm_core::{ErrorCode, ToolError, ToolResult};
 use fm_paint::Channel;
 use fm_scene::paint::{
-    AoOverride, EdgeOverride, Falloff, Finish, FinishOverride, PALETTE_MAX, PaintKind, PaintMode,
-    PaintOp, PaintSpace, PatternKind, Rgba, Texture, VariationOverride,
+    Finish, FinishOverride, MapSet, Maps, PALETTE_MAX, PaintData, PaintKind, PaintMode, PaintOp,
+    PaintSpace, PatternKind, Rgba, SurfaceFinish, SurfaceOverride, Texture,
 };
 use fm_scene::{NodeId, Object};
 use glam::{Vec2, Vec3};
@@ -28,10 +34,17 @@ pub struct SetPaintModeParams {
     pub object: String,
     /// "palette" (flat colors per face, no UVs needed) or "texture" (needs UVs; enables gradients, noise, ramps, patterns, materials and finishes).
     pub mode: PaintMode,
-    /// Texture resolution: power of two, 64-4096 (default 512).
+    /// "color" (default): one color texture on a matte material, with edges and shadows painted into it. "pbr": real materials (metal, roughness, emitted light, relief), lit by the renderer. Left out: unchanged. Switching maps alone loses no setting.
+    #[serde(default)]
+    pub maps: Option<Maps>,
+    /// Texture resolution: power of two, 64-4096 (default 512). With maps="pbr", 4096 takes
+    /// 1.2-1.4 GB of memory while baking.
     #[serde(default)]
     pub resolution: Option<u32>,
-    /// Border dilation when baking, in pixels (default 4).
+    /// Border painted around the UV islands, in pixels (0-64, default 4). With maps="pbr" the
+    /// default follows the resolution: 4 up to 1024, 8 at 2048, 16 at 4096. It is set when the
+    /// resolution changes or pbr is turned on; a value you gave stays, unless it is 4 or the
+    /// default of the resolution before.
     #[serde(default)]
     pub padding_px: Option<u32>,
 }
@@ -47,11 +60,23 @@ pub struct ObjectOnly {
 pub struct SetPaletteColorParams {
     pub object: String,
     /// Entry to set (0-255); an index equal to the palette size appends. Default: the
-    /// entry with this color, else a new one.
+    /// entry with this color (and exactly this material when one is given), else a new one.
     #[serde(default)]
     pub index: Option<u16>,
     /// "#RRGGBB" or "#RRGGBBAA".
     pub color: String,
+    /// 0 = not a metal (default), 1 = bare metal. Needs maps="pbr" (set_paint_mode).
+    #[serde(default)]
+    pub metallic: Option<f32>,
+    /// 0 = mirror, 1 = matte (default). Needs maps="pbr".
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// Color of the light the surface gives off (default "#000000": none). Needs maps="pbr".
+    #[serde(default)]
+    pub emissive: Option<String>,
+    /// Multiplier of emissive, 0-100 (default 1). Needs maps="pbr".
+    #[serde(default)]
+    pub emissive_strength: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -65,7 +90,7 @@ pub struct PaintFacesParams {
     /// "#RRGGBB" or "#RRGGBBAA" (or give palette_index).
     #[serde(default)]
     pub color: Option<String>,
-    /// Existing palette entry (or give color).
+    /// Existing palette entry, with its color and material (or give color).
     #[serde(default)]
     pub palette_index: Option<u16>,
 }
@@ -182,83 +207,6 @@ pub struct PaintPatternParams {
     pub space: PaintSpace,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EdgesParam {
-    /// Lightening of convex edges, 0-1.
-    #[serde(default)]
-    pub highlight: Option<f32>,
-    /// Highlight color (default warm off-white "#FFF4E0").
-    #[serde(default)]
-    pub highlight_tint: Option<String>,
-    /// Band width in meters (default 0.03).
-    #[serde(default)]
-    pub width: Option<f32>,
-    /// Darkening of concave edges, 0-1.
-    #[serde(default)]
-    pub crease: Option<f32>,
-    /// Crease color, multiplied in (default "#4A4058").
-    #[serde(default)]
-    pub crease_tint: Option<String>,
-    /// Minimum angle between faces for an edge to count, degrees (default 30). Sharp edges always count; edges between two smooth faces never do.
-    #[serde(default)]
-    pub angle: Option<f32>,
-    /// Ragged band border, 0-1 (chipped paint, brush strokes; default 0.3).
-    #[serde(default)]
-    pub irregularity: Option<f32>,
-    /// "hard" (painted stroke, default) or "soft" (gradient).
-    #[serde(default)]
-    pub falloff: Option<Falloff>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AoParam {
-    /// Darkening of occluded areas, 0-1.
-    #[serde(default)]
-    pub strength: Option<f32>,
-    /// Occlusion distance in meters (default 0.5).
-    #[serde(default)]
-    pub radius: Option<f32>,
-    /// Shadow color, multiplied in (default cool "#5A5A78").
-    #[serde(default)]
-    pub tint: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct VariationParam {
-    /// Hue drift amplitude in degrees, 0-180.
-    #[serde(default)]
-    pub hue: Option<f32>,
-    /// Brightness drift amplitude, 0-1.
-    #[serde(default)]
-    pub value: Option<f32>,
-    /// Feature size in meters (default 1).
-    #[serde(default)]
-    pub scale: Option<f32>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SetFinishParams {
-    pub object: String,
-    /// With neither node nor selector: set the object defaults. With node (and/or selector): override those faces only.
-    #[serde(default)]
-    pub node: Option<String>,
-    #[serde(default)]
-    pub selector: Option<Selector>,
-    #[serde(default)]
-    pub edges: Option<EdgesParam>,
-    #[serde(default)]
-    pub ao: Option<AoParam>,
-    #[serde(default)]
-    pub variation: Option<VariationParam>,
-    /// Back to the defaults first (object: all finishes off; faces: drop their overrides).
-    #[serde(default)]
-    pub reset: bool,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PaintMaterialParams {
@@ -266,12 +214,12 @@ pub struct PaintMaterialParams {
     #[serde(default)]
     pub node: Option<String>,
     pub selector: Selector,
-    /// wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal or fabric.
+    /// wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric; made for maps="pbr": bare_metal, worn_metal, varnished_wood, plastic.
     pub preset: String,
     /// Main color; the preset derives its shades from it (default: the preset's own).
     #[serde(default)]
     pub base: Option<String>,
-    /// Multiplier of every size in the preset (planks, bricks, edge width, AO radius; default 1).
+    /// Multiplier of every length in the preset (planks, bricks, edge width, AO radius, relief, rounding; default 1).
     #[serde(default)]
     pub scale: Option<f32>,
     #[serde(default)]
@@ -293,10 +241,12 @@ pub struct ClearPaintParams {
 #[serde(deny_unknown_fields)]
 pub struct BakeParams {
     pub object: String,
-    /// New texture resolution (power of two, 64-4096).
+    /// New texture resolution (power of two, 64-4096). With maps="pbr", 4096 takes 1.2-1.4 GB
+    /// of memory while baking.
     #[serde(default)]
     pub resolution: Option<u32>,
-    /// New border dilation in pixels.
+    /// New border around the UV islands, in pixels. Left out: unchanged, but with maps="pbr" a
+    /// default one follows a new resolution (4 up to 1024, 8 at 2048, 16 at 4096).
     #[serde(default)]
     pub padding_px: Option<u32>,
 }
@@ -305,7 +255,7 @@ pub struct BakeParams {
 #[serde(deny_unknown_fields)]
 pub struct RenderTextureParams {
     pub object: String,
-    /// "color" (default: the texture as exported), "edges" (edge masks: lighter = highlight, darker = crease) or "ao" (occlusion) (texture mode).
+    /// "color" (default: the texture as exported). With maps="pbr": "roughness", "metallic", "emissive", and in texture mode "occlusion", "normal" (the normal map, green up: relief and rounded edges) and "height" (grey 128 = the surface, lighter stands out, darker is engraved, scaled to the largest, which the response gives as `max_height` in world meters). In texture mode: the masks "edges" (lighter = highlight, or wear with maps="pbr"; darker = crease) and "ao".
     #[serde(default)]
     pub channel: Channel,
     /// Outline UV islands (texture mode, default true).
@@ -328,8 +278,10 @@ pub fn tools() -> Vec<ToolSpec> {
             Object,
             "Switch paint mode. \"palette\" (default): one flat color per face from a palette of up to 256 colors, no UVs needed. \
 \"texture\": paint is baked into a texture through the UVs (every face needs UVs: MISSING_UVS lists nodes to unwrap) and \
-paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors carry over. Back to palette, each face takes its color at its center. \
-Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\":1024}",
+paint_gradient, paint_noise, paint_ramp, paint_pattern, paint_material, paint_decal and set_finish become available; palette colors and their materials carry over. Back to palette, each face takes its color at its center and, with maps \"pbr\", its material (PALETTE_FULL past 256 different entries). Converting with maps \"color\" does not keep materials: set maps \"pbr\" in the same call to keep them. \
+In either mode, `maps` chooses what the object is made of: \"color\" (default) for one hand-painted texture, \"pbr\" for materials with metal, roughness and emitted light. \
+Settings the current maps do not use are kept, and reported in `warnings` when you set them. \
+Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\":1024,\"maps\":\"pbr\"}",
             set_paint_mode,
         ),
         ToolSpec::new(
@@ -337,7 +289,7 @@ Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\
             "paint",
             Read,
             Object,
-            "List the palette: index, color and number of faces using it (palette mode). Example: get_palette {\"object\":\"house\"}",
+            "List the palette: index, color, material if it has one, and number of faces using it (palette mode). Example: get_palette {\"object\":\"house\"}",
             get_palette,
         ),
         ToolSpec::new(
@@ -345,8 +297,10 @@ Example: set_paint_mode {\"object\":\"house\",\"mode\":\"texture\",\"resolution\
             "paint",
             Mutate,
             Object,
-            "Set a palette entry; in palette mode every face using it changes color. Without index, returns the entry with that color \
-or adds one (PALETTE_FULL past 256). Example: set_palette_color {\"object\":\"house\",\"index\":0,\"color\":\"#B03A2E\"}",
+            "Set a palette entry, a color with an optional material (metallic, roughness, emissive); in palette mode every face using it changes. \
+With index, the material values you leave out stay as they are. Without index, returns the entry with that color (and that material, if you give one) \
+or adds one (PALETTE_FULL past 256). paint_faces with a color uses the first entry of that color: pass palette_index to choose between materials. \
+Example: set_palette_color {\"object\":\"house\",\"index\":0,\"color\":\"#B03A2E\",\"metallic\":1,\"roughness\":0.35}",
             set_palette_color,
         ),
         ToolSpec::new(
@@ -354,7 +308,8 @@ or adds one (PALETTE_FULL past 256). Example: set_palette_color {\"object\":\"ho
             "paint",
             Mutate,
             Object,
-            "Paint faces with a flat color (\"#RRGGBB\" / \"#RRGGBBAA\") or a palette_index. Paint lives on the mesh: instances share it, \
+            "Paint faces with a flat color (\"#RRGGBB\" / \"#RRGGBBAA\") or a palette_index. \
+Texture mode: a color keeps the faces' finish and material (red paint on metal gives red metal; with maps \"pbr\" the response then says kept_material), a palette_index brings its own material. Paint lives on the mesh: instances share it, \
 and faces later split by modeling keep it. Example: paint_faces {\"object\":\"house\",\"node\":\"house\",\"selector\":{\"group\":\"roof\"},\"color\":\"#8B3A3A\"}",
             paint_faces,
         ),
@@ -411,9 +366,11 @@ space=\"world\". Example: paint_pattern {\"object\":\"crate\",\"selector\":{\"al
             "paint",
             Mutate,
             Object,
-            "Texture mode: one-call hand-painted material: a pattern or color ramp plus matching finishes (edge highlights, \
-creases, AO, variation). Presets: wood_planks, stone_bricks, rough_stone, roof_tiles, painted_metal, fabric. `base` recolors \
-it, `scale` resizes it. The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
+            "Texture mode: one-call material: a pattern or color ramp plus matching finishes (painted edges, creases, AO, variation; with \
+maps=\"pbr\" also metal, roughness, relief, wear and rounded edges). Presets: wood_planks (staggered boards), stone_bricks (cut blocks, wide joints), \
+rough_stone (uneven rock), roof_tiles (rows of clay tiles), painted_metal (satin paint, chipped to steel on the edges), fabric (matte streaked cloth); \
+and made for maps=\"pbr\" (set_paint_mode): bare_metal (clean satin steel), worn_metal (dull patchy steel, polished edges), varnished_wood (glossy, fine figure along x), \
+plastic (smooth, one color). `base` recolors it, `scale` resizes it. It replaces the material the faces had, their own or the object's (surface, relief, wear, rounding). The response echoes the expanded operation and finish, to fine-tune with paint_pattern / paint_ramp / \
 set_finish. Example: paint_material {\"object\":\"crate\",\"selector\":{\"all\":true},\"preset\":\"wood_planks\",\"base\":\"#8B5A2B\"}",
             paint_material,
         ),
@@ -422,11 +379,14 @@ set_finish. Example: paint_material {\"object\":\"crate\",\"selector\":{\"all\":
             "paint",
             Mutate,
             Object,
-            "Texture mode: hand-painted finishes baked over the paint: `edges` (light band on convex edges, dark line in creases, \
-ragged with irregularity), `ao` (darker recesses and contacts), `variation` (slow hue/value drift). Without node/selector it sets \
+            "Texture mode: finishes over the paint: `edges` (light band on convex edges, dark line in creases, \
+ragged with irregularity; wear, rounding), `ao` (darker recesses and contacts), `variation` (slow hue/value drift), `surface` (metallic, roughness, \
+emitted light) and `relief` (joints and grain). Surface, relief, wear and round need maps=\"pbr\"; highlight and the shadow tints need maps=\"color\" (set_paint_mode): \
+a setting the current maps do not use is stored and reported in `warnings`. Without node/selector it sets \
 the object defaults; with them it overrides those faces only (unset fields keep following the defaults; repainting keeps \
-overrides). Warns when the band is under 1.5 texels. Check with render_texture channel=\"edges\" / \"ao\". \
-Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}",
+overrides). Warns when the band is under 1.5 texels, or relief too fine for the texture. Check with render_texture channel=\"edges\" / \"ao\", or \"roughness\", \"metallic\", \"occlusion\", \"height\", \"normal\", \"emissive\". \
+Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\":0.02,\"crease\":0.4},\"ao\":{\"strength\":0.5}}; \
+with maps=\"pbr\": set_finish {\"object\":\"crate\",\"surface\":{\"metallic\":1,\"roughness\":0.35},\"edges\":{\"round\":0.01}}",
             set_finish,
         ),
         ToolSpec::new(
@@ -442,8 +402,8 @@ Example: set_finish {\"object\":\"crate\",\"edges\":{\"highlight\":0.5,\"width\"
             "paint",
             Mutate,
             Object,
-            "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats. \
-Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
+            "Texture mode: bake paint into the texture now (render and export bake automatically) and return it with stats and `textures`, \
+the list of those made (with maps=\"pbr\", a material that is the same everywhere needs none). Warns when relief is too fine for the texture, with the resolution that is enough, or on nodes whose scale spoils it. Optionally change resolution (64-4096, power of two) and padding_px (border dilation). Example: bake_texture {\"object\":\"house\",\"resolution\":1024}",
             bake_texture,
         ),
         ToolSpec::new(
@@ -452,7 +412,8 @@ Optionally change resolution (64-4096, power of two) and padding_px (border dila
             Read,
             Object,
             "Show the object's texture as exported: the palette swatches (palette mode) or the baked texture with UV islands outlined \
-(texture mode). Example: render_texture {\"object\":\"house\"}",
+(texture mode). With maps=\"pbr\", `channel` shows the other maps. Example: render_texture {\"object\":\"house\"}; \
+render_texture {\"object\":\"house\",\"channel\":\"roughness\"}",
             render_texture,
         ),
     ]
@@ -469,7 +430,7 @@ pub(super) fn parse_color(s: &str, field: &str) -> ToolResult<Rgba> {
 }
 
 fn check_resolution(r: u32) -> ToolResult<u32> {
-    if !(64..=4096).contains(&r) || !r.is_power_of_two() {
+    if !PaintData::is_resolution(r) {
         return Err(ToolError::invalid(format!(
             "resolution {r} must be a power of two between 64 and 4096"
         )));
@@ -478,7 +439,7 @@ fn check_resolution(r: u32) -> ToolResult<u32> {
 }
 
 fn check_padding(p: u32) -> ToolResult<u32> {
-    if p > 64 {
+    if p > PaintData::MAX_PADDING {
         return Err(ToolError::invalid("padding_px must be between 0 and 64"));
     }
     Ok(p)
@@ -502,7 +463,7 @@ fn palette_full(o: &Object) -> ToolError {
     ToolError::new(
         ErrorCode::PaletteFull,
         format!(
-            "the palette of object '{}' already has {PALETTE_MAX} colors",
+            "the palette of object '{}' already has {PALETTE_MAX} entries",
             o.name
         ),
     )
@@ -611,17 +572,52 @@ fn retarget(
     Ok(assign(o, node, &BTreeSet::new(), None))
 }
 
+/// What painting faces changed or kept beyond their color.
+struct Painted {
+    /// Other nodes sharing the mesh.
+    instances: Vec<String>,
+    /// Whether a painted face shows a material it had before, its own or the object's.
+    /// Never with color maps, which do not show materials.
+    kept_material: bool,
+}
+
 /// Paint `faces` with `op` (texture mode), each face keeping the finish override of
-/// the op it had.
+/// the op it had, except the surface when `surface` replaces it.
 fn assign_op(
     o: &mut Object,
     node: NodeId,
     faces: &BTreeSet<u32>,
     op: PaintOp,
-) -> ToolResult<Vec<String>> {
-    retarget(o, node, faces, |old| PaintOp {
-        finish: old.map(|x| x.finish).unwrap_or_default(),
-        ..op.clone()
+    surface: Option<SurfaceOverride>,
+) -> ToolResult<Painted> {
+    let mesh = o.require_mesh(node)?;
+    let paint = &o.state.paint;
+    let kept_material = paint.maps == Maps::Pbr
+        && faces.iter().any(|&f| {
+            let slot = mesh.face(f).and_then(|x| x.paint);
+            let old = slot.and_then(|s| paint.ops.get(s as usize));
+            // Resolved: the material may be the object's, or be cancelled on these faces.
+            let mut kept = paint
+                .finish
+                .resolve(&old.map(|x| x.finish).unwrap_or_default());
+            if surface.is_some() {
+                kept.surface = SurfaceFinish::default();
+            }
+            has_material(&kept)
+        });
+    let instances = retarget(o, node, faces, |old| {
+        let mut finish = old.map(|x| x.finish).unwrap_or_default();
+        if let Some(s) = surface {
+            finish.surface = s;
+        }
+        PaintOp {
+            finish,
+            ..op.clone()
+        }
+    })?;
+    Ok(Painted {
+        instances,
+        kept_material,
     })
 }
 
@@ -662,7 +658,7 @@ fn finish(
     node: &str,
     version: u64,
     count: usize,
-    instances: Vec<String>,
+    painted: Painted,
     extra: Value,
 ) -> ToolOutput {
     let mut m = resp(object, Some(node), version);
@@ -670,8 +666,11 @@ fn finish(
     if let Value::Object(e) = extra {
         m.extend(e);
     }
-    if !instances.is_empty() {
-        m.insert("affected_instances".into(), json!(instances));
+    if painted.kept_material {
+        m.insert("kept_material".into(), json!(true));
+    }
+    if !painted.instances.is_empty() {
+        m.insert("affected_instances".into(), json!(painted.instances));
     }
     ToolOutput::json(Value::Object(m))
 }
@@ -694,7 +693,7 @@ fn paint_flat(
             ));
         }
     };
-    let ((count, name, instances, extra), version) = ctx.engine.mutate(ctx, object, |o| {
+    let ((count, name, painted, extra), version) = ctx.engine.mutate(ctx, object, |o| {
         let id = o.resolve_node(node)?;
         let faces = select(o, id, selector)?;
         let color = match (parsed, palette_index) {
@@ -708,7 +707,7 @@ fn paint_flat(
             })?,
             _ => unreachable!(),
         };
-        let (inst, extra) = match o.state.paint.mode {
+        let (painted, extra) = match o.state.paint.mode {
             PaintMode::Palette => {
                 let i = match palette_index {
                     Some(i) => i,
@@ -719,26 +718,46 @@ fn paint_flat(
                         .ok_or_else(|| palette_full(o))?,
                 };
                 (
-                    assign(o, id, &faces, Some(i)),
+                    Painted {
+                        instances: assign(o, id, &faces, Some(i)),
+                        kept_material: false,
+                    },
                     json!({ "color": color.hex(), "palette_index": i }),
                 )
             }
-            PaintMode::Texture => (
-                assign_op(
-                    o,
-                    id,
-                    &faces,
-                    PaintOp::new(Some(id), PaintKind::Fill { color }),
-                )?,
-                json!({ "color": color.hex() }),
-            ),
+            PaintMode::Texture => {
+                // An entry is a color and its material, which may be none.
+                let surface = palette_index.map(|i| {
+                    let d = &o.state.paint;
+                    entry_surface(d.palette_surface.get(&i), &d.finish.surface)
+                });
+                let op = PaintOp::new(Some(id), PaintKind::Fill { color });
+                (
+                    assign_op(o, id, &faces, op, surface)?,
+                    json!({ "color": color.hex() }),
+                )
+            }
         };
-        Ok((faces.len(), o.node_name(id).to_string(), inst, extra))
+        Ok((faces.len(), o.node_name(id).to_string(), painted, extra))
     })?;
-    Ok(finish(object, &name, version, count, instances, extra))
+    Ok(finish(object, &name, version, count, painted, extra))
 }
 
 // ---------------------------------------------------------------- tools
+
+/// Change what is given. The border of PBR maps follows the resolution as long as it is a
+/// default one: files do not say whether somebody chose it.
+fn set_texture(d: &mut PaintData, maps: Option<Maps>, res: Option<u32>, pad: Option<u32>) {
+    let before = (d.maps, d.resolution);
+    d.maps = maps.unwrap_or(d.maps);
+    d.resolution = res.unwrap_or(d.resolution);
+    let is_default = [PaintData::PADDING, PaintData::pbr_padding(before.1)].contains(&d.padding);
+    if let Some(pad) = pad {
+        d.padding = pad;
+    } else if d.maps == Maps::Pbr && (d.maps, d.resolution) != before && is_default {
+        d.padding = PaintData::pbr_padding(d.resolution);
+    }
+}
 
 fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOutput> {
     let res = p.resolution.map(check_resolution).transpose()?;
@@ -764,18 +783,26 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
                     )));
                 }
                 // Palette entry i becomes op i: face slots stay as they are.
-                let ops = o
-                    .state
-                    .paint
+                let d = &o.state.paint;
+                let ops = d
                     .palette
                     .iter()
-                    .map(|&c| PaintOp::new(None, PaintKind::Fill { color: c }))
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let mut op = PaintOp::new(None, PaintKind::Fill { color: c });
+                        let entry = d.palette_surface.get(&(i as u16));
+                        op.finish.surface = entry_surface(entry, &d.finish.surface);
+                        op
+                    })
                     .collect();
                 o.state.paint.ops = ops;
                 o.state.paint.mode = PaintMode::Texture;
                 gc_ops(o);
             }
             (PaintMode::Texture, PaintMode::Palette) => {
+                // Color maps have no use for materials: entries are then told apart by color
+                // only, or one color would take several entries for no visible reason.
+                let materials = p.maps.unwrap_or(o.state.paint.maps) == Maps::Pbr;
                 let mut approximated = 0;
                 let mut slots: BTreeMap<u32, BTreeMap<u32, Option<u16>>> = BTreeMap::new();
                 let mut palette = o.state.paint.clone();
@@ -790,7 +817,15 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
                                 if !matches!(op.kind, PaintKind::Fill { .. }) {
                                     approximated += 1;
                                 }
-                                Some(palette.find_or_add(colors[&fid]).ok_or_else(|| palette_full(o))?)
+                                let color = colors[&fid];
+                                let entry = if materials {
+                                    let resolved = o.state.paint.finish.resolve(&op.finish);
+                                    let material = palette_material(&resolved.surface);
+                                    palette.find_or_add_material(color, &material)
+                                } else {
+                                    palette.find_or_add(color)
+                                };
+                                Some(entry.ok_or_else(|| palette_full(o))?)
                             }
                         };
                         per.insert(fid, slot);
@@ -816,12 +851,8 @@ fn set_paint_mode(ctx: &ToolContext, p: SetPaintModeParams) -> ToolResult<ToolOu
             }
             _ => {}
         }
-        if let Some(r) = res {
-            o.state.paint.resolution = r;
-        }
-        if let Some(pd) = pad {
-            o.state.paint.padding = pd;
-        }
+        set_texture(&mut o.state.paint, p.maps, res, pad);
+        out.insert("maps".into(), json!(o.state.paint.maps));
         out.insert("mode".into(), json!(o.state.paint.mode));
         out.insert("previous_mode".into(), json!(from));
         out.insert("resolution".into(), json!(o.state.paint.resolution));
@@ -858,10 +889,20 @@ fn get_palette(ctx: &ToolContext, p: ObjectOnly) -> ToolResult<ToolOutput> {
             .palette
             .iter()
             .enumerate()
-            .map(|(i, c)| json!({ "index": i, "color": c.hex(), "faces": uses[i] }))
+            .map(|(i, c)| {
+                let mut e = json!({ "index": i, "color": c.hex(), "faces": uses[i] });
+                let surface = o.state.paint.palette_surface.get(&(i as u16));
+                if let Some(material) = material_json(surface) {
+                    e["material"] = material;
+                }
+                e
+            })
             .collect();
         let mut m = resp(&o.name, None, o.version);
         m.insert("mode".into(), json!(o.state.paint.mode));
+        if o.state.paint.maps == Maps::Pbr {
+            m.insert("maps".into(), json!(Maps::Pbr));
+        }
         m.insert("colors".into(), json!(colors));
         m.insert("capacity".into(), json!(PALETTE_MAX));
         if o.state.paint.mode == PaintMode::Texture {
@@ -876,35 +917,87 @@ fn get_palette(ctx: &ToolContext, p: ObjectOnly) -> ToolResult<ToolOutput> {
 
 fn set_palette_color(ctx: &ToolContext, p: SetPaletteColorParams) -> ToolResult<ToolOutput> {
     let color = parse_color(&p.color, "color")?;
-    let (idx, version) = ctx.engine.mutate(ctx, &p.object, |o| {
-        let pal = &mut o.state.paint.palette;
-        match p.index {
-            Some(i) if (i as usize) < pal.len() => {
-                pal[i as usize] = color;
-                Ok(i)
+    let given = SurfaceParam {
+        metallic: p.metallic,
+        roughness: p.roughness,
+        roughness_variation: None,
+        emissive: p.emissive,
+        emissive_strength: p.emissive_strength,
+    };
+    let ov = FinishOverride {
+        surface: given.to_override("")?,
+        ..Default::default()
+    };
+    let ((idx, first, material, maps), version) = ctx.engine.mutate(ctx, &p.object, |o| {
+        let n = o.state.paint.palette.len();
+        let i = match p.index {
+            Some(i) if (i as usize) < n => {
+                o.state.paint.palette[i as usize] = color;
+                i
             }
-            Some(i) if i as usize == pal.len() => {
-                if pal.len() >= PALETTE_MAX {
+            Some(i) if i as usize == n => {
+                if n >= PALETTE_MAX {
                     return Err(palette_full(o));
                 }
-                pal.push(color);
-                Ok(i)
+                o.state.paint.palette.push(color);
+                i
             }
-            Some(i) => Err(ToolError::invalid(format!(
-                "index {i} is past the end of the palette ({} colors); use {} to append",
-                pal.len(),
-                pal.len()
-            ))),
-            None => o
+            Some(i) => {
+                return Err(ToolError::invalid(format!(
+                    "index {i} is past the end of the palette ({n} colors); use {n} to append"
+                )));
+            }
+            None if ov.is_empty() => o
                 .state
                 .paint
                 .find_or_add(color)
-                .ok_or_else(|| palette_full(o)),
+                .ok_or_else(|| palette_full(o))?,
+            None => {
+                let material = palette_material(&Finish::default().resolve(&ov).surface);
+                o.state
+                    .paint
+                    .find_or_add_material(color, &material)
+                    .ok_or_else(|| palette_full(o))?
+            }
+        };
+        let entries = &mut o.state.paint.palette_surface;
+        if p.index.is_some() {
+            // The entry keeps the values that are not given.
+            let mut all = FinishOverride {
+                surface: entries.remove(&i).unwrap_or_default(),
+                ..Default::default()
+            };
+            all.merge(&ov);
+            let material = palette_material(&Finish::default().resolve(&all).surface);
+            if !material.is_empty() {
+                entries.insert(i, material);
+            }
         }
+        let d = &o.state.paint;
+        let first = d.palette.iter().position(|&c| c == color);
+        let material = material_json(d.palette_surface.get(&i));
+        Ok((i, first, material, d.maps))
     })?;
     let mut m = resp(&p.object, None, version);
     m.insert("index".into(), json!(idx));
     m.insert("color".into(), json!(color.hex()));
+    if let Some(material) = material {
+        m.insert("material".into(), material);
+    }
+    if let Some(first) = first.filter(|&f| f < idx as usize) {
+        m.insert(
+            "note".into(),
+            json!(format!(
+                "in palette mode, paint_faces with color {} uses entry {first}, which has the same color; palette_index {idx} selects this one",
+                color.hex()
+            )),
+        );
+    }
+    // This tool has the fields of the section at its top level.
+    let unused: Vec<&str> = unused_fields(maps, &ov).map(|(_, field)| field).collect();
+    if let Some(w) = names_warning(maps, &unused) {
+        m.insert("warnings".into(), json!([w]));
+    }
     Ok(ToolOutput::json(Value::Object(m)))
 }
 
@@ -993,6 +1086,7 @@ fn paint_gradient(ctx: &ToolContext, p: PaintGradientParams) -> ToolResult<ToolO
                     range,
                 },
             ),
+            None,
         )?;
         Ok((faces.len(), o.node_name(id).to_string(), inst, range))
     })?;
@@ -1034,6 +1128,7 @@ fn paint_noise(ctx: &ToolContext, p: PaintNoiseParams) -> ToolResult<ToolOutput>
                     seed: p.seed,
                 },
             ),
+            None,
         )?;
         Ok((faces.len(), o.node_name(id).to_string(), inst))
     })?;
@@ -1060,7 +1155,7 @@ fn paint_ramp(ctx: &ToolContext, p: PaintRampParams) -> ToolResult<ToolOutput> {
         require_texture(o, "paint_ramp")?;
         let id = o.resolve_node(p.node.as_deref())?;
         let faces = select(o, id, &p.selector)?;
-        let inst = assign_op(o, id, &faces, PaintOp::new(Some(id), kind))?;
+        let inst = assign_op(o, id, &faces, PaintOp::new(Some(id), kind), None)?;
         Ok((faces.len(), o.node_name(id).to_string(), inst))
     })?;
     let hex: Vec<String> = colors.iter().map(|c| c.hex()).collect();
@@ -1112,7 +1207,7 @@ fn paint_pattern(ctx: &ToolContext, p: PaintPatternParams) -> ToolResult<ToolOut
         require_texture(o, "paint_pattern")?;
         let id = o.resolve_node(p.node.as_deref())?;
         let faces = select(o, id, &p.selector)?;
-        let inst = assign_op(o, id, &faces, PaintOp::new(Some(id), kind))?;
+        let inst = assign_op(o, id, &faces, PaintOp::new(Some(id), kind), None)?;
         Ok((faces.len(), o.node_name(id).to_string(), inst))
     })?;
     Ok(finish(
@@ -1123,112 +1218,6 @@ fn paint_pattern(ctx: &ToolContext, p: PaintPatternParams) -> ToolResult<ToolOut
         inst,
         json!({ "pattern": p.pattern, "gap_color": gap_color.hex() }),
     ))
-}
-
-fn check_range(
-    v: Option<f32>,
-    field: &str,
-    lo: f32,
-    hi: f32,
-    lo_open: bool,
-) -> ToolResult<Option<f32>> {
-    if let Some(x) = v {
-        let ok = x.is_finite() && (if lo_open { x > lo } else { x >= lo }) && x <= hi;
-        if !ok {
-            let open = if lo_open { "above" } else { "at least" };
-            return Err(ToolError::invalid(format!(
-                "{field} must be {open} {lo} and at most {hi}"
-            )));
-        }
-    }
-    Ok(v)
-}
-
-fn opt_color(v: &Option<String>, field: &str) -> ToolResult<Option<Rgba>> {
-    v.as_deref().map(|c| parse_color(c, field)).transpose()
-}
-
-impl SetFinishParams {
-    /// The validated override these parameters describe.
-    fn to_override(&self) -> ToolResult<FinishOverride> {
-        let mut o = FinishOverride::default();
-        if let Some(e) = &self.edges {
-            o.edges = EdgeOverride {
-                highlight: check_range(e.highlight, "edges.highlight", 0.0, 1.0, false)?,
-                highlight_tint: opt_color(&e.highlight_tint, "edges.highlight_tint")?,
-                width: check_range(e.width, "edges.width", 0.0, 1.0, true)?,
-                crease: check_range(e.crease, "edges.crease", 0.0, 1.0, false)?,
-                crease_tint: opt_color(&e.crease_tint, "edges.crease_tint")?,
-                angle: check_range(e.angle, "edges.angle", 0.0, 180.0, false)?,
-                irregularity: check_range(e.irregularity, "edges.irregularity", 0.0, 1.0, false)?,
-                falloff: e.falloff,
-            };
-        }
-        if let Some(a) = &self.ao {
-            o.ao = AoOverride {
-                strength: check_range(a.strength, "ao.strength", 0.0, 1.0, false)?,
-                radius: check_range(a.radius, "ao.radius", 0.0, 10.0, true)?,
-                tint: opt_color(&a.tint, "ao.tint")?,
-            };
-        }
-        if let Some(v) = &self.variation {
-            o.variation = VariationOverride {
-                hue: check_range(v.hue, "variation.hue", 0.0, 180.0, false)?,
-                value: check_range(v.value, "variation.value", 0.0, 1.0, false)?,
-                scale: check_range(v.scale, "variation.scale", 0.0, 1000.0, true)?,
-            };
-        }
-        Ok(o)
-    }
-}
-
-fn r3(v: f32) -> f64 {
-    (v as f64 * 1e3).round() / 1e3
-}
-
-/// A finish as tool JSON (colors as hex).
-pub(crate) fn finish_json(f: &Finish) -> Value {
-    json!({
-        "edges": {
-            "highlight": r3(f.edges.highlight), "highlight_tint": f.edges.highlight_tint.hex(),
-            "width": r3(f.edges.width), "crease": r3(f.edges.crease),
-            "crease_tint": f.edges.crease_tint.hex(), "angle": r3(f.edges.angle),
-            "irregularity": r3(f.edges.irregularity), "falloff": f.edges.falloff,
-        },
-        "ao": { "strength": r3(f.ao.strength), "radius": r3(f.ao.radius), "tint": f.ao.tint.hex() },
-        "variation": { "hue": r3(f.variation.hue), "value": r3(f.variation.value), "scale": r3(f.variation.scale) },
-    })
-}
-
-/// Only the set fields of an override, as tool JSON.
-pub(crate) fn override_json(o: &FinishOverride) -> Value {
-    let full = finish_json(&Finish::default().resolve(o));
-    let set: [(&str, &str, bool); 14] = [
-        ("edges", "highlight", o.edges.highlight.is_some()),
-        ("edges", "highlight_tint", o.edges.highlight_tint.is_some()),
-        ("edges", "width", o.edges.width.is_some()),
-        ("edges", "crease", o.edges.crease.is_some()),
-        ("edges", "crease_tint", o.edges.crease_tint.is_some()),
-        ("edges", "angle", o.edges.angle.is_some()),
-        ("edges", "irregularity", o.edges.irregularity.is_some()),
-        ("edges", "falloff", o.edges.falloff.is_some()),
-        ("ao", "strength", o.ao.strength.is_some()),
-        ("ao", "radius", o.ao.radius.is_some()),
-        ("ao", "tint", o.ao.tint.is_some()),
-        ("variation", "hue", o.variation.hue.is_some()),
-        ("variation", "value", o.variation.value.is_some()),
-        ("variation", "scale", o.variation.scale.is_some()),
-    ];
-    let mut out = Map::new();
-    for (sec, field, is_set) in set {
-        if is_set {
-            let e = out
-                .entry(sec.to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            e[field] = full[sec][field].clone();
-        }
-    }
-    Value::Object(out)
 }
 
 /// The thin-band warning, if any node has one.
@@ -1250,7 +1239,7 @@ pub(crate) fn override_faces(
     faces: &BTreeSet<u32>,
     ov: &FinishOverride,
     reset: bool,
-) -> ToolResult<(usize, Vec<String>, FinishOverride)> {
+) -> ToolResult<(BTreeSet<u32>, Vec<String>, FinishOverride)> {
     let mesh = o.require_mesh(node)?;
     let painted: BTreeSet<u32> = faces
         .iter()
@@ -1273,7 +1262,7 @@ pub(crate) fn override_faces(
     let first = *painted.iter().next().unwrap();
     let mesh = o.require_mesh(node)?;
     let slot = mesh.face(first).and_then(|f| f.paint).unwrap();
-    Ok((painted.len(), inst, o.state.paint.ops[slot as usize].finish))
+    Ok((painted, inst, o.state.paint.ops[slot as usize].finish))
 }
 
 /// A paint kind as tool JSON (ramps and patterns).
@@ -1311,66 +1300,102 @@ fn kind_json(k: &PaintKind) -> Value {
     }
 }
 
+/// The relief too fine on faces of a node that were just edited.
+fn fine_relief(o: &Object, node: NodeId, faces: &BTreeSet<u32>) -> Vec<fm_paint::FineRelief> {
+    let mesh = o.node(node).mesh;
+    mesh.map_or_else(Vec::new, |m| fm_paint::fine_relief_on(o, m, faces))
+}
+
 fn paint_material(ctx: &ToolContext, p: PaintMaterialParams) -> ToolResult<ToolOutput> {
     let base = opt_color(&p.base, "base")?;
     let scale = check_positive(p.scale.unwrap_or(1.0), "scale")?;
     let (kind, ov) = super::presets::expand(&p.preset, base, scale, p.seed)?;
     let k = kind.clone();
-    let ((count, name, inst, thin), version) = ctx.engine.mutate(ctx, &p.object, |o| {
-        require_texture(o, "paint_material")?;
-        let id = o.resolve_node(p.node.as_deref())?;
-        let faces = select(o, id, &p.selector)?;
-        let inst = retarget(o, id, &faces, |old| {
-            let mut finish = old.map(|x| x.finish).unwrap_or_default();
-            finish.merge(&ov);
-            PaintOp {
-                node: Some(id),
-                kind: k.clone(),
-                finish,
-            }
+    let ((count, name, painted, maps, found), version) =
+        ctx.engine.mutate(ctx, &p.object, |o| {
+            require_texture(o, "paint_material")?;
+            let id = o.resolve_node(p.node.as_deref())?;
+            let faces = select(o, id, &p.selector)?;
+            let object = o.state.paint.finish;
+            let instances = retarget(o, id, &faces, |old| {
+                let mut finish = old.map(|x| x.finish).unwrap_or_default();
+                finish.clear_material();
+                finish.merge(&ov);
+                shield_material(&mut finish, &object);
+                PaintOp {
+                    node: Some(id),
+                    kind: k.clone(),
+                    finish,
+                }
+            })?;
+            Ok((
+                faces.len(),
+                o.node_name(id).to_string(),
+                Painted {
+                    instances,
+                    kept_material: false,
+                },
+                o.state.paint.maps,
+                (fm_paint::thin_edge_nodes(o), fine_relief(o, id, &faces)),
+            ))
         })?;
-        Ok((
-            faces.len(),
-            o.node_name(id).to_string(),
-            inst,
-            fm_paint::thin_edge_nodes(o),
-        ))
-    })?;
+    let (thin, fine) = found;
     let mut extra = json!({
         "preset": p.preset,
         "operation": kind_json(&kind),
         "finish": override_json(&ov),
     });
-    if let Some(w) = thin_warning(&thin) {
-        extra["warnings"] = json!([w]);
+    let mut warnings = Vec::new();
+    if maps == Maps::Color && super::presets::needs_pbr(&p.preset) {
+        warnings.push(format!(
+            "{} is made for maps=\"pbr\": with maps=\"color\" only its color and painted edges show; set_paint_mode with maps=\"pbr\" shows the material",
+            p.preset
+        ));
     }
-    Ok(finish(&p.object, &name, version, count, inst, extra))
+    warnings.extend(thin_warning(&thin));
+    warnings.extend(fine_warnings(&fine));
+    if !warnings.is_empty() {
+        extra["warnings"] = json!(warnings);
+    }
+    Ok(finish(&p.object, &name, version, count, painted, extra))
 }
 
 fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
     let ov = p.to_override()?;
     let scoped = p.node.is_some() || p.selector.is_some();
-    let ((node, count, inst, resolved, thin), version) =
+    let ((node, count, inst, resolved, (thin, fine), maps), version) =
         ctx.engine.mutate(ctx, &p.object, |o| {
             require_texture(o, "set_finish")?;
+            let maps = o.state.paint.maps;
             if !scoped {
                 if p.reset {
                     o.state.paint.finish = Finish::default();
                 }
                 o.state.paint.finish = o.state.paint.finish.resolve(&ov);
                 let f = o.state.paint.finish;
-                return Ok((None, None, Vec::new(), f, fm_paint::thin_edge_nodes(o)));
+                return Ok((
+                    None,
+                    None,
+                    Vec::new(),
+                    f,
+                    (
+                        fm_paint::thin_edge_nodes(o),
+                        fm_paint::relief_issues(o).fine,
+                    ),
+                    maps,
+                ));
             }
             let id = o.resolve_node(p.node.as_deref())?;
             let faces = select(o, id, p.selector.as_ref().unwrap_or(&Selector::All))?;
-            let (n, inst, fo) = override_faces(o, id, &faces, &ov, p.reset)?;
+            let (edited, inst, fo) = override_faces(o, id, &faces, &ov, p.reset)?;
             let f = o.state.paint.finish.resolve(&fo);
             Ok((
                 Some(o.node_name(id).to_string()),
-                Some(n),
+                Some(edited.len()),
                 inst,
                 f,
-                fm_paint::thin_edge_nodes(o),
+                (fm_paint::thin_edge_nodes(o), fine_relief(o, id, &edited)),
+                maps,
             ))
         })?;
     let mut m = resp(&p.object, node.as_deref(), version);
@@ -1381,8 +1406,13 @@ fn set_finish(ctx: &ToolContext, p: SetFinishParams) -> ToolResult<ToolOutput> {
     if !inst.is_empty() {
         m.insert("affected_instances".into(), json!(inst));
     }
-    if let Some(w) = thin_warning(&thin) {
-        m.insert("warnings".into(), json!([w]));
+    let warnings: Vec<String> = [unused_warning(maps, &ov), thin_warning(&thin)]
+        .into_iter()
+        .flatten()
+        .chain(fine_warnings(&fine))
+        .collect();
+    if !warnings.is_empty() {
+        m.insert("warnings".into(), json!(warnings));
     }
     Ok(ToolOutput::json(Value::Object(m)))
 }
@@ -1434,23 +1464,24 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
     if res.is_some() || pad.is_some() {
         ctx.engine.mutate(ctx, &p.object, |o| {
             check(o)?;
-            if let Some(r) = res {
-                o.state.paint.resolution = r;
-            }
-            if let Some(pd) = pad {
-                o.state.paint.padding = pd;
-            }
+            set_texture(&mut o.state.paint, None, res, pad);
             Ok(())
         })?;
     }
-    let (tex, stats, version, padding) = ctx.engine.read(&p.object, |o| {
+    let (maps, stats, relief, version, padding) = ctx.engine.read(&p.object, |o| {
         check(o)?;
-        let (t, s) = fm_paint::bake_with_stats(o);
-        Ok((t, s, o.version, o.state.paint.padding))
+        let (m, s) = fm_paint::bake_with_stats(o);
+        let mut issues = fm_paint::relief_issues(o);
+        share_resolution(&mut issues.fine);
+        let mut relief = fine_warnings(&issues.fine);
+        relief.extend(scale_warning(o, &issues.mirrored, &issues.stretched));
+        Ok((m, s, relief, o.version, o.state.paint.padding))
     })?;
+    let tex = &maps.color;
     let total = (tex.width * tex.height) as f64;
     let mut m = resp(&p.object, None, version);
     m.insert("resolution".into(), json!(tex.width));
+    m.insert("textures".into(), json!(texture_names(&maps)));
     m.insert("padding_px".into(), json!(padding));
     m.insert("faces_baked".into(), json!(stats.faces_baked));
     m.insert("faces_without_uvs".into(), json!(stats.faces_without_uvs));
@@ -1458,8 +1489,10 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
         "coverage_pct".into(),
         json!((stats.texels_painted as f64 / total * 1000.0).round() / 10.0),
     );
-    if let Some(w) = thin_warning(&stats.thin_edge_nodes) {
-        m.insert("warnings".into(), json!([w]));
+    let mut warnings = Vec::from_iter(thin_warning(&stats.thin_edge_nodes));
+    warnings.extend(relief);
+    if !warnings.is_empty() {
+        m.insert("warnings".into(), json!(warnings));
     }
     if stats.faces_without_uvs > 0 {
         m.insert(
@@ -1467,26 +1500,57 @@ fn bake_texture(ctx: &ToolContext, p: BakeParams) -> ToolResult<ToolOutput> {
             json!("faces without UVs (often new faces from modeling) show unpainted: unwrap again"),
         );
     }
-    let preview = preview_image(&tex, None);
+    let preview = preview_image(tex, None);
     Ok(ToolOutput::json(Value::Object(m)).with_image(format!("{}-texture", p.object), preview))
 }
 
+/// The textures of a set, as tools name them.
+fn texture_names(m: &MapSet) -> Vec<&'static str> {
+    [
+        ("color", true),
+        ("normal", m.normal.is_some()),
+        ("occlusion_roughness_metallic", m.orm.is_some()),
+        ("emissive", m.emissive.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, made)| made.then_some(name))
+    .collect()
+}
+
+/// Refuse a channel that the object's paint mode or maps do not have.
+fn check_channel(o: &Object, channel: Channel) -> ToolResult<()> {
+    match channel {
+        Channel::Color => Ok(()),
+        Channel::Edges | Channel::Ao => require_texture(o, "render_texture with a mask channel"),
+        _ if o.state.paint.maps == Maps::Color => Err(ToolError::new(
+            ErrorCode::ModeUnsupported,
+            format!(
+                "this channel needs maps=\"pbr\"; object '{}' has maps=\"color\"",
+                o.name
+            ),
+        )
+        .hint("call set_paint_mode with maps=\"pbr\"")),
+        // Every corner of a face shares one point of the palette texture.
+        Channel::Occlusion => require_texture(o, "render_texture with the occlusion channel"),
+        Channel::Height => require_texture(o, "render_texture with the height channel"),
+        Channel::Normal => require_texture(o, "render_texture with the normal channel"),
+        Channel::Roughness | Channel::Metallic | Channel::Emissive => Ok(()),
+    }
+}
+
 fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolOutput> {
-    let (tex, mode, edges, version) = ctx.engine.read(&p.object, |o| {
+    let (tex, max_height, mode, edges, version) = ctx.engine.read(&p.object, |o| {
         let mode = o.state.paint.mode;
-        if p.channel != Channel::Color {
-            require_texture(o, "render_texture with a mask channel")?;
-        }
-        let tex = match (mode, p.channel) {
-            (PaintMode::Palette, _) => Arc::new(o.state.paint.palette_texture()),
-            (PaintMode::Texture, Channel::Color) => fm_paint::baked(o),
-            (PaintMode::Texture, ch) => {
-                let pd = &o.state.paint;
-                Arc::new(fm_paint::bake_channel(o, pd.resolution, pd.padding, ch).0)
+        check_channel(o, p.channel)?;
+        let (tex, max_height) = match p.channel {
+            Channel::Height => {
+                let (tex, max) = fm_paint::height_texture(o);
+                (Arc::new(tex), Some(max))
             }
+            c => (fm_paint::channel_texture(o, c), None),
         };
         let edges = (mode == PaintMode::Texture && p.show_islands).then(|| island_edges(o));
-        Ok((tex, mode, edges, o.version))
+        Ok((tex, max_height, mode, edges, o.version))
     })?;
     let png = preview_image(&tex, edges.as_ref());
     let mut m = resp(&p.object, None, version);
@@ -1496,6 +1560,9 @@ fn render_texture(ctx: &ToolContext, p: RenderTextureParams) -> ToolResult<ToolO
         "texture".into(),
         json!({ "width": tex.width, "height": tex.height }),
     );
+    if let Some(h) = max_height {
+        m.insert("max_height".into(), json!(digits4(h)));
+    }
     if mode == PaintMode::Palette {
         m.insert(
             "note".into(),

@@ -51,12 +51,10 @@ fn assert_glb_matches_render(env: &Env, object: &str) -> Value {
     assert_eq!(pbr.roughness_factor(), 1.0);
     let info = pbr.base_color_texture().expect("base color texture");
     let img = &images[info.texture().source().index()];
-    assert_eq!(img.format, gltf::image::Format::R8G8B8A8);
     let tex = Texture {
         width: img.width,
         height: img.height,
-        rgba: img
-            .pixels
+        rgba: rgba(img)
             .chunks(4)
             .map(|c| [c[0], c[1], c[2], c[3]])
             .collect(),

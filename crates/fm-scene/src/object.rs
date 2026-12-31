@@ -1,11 +1,12 @@
 //! Objects and nodes (§4.1).
 
+use crate::decal::{DecalGeom, DecalImage, free_image_name, is_image_name};
 use crate::history::History;
 use crate::paint::PaintData;
 use fm_core::{ErrorCode, IdCounters, Mesh, ToolError, ToolResult};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub type NodeId = u32;
@@ -84,11 +85,23 @@ fn set_checked(n: &mut Node, m: Mat4) -> ToolResult<()> {
     Ok(())
 }
 
+/// What the mesh of a joined node became on the target.
+#[derive(Debug, Clone)]
+pub struct JoinedMesh {
+    /// From the space of the target to that of the node.
+    pub to_node: Mat4,
+    pub faces: Vec<fm_core::FaceId>,
+    /// The names of its decals there.
+    pub decals: Vec<String>,
+}
+
 /// What [`Object::join_nodes`] did.
 #[derive(Debug, Clone, Default)]
 pub struct JoinReport {
     /// Each joined node (in order) and the target faces its geometry became.
     pub faces: Vec<(String, Vec<fm_core::FaceId>)>,
+    /// The joined nodes that have a mesh.
+    pub meshes: Vec<JoinedMesh>,
     /// Children of joined nodes that were not joined, now children of the target.
     pub reparented: Vec<String>,
     /// Nodes removed by the join.
@@ -103,6 +116,30 @@ pub struct ObjectState {
     pub root: NodeId,
     pub meshes: BTreeMap<MeshId, Arc<Mesh>>,
     pub paint: PaintData,
+}
+
+impl ObjectState {
+    /// Whether the nodes form a tree and use meshes that exist. Walking them ends only then, so
+    /// a state read from a file has to be checked first.
+    pub fn is_tree(&self) -> bool {
+        let root = self.nodes.get(&self.root);
+        if root.is_none_or(|r| r.parent.is_some()) {
+            return false;
+        }
+        let mut seen = BTreeSet::from([self.root]);
+        let mut next = vec![self.root];
+        while let Some(id) = next.pop() {
+            for c in &self.nodes[&id].children {
+                let ours = self.nodes.get(c).is_some_and(|n| n.parent == Some(id));
+                if !ours || !seen.insert(*c) {
+                    return false;
+                }
+                next.push(*c);
+            }
+        }
+        let meshes = |n: &Node| n.mesh.is_none_or(|m| self.meshes.contains_key(&m));
+        seen.len() == self.nodes.len() && self.nodes.values().all(meshes)
+    }
 }
 
 /// Counters that are never rolled back (§4.3).
@@ -132,13 +169,27 @@ pub struct Object {
     /// Last time the owner touched the object (for expiry).
     #[serde(skip)]
     pub owner_seen: Option<std::time::Instant>,
-    /// Baked texture for the current version (texture mode), computed lazily.
+    /// Baked maps of the current version (texture mode), computed lazily.
+    /// Locked while they are baked, like `ao_cache`: never bake from inside a parallel loop,
+    /// where a thread that waits may take a job that wants the same lock.
     #[serde(skip)]
-    pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::Texture>)>>>,
+    pub bake_cache: Arc<std::sync::Mutex<Option<(u64, Arc<crate::paint::MapSet>)>>>,
     /// Ambient occlusion per texel, keyed by a hash of what it depends on (geometry,
     /// UVs, transforms, resolution, AO radii), so repainting does not recompute it.
     #[serde(skip)]
     pub ao_cache: Arc<std::sync::Mutex<Option<(u64, Arc<Vec<f32>>)>>>,
+    /// Images of the decals, by the key their shapes hold. They are outside the state, so
+    /// snapshots stay small. None is dropped while the object is in memory, since undo may
+    /// bring its shape back; those nothing uses are left out of the saved file.
+    pub images: BTreeMap<u64, Arc<DecalImage>>,
+}
+
+/// 64-bit FNV-1a. Its result is stored, so it must be the same in every build, which the
+/// standard library's hasher does not promise.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 impl Object {
@@ -164,11 +215,12 @@ impl Object {
             owner_seen: None,
             bake_cache: Default::default(),
             ao_cache: Default::default(),
+            images: BTreeMap::new(),
         })
     }
 
     /// A private copy to try edits on: same content and version, no owner and no undo stack.
-    /// The baked texture is not shared, since the copy's versions mean something else.
+    /// The baked maps are not shared, since the copy's versions mean something else.
     pub fn scratch(&self) -> Object {
         let mut o = self.clone();
         o.owner = None;
@@ -177,6 +229,36 @@ impl Object {
         o.history.redo.clear();
         o.bake_cache = Default::default();
         o
+    }
+
+    // ------------------------------------------------------------ images
+
+    /// Keep an image and return its key. Equal images are stored once.
+    pub fn add_image(&mut self, png: Vec<u8>) -> u64 {
+        let mut key = fnv1a(&png);
+        // Another image may have the same hash: take the next free key.
+        while let Some(i) = self.images.get(&key) {
+            if i.png == png {
+                return key;
+            }
+            key = key.wrapping_add(1);
+        }
+        self.images.insert(key, Arc::new(DecalImage::new(png)));
+        key
+    }
+
+    /// Keys of the images that the decals of the object or of its checkpoints show.
+    pub fn used_images(&self) -> BTreeSet<u64> {
+        let checkpoints = self.history.checkpoints.values().map(|c| &c.state);
+        std::iter::once(&self.state)
+            .chain(checkpoints)
+            .flat_map(|s| &s.paint.decals)
+            .flat_map(|d| &d.shapes)
+            .filter_map(|s| match s.geom {
+                DecalGeom::Image { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------ nodes
@@ -453,20 +535,34 @@ impl Object {
     }
 
     /// Copy the decals of a mesh to another one, whose local space maps to the first
-    /// one's through `inv`. Names already used there get a numeric suffix.
-    fn copy_decals(&mut self, from: MeshId, to: MeshId, inv: Mat4) {
+    /// one's through `inv`. Names already used there get a numeric suffix, and the images of a
+    /// drawing follow its name. Returns the names of the copies.
+    fn copy_decals(&mut self, from: MeshId, to: MeshId, inv: Mat4) -> Vec<String> {
         let decals = &mut self.state.paint.decals;
         let copies: Vec<_> = decals.iter().filter(|d| d.mesh == from).cloned().collect();
+        // By their name before.
+        let mut names: Vec<(String, String)> = Vec::new();
         for mut d in copies {
             let taken = |n: &str| decals.iter().any(|x| x.mesh == to && x.name == n);
-            if taken(&d.name) {
-                let free = (2..).map(|i| format!("{}_{i}", d.name));
-                d.name = free.into_iter().find(|n| !taken(n)).unwrap();
+            let mut before = names.iter().rev();
+            let of = before.find(|(old, _)| is_image_name(old, &d.name));
+            let old = d.name.clone();
+            match of {
+                Some((old, new)) if old != new || taken(&d.name) => {
+                    d.name = free_image_name(new, taken);
+                }
+                _ if taken(&d.name) => {
+                    let free = (2..).map(|i| format!("{}_{i}", d.name));
+                    d.name = free.into_iter().find(|n| !taken(n)).unwrap();
+                }
+                _ => {}
             }
+            names.push((old, d.name.clone()));
             d.mesh = to;
             d.rebase(inv);
             decals.push(d);
         }
+        names.into_iter().map(|(_, new)| new).collect()
     }
 
     /// Drop meshes no node references, and their decals.
@@ -747,9 +843,15 @@ impl Object {
             if name_groups && !new_faces.is_empty() {
                 dst.add_to_group(&name, new_faces.iter().copied());
             }
-            report.faces.push((name, new_faces));
+            report.faces.push((name, new_faces.clone()));
             let target_mesh = self.node(target).mesh.expect("mesh_mut created it");
-            self.copy_decals(mid, target_mesh, m.inverse());
+            let to_node = m.inverse();
+            let decals = self.copy_decals(mid, target_mesh, to_node);
+            report.meshes.push(JoinedMesh {
+                to_node,
+                faces: new_faces,
+                decals,
+            });
         }
         for &s in &order {
             for c in self.node(s).children.clone() {
@@ -901,5 +1003,24 @@ mod tests {
         o.restore(before);
         let v2 = o.mesh_mut(r).add_vertex(Vec3::ONE);
         assert!(v2 > v);
+    }
+
+    #[test]
+    fn equal_images_are_stored_once() {
+        let mut o = Object::new("x").unwrap();
+        let a = o.add_image(b"one".to_vec());
+        let b = o.add_image(b"two".to_vec());
+        assert_ne!(a, b);
+        assert_eq!(o.add_image(b"one".to_vec()), a);
+        assert_eq!(o.images.len(), 2);
+
+        // Another image already has the key: the next free one is taken, and found again.
+        let taken = Arc::new(DecalImage::new(b"other".to_vec()));
+        o.images.insert(a, taken.clone());
+        let c = o.add_image(b"one".to_vec());
+        assert_ne!(c, a);
+        assert_eq!(o.add_image(b"one".to_vec()), c);
+        assert_eq!(o.images[&a], taken);
+        assert_eq!(o.images[&c].png, b"one");
     }
 }
